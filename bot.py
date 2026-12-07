@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 
 try:
     from PIL import Image
@@ -1268,7 +1269,8 @@ def kb_files_menu():
         [_btn("📎 دمج PDF", "x:mergepdf"), _btn("🗜️ ضغط صورة", "x:imgcompress")],
         [_btn("🖼️ كولاج صور", "x:collage"), _btn("✏️ اكتب على صورة", "x:write")],
         [_btn("🎬 صور ← فيديو", "x:slideshow"), _btn("📊 جدول ← CSV (إنجليزي)", "x:tablecsv")],
-        [_btn("🔤 ترجمة صورة", "x:imgtr"), _btn("💾 الأرشيف", "x:archive")],
+        [_btn("🔤 ترجمة صورة", "x:imgtr"), _btn("🧠 برومبت الصورة", "x:revprompt")],
+        [_btn("💾 الأرشيف", "x:archive")],
         [_btn("📊 تعديل إكسل", "x:xlsx")],
         [_btn("⬅️ رجوع", "menu:main")],
     ])
@@ -1313,7 +1315,8 @@ def kb_photo():
     return InlineKeyboardMarkup([
         [_btn("📄 PDF واحد", "scan:pdf"), _btn("🔤 النص", "scan:txt")],
         [_btn("🗜️ ضغط", "x:imgcompress"), _btn("🖼️ كولاج", "x:collage")],
-        [_btn("✏️ اكتب عليها", "x:write"), _btn("ℹ️ معلومات", "x:info")],
+        [_btn("✏️ اكتب عليها", "x:write"), _btn("🧠 برومبت الصورة", "x:revprompt")],
+        [_btn("ℹ️ معلومات", "x:info")],
         [_btn("🗑️ ابدأ من جديد", "scan:clear")],
     ])
 
@@ -3151,6 +3154,159 @@ def xl_macro_file(uid):
 
 
 # --------------------------------------------------------------------------
+# reverse prompt: photo in, English image prompt + one Arabic line out
+# --------------------------------------------------------------------------
+HF_CAPTION = ("gokaygokay-florence-2-sd3-captioner.hf.space", "gradio4")
+HF_CAPTION2 = ("prithivmlmods-florence-2-image-caption.hf.space", "gradio5")
+REV_SYSTEM = (
+    "You turn a plain description of a photo into a single English image-generation prompt "
+    "that would recreate it. Cover subject, style, lighting, camera or lens, composition, "
+    "colours and quality tags, in one dense paragraph, no lists. "
+    "Also write one short Egyptian Arabic sentence saying what the photo shows. "
+    "Reply with JSON only, no markdown: {\"prompt\": \"...\", \"ar\": \"...\"}."
+)
+
+
+def _hf_upload(host, prefix, path):
+    boundary = "----instinct" + uuid.uuid4().hex
+    name = os.path.basename(path) or "image.jpg"
+    head = ("--%s\r\nContent-Disposition: form-data; name=\"files\"; filename=\"%s\"\r\n"
+            "Content-Type: image/jpeg\r\n\r\n" % (boundary, name)).encode()
+    tail = ("\r\n--%s--\r\n" % boundary).encode()
+    body = head + open(path, "rb").read() + tail
+    req = urllib.request.Request(
+        "https://%s%s/upload" % (host, prefix), data=body,
+        headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary,
+                 "User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    if isinstance(data, list) and data:
+        return data[0]
+    raise RuntimeError("upload failed")
+
+
+def _hf_call(host, prefix, api, payload, timeout=120):
+    req = urllib.request.Request(
+        "https://%s%s/call/%s" % (host, prefix, api),
+        data=json.dumps({"data": payload}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        event_id = json.loads(resp.read().decode()).get("event_id")
+    if not event_id:
+        raise RuntimeError("no event id")
+    with urllib.request.urlopen("https://%s%s/call/%s/%s" % (host, prefix, api, event_id),
+                                timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    if "event: error" in raw:
+        raise RuntimeError("space error")
+    for line in raw.splitlines():
+        if line.startswith("data: ") and line[6:].strip() not in ("null", ""):
+            data = json.loads(line[6:].strip())
+            if isinstance(data, list) and data:
+                return data[0]
+    raise RuntimeError("no output")
+
+
+def vision_caption(path):
+    """Florence-2 SD3 captioner first (about 8 s), the slower space second."""
+    try:
+        host, style = HF_CAPTION
+        remote = _hf_upload(host, "", path)
+        out = _hf_call(host, "", "run_example",
+                       [{"path": remote, "meta": {"_type": "gradio.FileData"}}], timeout=110)
+        if isinstance(out, str) and len(out.strip()) > 15:
+            return out.strip(), "florence-sd3"
+    except Exception as e:  # noqa: BLE001
+        log.warning("caption space 1 failed: %s", e)
+    host, _style = HF_CAPTION2
+    remote = _hf_upload(host, "/gradio_api", path)
+    out = _hf_call(host, "/gradio_api", "describe_image",
+                   [{"path": remote, "meta": {"_type": "gradio.FileData"}}, "Florence-2-large"],
+                   timeout=150)
+    if not isinstance(out, str) or len(out.strip()) < 15:
+        raise RuntimeError("caption failed")
+    return out.strip(), "florence-2-large"
+
+
+def prompt_from_caption(caption):
+    """Caption -> rich prompt + Arabic line. Falls back to a plain prompt at the rate limit."""
+    body = json.dumps({"model": XL_MODEL, "seed": 11, "private": True, "messages": [
+        {"role": "system", "content": REV_SYSTEM},
+        {"role": "user", "content": caption[:1200]}]}).encode()
+    req = urllib.request.Request(XL_TEXT_URL, data=body,
+                                 headers={"Content-Type": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=70) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        content = data["choices"][0]["message"]["content"].strip()
+        if content.startswith("```"):
+            content = re.sub(r"^```[a-zA-Z]*", "", content).rstrip("`").strip()
+        start, end = content.find("{"), content.rfind("}")
+        parsed = json.loads(content[start:end + 1])
+        prompt = str(parsed.get("prompt") or "").strip()
+        arabic = str(parsed.get("ar") or "").strip()
+        if len(prompt) > 20:
+            if not arabic:
+                arabic = translate_text(caption[:400], "ar")[0]
+            return prompt, arabic, "model"
+    except Exception as e:  # noqa: BLE001
+        log.warning("reverse prompt model failed: %s", e)
+    prompt = caption.strip().rstrip(".")
+    prompt += (", sharp focus, natural lighting, 50mm lens, shallow depth of field, "
+               "highly detailed, professional photography, 8k")
+    try:
+        arabic = translate_text(caption[:300], "ar")[0]
+    except Exception:  # noqa: BLE001
+        arabic = "دي الصورة اللي بعتها."
+    return prompt, arabic, "fallback"
+
+
+def reverse_prompt(path):
+    caption, src = vision_caption(path)
+    prompt, arabic, how = prompt_from_caption(caption)
+    return {"prompt": prompt, "ar": arabic, "caption": caption, "source": src, "how": how}
+
+
+def kb_rev():
+    return InlineKeyboardMarkup([
+        [_btn("🔁 جرّب تاني", "rev:again"), _btn("📋 البرومبت لوحده", "rev:copy")],
+        [_btn("🖼️ صورة تانية", "rev:new"), _btn("⬅️ رجوع", "menu:files")],
+    ])
+
+
+def _esc(text):
+    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+async def do_reverse_prompt(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pile(ctx)
+    if not pile:
+        await msg.reply_text("ابعتلي الصورة الأول، وبعدين اضغط الزرار.")
+        return
+    path = pile[-1]
+    ctx.user_data["rev_path"] = path
+    status = await msg.reply_text("ببص على الصورة وأكتبلك البرومبت... 🧠 (٨-٢٠ ثانية)")
+    try:
+        data = await asyncio.to_thread(reverse_prompt, path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("reverse prompt failed: %s", e)
+        await edit_status(status, "الخدمة المجانية مش راضية تشتغل دلوقتي. جرّب تاني بعد شوية.")
+        return
+    ctx.user_data["rev"] = data
+    await edit_status(status, "جاهز ✅")
+    body = ("🧠 *البرومبت الإنجليزي*\n"
+            "<code>%s</code>\n\n"
+            "📝 *الصورة فيها إيه*\n%s\n\n"
+            "دوس على البرومبت عشان تنسخه، أو الصقه في شات جي بي تي أو جيمناي واكتب: "
+            "«اعمل صورة بالبرومبت ده»." % (_esc(data["prompt"])[:2500], _esc(data["ar"])[:400]))
+    try:
+        await msg.reply_text(body, parse_mode="HTML", reply_markup=kb_rev())
+    except Exception:  # noqa: BLE001
+        await msg.reply_text(data["prompt"] + "\n\n" + data["ar"], reply_markup=kb_rev())
+
+
+# --------------------------------------------------------------------------
 # tool handlers
 # --------------------------------------------------------------------------
 def _pile(ctx):
@@ -3458,6 +3614,9 @@ async def on_tool(update, ctx, data):
     if act == "slide":
         await do_slideshow(update, ctx, float(parts[2]) if len(parts) > 2 else 3)
         return
+    if act == "revprompt":
+        await do_reverse_prompt(update, ctx)
+        return
     if act == "imgtr":
         await do_img_translate(update, ctx)
         return
@@ -3614,6 +3773,26 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("x:"):
         await on_tool(update, ctx, data)
+        return
+
+    if data.startswith("rev:"):
+        what = data.split(":")[1]
+        if what == "again":
+            await do_reverse_prompt(update, ctx)
+            return
+        if what == "copy":
+            rev = ctx.user_data.get("rev") or {}
+            if not rev.get("prompt"):
+                await msg.reply_text("ابعتلي الصورة الأول.")
+                return
+            await msg.reply_text("<code>%s</code>" % _esc(rev["prompt"])[:3000],
+                                 parse_mode="HTML")
+            return
+        if what == "new":
+            ctx.user_data["await"] = None
+            await msg.reply_text("ابعتلي الصورة اللي عايز برومبتها.")
+            return
+        await msg.reply_text("الزرار ده مش متاح.")
         return
 
     if data.startswith("xl:"):
