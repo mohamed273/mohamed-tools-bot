@@ -11,9 +11,56 @@ import logging
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# --------------------------------------------------------------------------
+# boot diagnostics: printed before any third-party import can fail
+# --------------------------------------------------------------------------
+def _boot_report():
+    import os as _os
+    import shutil as _shutil
+    import sys as _sys
+
+    def w(p):
+        try:
+            if not _os.path.isdir(p):
+                return "missing"
+            t = _os.path.join(p, ".boottest")
+            with open(t, "w") as fh:
+                fh.write("x")
+            _os.remove(t)
+            return "writable"
+        except Exception as e:  # noqa: BLE001
+            return "NOT WRITABLE (%s)" % type(e).__name__
+
+    tok = _os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    lines = [
+        "=== BOOT ===",
+        "python %s" % _sys.version.split()[0],
+        "executable %s" % _sys.executable,
+        "cwd %s" % _os.getcwd(),
+        "uid %s" % getattr(_os, "getuid", lambda: "?")(),
+        "/tmp %s" % w("/tmp"),
+        "/data %s" % w("/data"),
+        "/data/app %s" % w("/data/app"),
+        "ffmpeg %s" % (_shutil.which("ffmpeg") or "not on PATH"),
+        "ffprobe %s" % (_shutil.which("ffprobe") or "not on PATH"),
+        "TELEGRAM_BOT_TOKEN %s (len %d)" % ("present" if tok else "MISSING", len(tok)),
+        "PORT %s" % _os.environ.get("PORT", "(unset)"),
+        "MODE %s" % _os.environ.get("MODE", "(unset)"),
+        "=== END BOOT ===",
+    ]
+    for line in lines:
+        print(line, flush=True)
+
+
+try:
+    _boot_report()
+except Exception as _e:  # noqa: BLE001
+    print("boot report failed: %r" % (_e,), flush=True)
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -26,6 +73,16 @@ from telegram.ext import (
     filters,
 )
 
+try:
+    import telegram as _tg
+
+    print("python-telegram-bot %s" % _tg.__version__, flush=True)
+    import edge_tts as _et
+
+    print("edge-tts %s" % getattr(_et, "__version__", "?"), flush=True)
+except Exception as _e:  # noqa: BLE001
+    print("library import problem: %r" % (_e,), flush=True)
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 # httpx logs the full request URL, which contains the bot token. Keep it quiet.
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -34,12 +91,32 @@ log = logging.getLogger("bot")
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
-WORK = os.environ.get("WORK_DIR", "/tmp/botwork")
+
+
+def _pick_work_dir():
+    """Hosts like FadeHost run a read-only filesystem except /data; never die over this."""
+    for cand in (os.environ.get("WORK_DIR"), "/data/botwork", "/tmp/botwork"):
+        if not cand:
+            continue
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, ".write-test")
+            with open(probe, "w") as fh:
+                fh.write("ok")
+            os.remove(probe)
+            return cand
+        except Exception:  # noqa: BLE001
+            continue
+    import tempfile
+
+    return tempfile.mkdtemp(prefix="botwork-")
+
+
+WORK = _pick_work_dir()
 MAX_IN = 20 * 1024 * 1024          # Bot API getFile limit
 MAX_OUT = 49 * 1024 * 1024         # Bot API send limit is 50 MB
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "600"))
-VIDEO_MAX_SEC = 300                # refuse long re-encodes on a 0.1 CPU box
-os.makedirs(WORK, exist_ok=True)
+VIDEO_MAX_SEC = 300                # refuse long re-encodes on a low-CPU box
 
 VOICES = {"f": "ar-EG-SalmaNeural", "m": "ar-EG-ShakirNeural"}
 JOB_LOCK = asyncio.Semaphore(1)
@@ -236,6 +313,13 @@ def kb_video():
     ])
 
 
+def kb_link():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎬 الفيديو", callback_data="lnk:v"),
+         InlineKeyboardButton("🎵 صوت MP3", callback_data="lnk:a")],
+    ])
+
+
 def kb_audio():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔊 MP3", callback_data="op:mp3"),
@@ -324,7 +408,8 @@ HELP_TEXT = (
     "• شيل الصوت من الفيديو\n"
     "• تدوير الفيديو 90 / 180 / 270\n"
     "• معلومات الملف: المدة والحجم والدقة\n"
-    "• كلام عربي ← ملف صوتي (سلمى أو شاكر)\n\n"
+    "• كلام عربي ← ملف صوتي (سلمى أو شاكر)\n"
+    "• ابعت لينك (يوتيوب/تيك توك/فيسبوك/أي موقع) وأنزّل الفيديو أو الصوت\n\n"
     "*حدود لازم تعرفها:*\n"
     "• أقصى ملف تبعتلياه 20 ميجا (ده حد تيليجرام نفسه، مش البوت).\n"
     "• أقصى حاجة أبعتهالك 50 ميجا.\n"
@@ -386,6 +471,292 @@ async def tts(text, voice, out, tries=3):
         except Exception as e:  # noqa: BLE001
             last = str(e)[:200]
     raise RuntimeError(last)
+
+
+# --------------------------------------------------------------------------
+# link downloading (yt-dlp)
+# --------------------------------------------------------------------------
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+YDL_TIMEOUT = int(os.environ.get("YDL_TIMEOUT", "300"))
+YDL_PROBE_TIMEOUT = int(os.environ.get("YDL_PROBE_TIMEOUT", "60"))
+YDL_MAX_BYTES = int(os.environ.get("YDL_MAX_BYTES", str(300 * 1024 * 1024)))
+YDL_FORMAT_VIDEO = (
+    "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[height<=720]/bv*+ba/b"
+)
+
+
+def _ydl_env():
+    """yt-dlp must never write to the read-only root: HOME and cache go to WORK."""
+    env = dict(os.environ)
+    env["HOME"] = WORK
+    env["XDG_CACHE_HOME"] = os.path.join(WORK, ".cache")
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def _ydl_cmd():
+    return [
+        sys.executable, "-m", "yt_dlp",
+        "--no-warnings", "--no-playlist", "--no-cache-dir",
+        "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
+        "--concurrent-fragments", "1",
+    ]
+
+
+def _ydl_cookies():
+    for cand in (os.environ.get("COOKIES_FILE"), os.path.join(WORK, "cookies.txt")):
+        if cand and os.path.isfile(cand):
+            return ["--cookies", cand]
+    return []
+
+
+async def run_ydl(args, timeout, on_line=None):
+    """Run yt-dlp, stream its output, and never leave a stray process behind."""
+    log.info("yt-dlp %s", " ".join(str(a) for a in args)[:300])
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *_ydl_cmd(), *_ydl_cookies(), *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=_ydl_env(),
+        )
+    except FileNotFoundError as e:
+        return 127, f"yt-dlp could not start: {e}", False
+    deadline = time.time() + timeout
+    lines = []
+    killed = False
+    try:
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                killed = True
+                proc.kill()
+                break
+            try:
+                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=min(left, 30))
+            except asyncio.TimeoutError:
+                continue
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace").rstrip()
+            if not line:
+                continue
+            lines.append(line)
+            del lines[:-60]
+            if on_line is not None:
+                try:
+                    await on_line(line)
+                except Exception:  # noqa: BLE001
+                    pass
+        await proc.wait()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    return proc.returncode, "\n".join(lines), killed
+
+
+async def ydl_probe(url):
+    """Read the link's metadata. Returns (info, state, raw) with state in ok/timeout/error."""
+    rc, out, killed = await run_ydl(["-J", "--skip-download", url], YDL_PROBE_TIMEOUT)
+    if killed:
+        return None, "timeout", out
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line), "ok", out
+            except Exception:  # noqa: BLE001
+                continue
+    return None, "error", out
+
+
+def ydl_reason(raw, state):
+    """Turn yt-dlp's message into something Mohamed can act on."""
+    low = (raw or "").lower()
+    if state == "timeout":
+        return "الموقع خد وقت طويل ومردّش."
+    if "sign in to confirm" in low or "not a bot" in low:
+        return ("يوتيوب رافض السيرفر المجاني (بيطلب تسجيل دخول).\n"
+                "جرّب تيك توك أو فيسبوك، أو نزّل من يوتيوب على التليفون وابعتهولي ملف.")
+    if "unexpected response from webpage request" in low or "403" in low or "forbidden" in low:
+        return "الموقع رافض الطلب من السيرفر (بيحجب مراكز البيانات)."
+    if "unsupported url" in low:
+        return "اللينك ده مش مدعوم."
+    if "private" in low or "unavailable" in low or "removed" in low or "not available" in low:
+        return "الفيديو مش متاح (خاص، محذوف، أو ممنوع في المنطقة)."
+    if "requested format is not available" in low:
+        return "مفيش صيغة مناسبة للفيديو ده."
+    if "max-filesize" in low or "larger than max" in low:
+        return "الملف أكبر من الحد المسموح على السيرفر."
+    if "no such file" in low or "module named" in low or "could not start" in low:
+        return "أداة التنزيل مش موجودة على السيرفر."
+    return "مش عرفت أنزّل اللينك ده."
+
+
+def _first_error(raw):
+    for line in (raw or "").splitlines():
+        if line.startswith("ERROR:") or "Error:" in line:
+            return line.strip()[:200]
+    return (raw or "").strip().splitlines()[-1][:200] if (raw or "").strip() else ""
+
+
+async def handle_link(update, ctx, url):
+    msg = update.effective_message
+    status = await msg.reply_text("بفتح اللينك... 🔗")
+    info, state, raw = await ydl_probe(url)
+    if state != "ok":
+        log.warning("link probe failed %s :: %s", url, (raw or "")[-500:])
+        await edit_status(
+            status,
+            "مش قادر أوصل للفيديو ده.\n" + ydl_reason(raw, state) + "\n\n" + _first_error(raw),
+        )
+        return
+    dur = float(info.get("duration") or 0)
+    title = (info.get("title") or "").strip()[:120]
+    site = (info.get("extractor_key") or info.get("extractor") or "").strip()
+    size = info.get("filesize") or info.get("filesize_approx") or 0
+    ctx.user_data["link"] = {"url": url, "title": title, "dur": dur, "site": site}
+    log.info("link ok site=%s dur=%.1f size=%s title=%s", site, dur, size, title)
+    bits = [("🔗 " + title) if title else "🔗 اللينك جاهز"]
+    if site:
+        bits.append("من: " + site)
+    if dur:
+        bits.append("المدة: " + hms(dur))
+    if size:
+        bits.append("الحجم التقريبي: " + mb(size))
+    bits.append("")
+    bits.append("تنزّل إيه؟")
+    try:
+        await status.edit_text("\n".join(bits), reply_markup=kb_link())
+    except Exception:  # noqa: BLE001
+        await msg.reply_text("\n".join(bits), reply_markup=kb_link())
+
+
+async def _grab(url, want, outdir, stamp, status):
+    """Download one thing. Returns the produced file path, or None."""
+    outtmpl = os.path.join(outdir, "lnk_%s.%%(ext)s" % stamp)
+    state = {"pct": -10.0, "at": 0.0}
+
+    async def on_line(line):
+        hit = re.search(r"\[download\]\s+([\d.]+)%", line)
+        if not hit:
+            return
+        pct = float(hit.group(1))
+        now = time.time()
+        if pct - state["pct"] >= 10 and now - state["at"] > 3:
+            state["pct"], state["at"] = pct, now
+            await edit_status(status, "بنزّل... %d%% ⏳" % int(pct))
+
+    common = ["--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl]
+    if want == "a":
+        args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [url]
+    else:
+        args = ["-f", YDL_FORMAT_VIDEO, "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [url]
+    rc, out, killed = await run_ydl(args, YDL_TIMEOUT, on_line)
+    made = []
+    for name in sorted(os.listdir(outdir)):
+        if name.startswith("lnk_%s." % stamp):
+            p = os.path.join(outdir, name)
+            if name.endswith((".part", ".ytdl")) or not os.path.isfile(p):
+                continue
+            if os.path.getsize(p) > 0:
+                made.append(p)
+    if not made:
+        log.warning("download failed rc=%s killed=%s :: %s", rc, killed, (out or "")[-500:])
+        return None, (ydl_reason(out, "timeout" if killed else "error") + "\n\n" + _first_error(out))
+    path = made[0]
+    if want == "a" and not path.lower().endswith((".mp3", ".m4a", ".opus", ".ogg", ".wav", ".aac", ".flac")):
+        # the source had no separate audio stream, or extraction was skipped
+        mp3 = os.path.splitext(path)[0] + ".mp3"
+        try:
+            await ff(*args_audio(path, mp3), timeout=300)
+            if os.path.exists(mp3) and os.path.getsize(mp3) > 0:
+                path = mp3
+        except Exception as e:  # noqa: BLE001
+            log.warning("audio extraction failed: %s", e)
+    return path, None
+
+
+async def do_link_download(update, ctx, want):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    link = ctx.user_data.get("link")
+    if not link:
+        await msg.reply_text("ابعتلي اللينك تاني.")
+        return
+    url = link["url"]
+    dur = float(link.get("dur") or 0)
+    title = (link.get("title") or "").strip()
+    outdir = os.path.join(WORK, str(update.effective_user.id))
+    os.makedirs(outdir, exist_ok=True)
+    stamp = int(time.time())
+    status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)")
+
+    async with JOB_LOCK:
+        path, err = await _grab(url, want, outdir, stamp, status)
+        if not path:
+            await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
+            return
+
+        info = await probe(path)
+        size = os.path.getsize(path)
+        if want == "v" and size > MAX_OUT:
+            if dur and dur > 240:
+                await edit_status(
+                    status,
+                    "الفيديو نزّل بس حجمه %s وده أكبر من حد تيليجرام (50 ميجا)، ومدته %s "
+                    "طويلة على السيرفر عشان أضغطه.\nبنزّل الصوت بدالها..." % (mb(size), hms(dur)),
+                )
+                want = "a"
+                stamp = int(time.time())
+                path, err = await _grab(url, "a", outdir, stamp, status)
+                if not path:
+                    await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
+                    return
+                info = await probe(path)
+                size = os.path.getsize(path)
+            else:
+                await edit_status(status, "بنضغط الفيديو عشان يبقى تحت 50 ميجا... 🗜️")
+                small = os.path.join(outdir, "lnk_%s_small.mp4" % stamp)
+                try:
+                    await ff(*args_compress(path, small), timeout=480)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("compress failed: %s", e)
+                    small = None
+                if small and os.path.exists(small) and 0 < os.path.getsize(small) <= MAX_OUT:
+                    path = small
+                    info = await probe(path)
+                    size = os.path.getsize(path)
+
+        if size > MAX_OUT:
+            await edit_status(
+                status,
+                "نزّلته بس حجمه %s وأكبر من حد تيليجرام (50 ميجا) حتى بعد الضغط.\n"
+                "اختار 🎵 صوت MP3 وأنا أبعتهالك." % mb(size),
+            )
+            return
+
+        await edit_status(status, "بنرفع على تيليجرام... 📤")
+        real_dur = int(info.get("duration") or dur or 0)
+        ctx.user_data["media"] = {
+            "path": path, "kind": "audio" if want == "a" else "video",
+            "dur": real_dur, "w": info.get("width", 0), "h": info.get("height", 0),
+        }
+        caption = ("🎵 " + title) if want == "a" else ("🎬 " + title)
+        try:
+            with open(path, "rb") as fh:
+                if want == "a":
+                    await msg.reply_audio(audio=fh, title=title[:60] or "audio",
+                                          caption=caption, reply_markup=kb_audio())
+                else:
+                    await msg.reply_video(video=fh, caption=caption, duration=real_dur,
+                                          width=info.get("width", 0), height=info.get("height", 0),
+                                          supports_streaming=True, reply_markup=kb_video())
+        except Exception as e:  # noqa: BLE001
+            log.exception("upload failed")
+            await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل: %s" % str(e)[:150])
+            return
+        await edit_status(status, "خلص ✅")
 
 
 # --------------------------------------------------------------------------
@@ -493,6 +864,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["voice"] = data.split(":")[1]
         which = "شاكر (راجل)" if ctx.user_data["voice"] == "m" else "سلمى (بنت)"
         await msg.reply_text(f"تمام، الصوت بقى {which}. ابعتلي الكلام.")
+        return
+
+    if data.startswith("lnk:"):
+        await do_link_download(update, ctx, data.split(":")[1])
         return
 
     if not m:
@@ -713,6 +1088,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
         return
 
+    # a link -> download it
+    hit = URL_RE.search(text)
+    if hit:
+        await handle_link(update, ctx, hit.group(0).rstrip(".,،;:)]}>\"'»"))
+        return
+
     # plain text -> text to speech
     if len(text) > 2500:
         await update.message.reply_text("الكلام طويل أوي. قسّمه لجزئين وابعتهم واحد ورا التاني.")
@@ -778,13 +1159,19 @@ class Health(BaseHTTPRequestHandler):
 
 
 def start_health():
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Health)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("health server on :%s", PORT)
+    """Optional: a port clash or a blocked bind must never stop the bot."""
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", PORT), Health)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        log.info("health server on :%s", PORT)
+    except Exception as e:  # noqa: BLE001
+        log.warning("health server could not start on :%s (%s) - continuing", PORT, e)
 
 
 # --------------------------------------------------------------------------
 async def post_init(app: Application):
+    rc, out, _ = await run_ydl(["--version"], 60)
+    log.info("yt-dlp version rc=%s :: %s", rc, (out or "").strip().splitlines()[-1:] or "")
     await app.bot.set_my_commands([
         BotCommand("start", "ابدأ من هنا"),
         BotCommand("help", "كل اللي البوت بيعمله"),
@@ -833,6 +1220,7 @@ def main():
             drop_pending_updates=False,
         )
         return
+    log.info("python %s | work dir %s", sys.version.split()[0], WORK)
     log.info("ffmpeg=%s ffprobe=%s", FFMPEG, FFPROBE)
     start_health()
     log.info("starting polling")
