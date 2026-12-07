@@ -4375,6 +4375,30 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def on_audio_for_reel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Music or a voice track sent while we wait for the reel's audio."""
+    msg = update.message
+    att = msg.audio or msg.voice or msg.document
+    if att is None:
+        return False
+    user_dir = _scan_dir(update.effective_user.id)
+    os.makedirs(user_dir, exist_ok=True)
+    ext = os.path.splitext(getattr(att, "file_name", "") or "")[1] or ".mp3"
+    path = os.path.join(user_dir, "reelaudio_%d%s" % (int(time.time()), ext))
+    try:
+        tg_file = await att.get_file()
+        await tg_file.download_to_drive(path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("reel audio download failed: %s", e)
+        await msg.reply_text("مش قادر أسحب الملف الصوتي. جرّب تبعته تاني.")
+        return True
+    ctx.user_data["await"] = None
+    ctx.user_data["media"] = {"path": path, "kind": "audio", "dur": 0, "w": 0, "h": 0}
+    await msg.reply_text("الصوت اتسجّل 🎵 اضغط الزرار عشان أعمل الفيديو.",
+                         reply_markup=kb_vid())
+    return True
+
+
 async def on_audio_for_merge(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Audio sent while we are waiting for a merge track."""
     if ctx.user_data.get("await") != "merge":
@@ -4449,6 +4473,9 @@ def main():
     async def route_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if ctx.user_data.get("await") == "merge":
             if await on_audio_for_merge(update, ctx):
+                return
+        if ctx.user_data.get("await") == "vidaudio":
+            if await on_audio_for_reel(update, ctx):
                 return
         await on_media(update, ctx)
 
