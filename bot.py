@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +45,27 @@ VOICES = {"f": "ar-EG-SalmaNeural", "m": "ar-EG-ShakirNeural"}
 JOB_LOCK = asyncio.Semaphore(1)
 
 
+def _resolve_bin(name, env_key):
+    """System binary if present, otherwise the static build that static-ffmpeg ships."""
+    p = os.environ.get(env_key)
+    if p and os.path.exists(p):
+        return p
+    p = shutil.which(name)
+    if p:
+        return p
+    try:
+        import static_ffmpeg
+
+        static_ffmpeg.add_paths()
+    except Exception:  # noqa: BLE001
+        pass
+    return shutil.which(name) or name
+
+
+FFMPEG = _resolve_bin("ffmpeg", "FFMPEG_BIN")
+FFPROBE = _resolve_bin("ffprobe", "FFPROBE_BIN")
+
+
 # --------------------------------------------------------------------------
 # process helpers
 # --------------------------------------------------------------------------
@@ -64,14 +86,14 @@ async def _run(cmd, timeout=JOB_TIMEOUT):
 
 async def ff(*args, timeout=JOB_TIMEOUT):
     return await _run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1", *args],
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-threads", "1", *args],
         timeout=timeout,
     )
 
 
 async def probe(path):
     out = await _run(
-        ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+        [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
         timeout=90,
     )
     data = json.loads(out.decode("utf-8", "ignore") or "{}")
@@ -104,7 +126,9 @@ def mb(n):
 # ffmpeg recipes
 # --------------------------------------------------------------------------
 def args_mp4(inp, out):
-    return ["-i", inp, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+    # cap the width: a 256 MB host cannot encode 1080p in one thread
+    return ["-i", inp, "-vf", "scale='min(1280,iw)':-2",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart", out]
 
@@ -132,7 +156,8 @@ def args_compress(inp, out):
 def args_trim(inp, out, start, dur, kind):
     a = ["-ss", str(start), "-i", inp, "-t", str(dur)]
     if kind == "video":
-        a += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+        a += ["-vf", "scale='min(1280,iw)':-2",
+              "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
               "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k"]
     else:
         a += ["-vn", "-c:a", "libmp3lame", "-b:a", "128k"]
@@ -797,6 +822,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     if mode == "webhook" and public_url.startswith("https://"):
         path = "/tg/" + str(abs(hash(TOKEN)) % 10 ** 12)
+        log.info("ffmpeg=%s ffprobe=%s", FFMPEG, FFPROBE)
         log.info("starting webhook mode on %s%s", public_url, path)
         app.run_webhook(
             listen="0.0.0.0",
@@ -807,6 +833,7 @@ def main():
             drop_pending_updates=False,
         )
         return
+    log.info("ffmpeg=%s ffprobe=%s", FFMPEG, FFPROBE)
     start_health()
     log.info("starting polling")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
