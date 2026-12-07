@@ -1294,6 +1294,7 @@ def kb_tools_menu():
         [_btn("🔤 ترجمة", "x:tr")],
         [_btn("🔊 نص ← صوت", "x:tts"), _btn("ℹ️ معلومات ملف", "x:info")],
         [_btn("🧮 حاسبة وعملات", "x:calc"), _btn("🔗 تنزيل من لينك", "x:linkhint")],
+        [_btn("🛒 عروض الجروبات", "deals:now"), _btn("🕌 إسلاميات", "menu:deen")],
         [_btn("⬅️ رجوع", "menu:main")],
     ])
 
@@ -1348,13 +1349,15 @@ MENU_TEXTS = {
     "files": "🖼️ *صور وملفات*\nصوّر ورقة أو ابعت PDF، وبعدين اختار:",
     "tools": "🧰 *أدوات*",
     "ai": "🤖 *ذكاء اصطناعي*\nاختار اللي محتاجه:",
+    "deen": "🕌 *إسلاميات*\nاختار:",
 }
 
 
 async def show_menu(update, ctx, which):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     kbs = {"main": kb_main, "video": kb_video_menu, "audio": kb_audio_menu,
-           "files": kb_files_menu, "tools": kb_tools_menu, "ai": kb_ai_menu}
+           "files": kb_files_menu, "tools": kb_tools_menu, "ai": kb_ai_menu,
+           "deen": kb_deen}
     if which == "help":
         try:
             await msg.edit_text(HELP_TEXT, parse_mode="Markdown", reply_markup=kb_main())
@@ -4144,6 +4147,470 @@ async def do_ai_retry(update, ctx, kind):
 
 
 # --------------------------------------------------------------------------
+# group deals watcher: read offer messages from his groups, digest on demand
+# --------------------------------------------------------------------------
+DEAL_DIR = os.path.join(WORK, "groups")
+DEAL_MAX_PER_GROUP = 300
+DEAL_KEEP_DAYS = 3
+DEAL_MAX_GROUPS = 40
+DEAL_MAX_TOTAL_MB = 5
+DEAL_WORDS = re.compile(
+    r"خصم|تخفيض|عرض|عروض|كود|كوبون|كوبونات|برومو|خصومات|%|٪|جنيه|ج\.م|"
+    r"EGP|coupon|promo|discount|sale|offer|deal", re.I)
+DEAL_URL = re.compile(r"https?://[^\s<>\"']+|t\.me/[^\s<>\"']+")
+DEAL_CODE = re.compile(
+    r"(?:كود|كود الخصم|كوبون|code|coupon|promo)[\s:\-–]*([A-Za-z0-9_\-]{3,24})", re.I)
+DEEN_WORDS = re.compile(
+    r"قرآن|القرآن|آية|اية|سورة|سوره|ذكر|أذكار|اذكار|حديث|دعاء|سبحان|الحمد لله|"
+    r"لا إله إلا الله|اللهم|استغفار|أستغفر|تسبيح|صدقة|صلى الله عليه وسلم|ﷺ|"
+    r"تقبل الله|جزاك الله|رمضان|تلاوة|الشيخ", re.I)
+DEEN_ONLY = re.compile(r"^\s*(?:https?://|t\.me/)", re.I)
+
+
+def classify_group_text(text):
+    """offer / deen / None - plain code, no model."""
+    t = text or ""
+    has_price = bool(re.search(r"\d+\s*%|٪|جنيه|ج\.م|EGP|coupon|promo|كود|خصم|تخفيض|عرض", t, re.I))
+    if has_price:
+        return "offer"
+    if DEEN_WORDS.search(t) and len(t) > 25:
+        return "deen"
+    return None
+
+
+def _deal_dir():
+    os.makedirs(DEAL_DIR, exist_ok=True)
+    return DEAL_DIR
+
+
+def _deal_state_path():
+    return os.path.join(_deal_dir(), "state.json")
+
+
+def deal_state():
+    try:
+        with open(_deal_state_path(), encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def deal_save_state(st):
+    try:
+        tmp = _deal_state_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh, ensure_ascii=False)
+        os.replace(tmp, _deal_state_path())
+    except Exception as e:  # noqa: BLE001
+        log.warning("deal state save failed: %s", e)
+
+
+def _deal_file(chat_id):
+    safe = re.sub(r"[^0-9\-]", "", str(chat_id)) or "x"
+    return os.path.join(_deal_dir(), safe + ".jsonl")
+
+
+def _deal_trim(path, keep_days=DEAL_KEEP_DAYS, keep_n=DEAL_MAX_PER_GROUP):
+    """Drop old lines and cap the file, so the disk cannot fill up."""
+    cutoff = time.time() - keep_days * 86400
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if float(row.get("t") or 0) >= cutoff:
+                    rows.append(row)
+    except FileNotFoundError:
+        return 0
+    rows = rows[-keep_n:]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+    return len(rows)
+
+
+def group_store(chat_id, title, text, sender=""):
+    """Append one group message if it is an offer or a religious post."""
+    text = (text or "").strip()
+    if len(text) < 8 or len(text) > 2000:
+        return False
+    kind = classify_group_text(text)
+    if kind is None:
+        return False
+    d = _deal_dir()
+    path = _deal_file(chat_id)
+    row = {"t": time.time(), "chat": str(chat_id), "title": (title or str(chat_id))[:80],
+           "from": (sender or "")[:60], "kind": kind, "text": text}
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as e:  # noqa: BLE001
+        log.warning("group store failed: %s", e)
+        return False
+    _deal_trim(path)
+    # global guard: oldest files go first when the folder gets big
+    try:
+        files = [(os.path.getmtime(f), f) for f in glob.glob(os.path.join(d, "*.jsonl"))]
+        total = sum(os.path.getsize(f) for _, f in files)
+        if len(files) > DEAL_MAX_GROUPS or total > DEAL_MAX_TOTAL_MB * 1024 * 1024:
+            files.sort()
+            while files and (len(files) > DEAL_MAX_GROUPS
+                             or total > DEAL_MAX_TOTAL_MB * 1024 * 1024):
+                _, old = files.pop(0)
+                total -= os.path.getsize(old)
+                os.remove(old)
+    except Exception as e:  # noqa: BLE001
+        log.warning("deal prune failed: %s", e)
+    return True
+
+
+def deal_digest(hours=24, kind="offer"):
+    """Plain-code digest: no model call, so it is instant and free."""
+    cutoff = time.time() - hours * 3600
+    per_group = {}
+    seen = set()
+    for path in glob.glob(os.path.join(_deal_dir(), "*.jsonl")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if float(row.get("t") or 0) < cutoff:
+                        continue
+                    text = row.get("text") or ""
+                    row_kind = row.get("kind") or classify_group_text(text)
+                    if row_kind != kind:
+                        continue
+                    key = re.sub(r"\s+", " ", text)[:120]
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    per_group.setdefault(row.get("title") or row.get("chat") or "جروب",
+                                         []).append((float(row.get("t") or 0), text))
+        except FileNotFoundError:
+            continue
+    if not per_group:
+        return ""
+    total = sum(len(v) for v in per_group.values())
+    if kind == "deen":
+        lines = ["🕌 منشورات دينية آخر ٢٤ ساعة — %d منشور من %d جروب" % (total, len(per_group)), ""]
+    else:
+        lines = ["🛒 عروض آخر ٢٤ ساعة — %d عرض من %d جروب" % (total, len(per_group)), ""]
+    for title, items in sorted(per_group.items(), key=lambda kv: -len(kv[1])):
+        lines.append("▫️ %s" % title[:60])
+        for _, text in items[:12]:
+            one = re.sub(r"\s+", " ", text).strip()
+            code = DEAL_CODE.search(one)
+            url = DEAL_URL.search(one)
+            bit = one[:170]
+            if code and code.group(1).lower() not in bit.lower():
+                bit += " | كود: " + code.group(1)
+            if url and url.group(0) not in bit:
+                bit += " — " + url.group(0)[:80]
+            lines.append("• " + bit)
+            if sum(len(x) for x in lines) > 3400:
+                lines.append("... وفيه عروض تانية كتير، اسأل تاني بعد شوية.")
+                return "\n".join(lines)
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+async def on_group_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """A message in one of his groups: store offers, never reply."""
+    msg = update.message
+    chat = update.effective_chat
+    if msg is None or chat is None:
+        return
+    text = (msg.text or msg.caption or "").strip()
+    if not text:
+        return
+    sender = ""
+    try:
+        sender = (msg.from_user.full_name or "") if msg.from_user else ""
+    except Exception:  # noqa: BLE001
+        sender = ""
+    try:
+        await asyncio.to_thread(group_store, chat.id, chat.title, text, sender)
+    except Exception as e:  # noqa: BLE001
+        log.warning("group capture failed: %s", e)
+    return
+
+
+def kb_deals():
+    return InlineKeyboardMarkup([
+        [_btn("🛒 عروض آخر ٢٤ ساعة", "deals:now")],
+        [_btn("⏰ ابعتهم مرتين يوميًا (٩ص و٩م)", "deals:twice")],
+        [_btn("📊 كام رسالة متخزنة؟", "deals:stat"), _btn("⬅️ رجوع", "menu:tools")],
+    ])
+
+
+async def do_deals(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    if update.effective_chat and update.effective_chat.type != "private":
+        return
+    digest = await asyncio.to_thread(deal_digest)
+    if not digest:
+        await msg.reply_text(
+            "مفيش عروض متسجلة في آخر ٢٤ ساعة.\n"
+            "لو لسه مضفتنيش في الجروبات: ضيف البوت في الجروب، وقفل Group Privacy من BotFather. "
+            "وخد بالك إني بقرا الرسايل الجديدة بس — اللي فات مش بيتسجل.",
+            reply_markup=kb_deals())
+        return
+    await send_long(msg, digest, kb_deals())
+
+
+async def do_deen_digest(update, ctx, kind="deen"):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    digest = await asyncio.to_thread(deal_digest, 24, kind)
+    if not digest:
+        await msg.reply_text(
+            "مفيش منشورات دينية متسجلة في آخر ٢٤ ساعة.\n"
+            "ضيفني في جروبات الأذكار والقرآن، وخد بالك إني بقرا الرسايل الجديدة بس.",
+            reply_markup=kb_deen())
+        return
+    await send_long(msg, digest, kb_deen())
+
+
+async def deals_toggle(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    if update.effective_chat and update.effective_chat.type != "private":
+        return
+    st = await asyncio.to_thread(deal_state)
+    st["owner"] = update.effective_chat.id
+    st["twice"] = not bool(st.get("twice"))
+    await asyncio.to_thread(deal_save_state, st)
+    if st["twice"]:
+        await msg.reply_text("تمام ✅ هبعتلك العروض كل يوم الساعة ٩ الصبح و٩ بالليل.",
+                             reply_markup=kb_deals())
+    else:
+        await msg.reply_text("قفلت التقرير التلقائي. تفضل تقدر تطلب العروض وقت ما تحب.",
+                             reply_markup=kb_deals())
+
+
+async def deals_stat(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    rows, groups, size = 0, 0, 0
+    for path in glob.glob(os.path.join(_deal_dir(), "*.jsonl")):
+        groups += 1
+        size += os.path.getsize(path)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                rows += sum(1 for _ in fh)
+        except OSError:
+            pass
+    st = await asyncio.to_thread(deal_state)
+    await msg.reply_text(
+        "📊 متخزن عندي %d رسالة (عروض ومنشورات) من %d جروب (%.1f كيلو).\n"
+        "بمسح أي حاجة أقدم من ٣ أيام، وبسيب آخر ٣٠٠ رسالة لكل جروب.\n"
+        "التقرير التلقائي: %s" % (rows, groups, size / 1024.0,
+                                  "شغال" if st.get("twice") else "مقفول"),
+        reply_markup=kb_deals())
+
+
+async def deals_tick(app):
+    """Twice a day at 9:00 and 21:00 Cairo time, only if he asked for it."""
+    st = await asyncio.to_thread(deal_state)
+    if not st.get("twice") or not st.get("owner"):
+        return
+    lt = time.localtime()
+    slot = "am" if lt.tm_hour == 9 else ("pm" if lt.tm_hour == 21 else None)
+    if not slot:
+        return
+    key = time.strftime("%Y-%m-%d", lt) + slot
+    if st.get("last") == key:
+        return
+    offers = await asyncio.to_thread(deal_digest, 24, "offer")
+    deen = await asyncio.to_thread(deal_digest, 24, "deen")
+    st["last"] = key
+    await asyncio.to_thread(deal_save_state, st)
+    if not offers and not deen:
+        return
+    digest = "\n\n".join(x for x in (offers, deen) if x)
+    try:
+        await app.bot.send_message(st["owner"], digest[:4000])
+    except Exception as e:  # noqa: BLE001
+        log.warning("deal digest send failed: %s", e)
+
+
+async def deals_loop(app):
+    await asyncio.sleep(90)
+    while True:
+        try:
+            await deals_tick(app)
+        except Exception as e:  # noqa: BLE001
+            log.warning("deals loop: %s", e)
+        await asyncio.sleep(600)
+
+
+# --------------------------------------------------------------------------
+# islamic bits: verse of the day, adhkar, prayer times for Port Said
+# --------------------------------------------------------------------------
+PRAYER_LAT, PRAYER_LON = 31.2653, 32.3019
+DEEN_CACHE = os.path.join(WORK, "deen_cache.json")
+AYAH_REFS = [
+    "2:255", "2:286", "3:139", "3:159", "3:200", "4:103", "6:17", "7:96", "9:51",
+    "10:62", "11:88", "13:11", "13:28", "14:7", "16:97", "17:80", "18:10", "20:114",
+    "21:87", "24:35", "25:74", "29:69", "33:3", "33:41", "39:53", "40:60", "41:30",
+    "49:13", "55:13", "57:4", "59:22", "64:11", "65:3", "67:1", "94:5", "94:6",
+    "103:3", "112:1",
+]
+ADHKAR_MORNING = [
+    ("آية الكرسي", "اقرأها مرة واحدة في الصباح."),
+    ("أَصْبَحْنَا وَأَصْبَحَ الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا شَرِيكَ لَهُ.", "مرة واحدة"),
+    ("اللَّهُمَّ بِكَ أَصْبَحْنَا، وَبِكَ أَمْسَيْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ النُّشُورُ.", "مرة واحدة"),
+    ("حَسْبِيَ اللَّهُ لَا إِلَهَ إِلَّا هُوَ عَلَيْهِ تَوَكَّلْتُ وَهُوَ رَبُّ الْعَرْشِ الْعَظِيمِ.", "٧ مرات"),
+    ("أَعُوذُ بِكَلِمَاتِ اللَّهِ التَّامَّاتِ مِنْ شَرِّ مَا خَلَقَ.", "٣ مرات"),
+    ("سُبْحَانَ اللَّهِ وَبِحَمْدِهِ.", "١٠٠ مرة"),
+    ("رَضِيتُ بِاللَّهِ رَبًّا، وَبِالْإِسْلَامِ دِينًا، وَبِمُحَمَّدٍ ﷺ نَبِيًّا.", "٣ مرات"),
+]
+ADHKAR_EVENING = [
+    ("آية الكرسي", "اقرأها مرة واحدة في المساء."),
+    ("أَمْسَيْنَا وَأَمْسَى الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا شَرِيكَ لَهُ.", "مرة واحدة"),
+    ("اللَّهُمَّ بِكَ أَمْسَيْنَا، وَبِكَ أَصْبَحْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ الْمَصِيرُ.", "مرة واحدة"),
+    ("حَسْبِيَ اللَّهُ لَا إِلَهَ إِلَّا هُوَ عَلَيْهِ تَوَكَّلْتُ وَهُوَ رَبُّ الْعَرْشِ الْعَظِيمِ.", "٧ مرات"),
+    ("أَعُوذُ بِكَلِمَاتِ اللَّهِ التَّامَّاتِ مِنْ شَرِّ مَا خَلَقَ.", "٣ مرات"),
+    ("سُبْحَانَ اللَّهِ وَبِحَمْدِهِ.", "١٠٠ مرة"),
+    ("رَضِيتُ بِاللَّهِ رَبًّا، وَبِالْإِسْلَامِ دِينًا، وَبِمُحَمَّدٍ ﷺ نَبِيًّا.", "٣ مرات"),
+]
+
+
+def _deen_cache_load():
+    try:
+        with open(DEEN_CACHE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _deen_cache_save(data):
+    try:
+        tmp = DEEN_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, DEEN_CACHE)
+    except Exception as e:  # noqa: BLE001
+        log.warning("deen cache save failed: %s", e)
+
+
+def _http_json(url, timeout=20):
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def prayer_times_today():
+    """Port Said, Egyptian General Authority method (5). Cached per day."""
+    import urllib.parse
+
+    day = time.strftime("%Y-%m-%d")
+    cache = _deen_cache_load()
+    if cache.get("prayer_day") == day and cache.get("prayer"):
+        return cache["prayer"]
+    q = urllib.parse.urlencode({
+        "latitude": PRAYER_LAT, "longitude": PRAYER_LON, "method": 5,
+        "timezonestring": "Africa/Cairo",
+    })
+    data = _http_json("https://api.aladhan.com/v1/timings?" + q, timeout=25)["data"]
+    t = data["timings"]
+    hij = data.get("date", {}).get("hijri", {})
+    out = {
+        "day": day,
+        "hijri": "%s %s %s" % (hij.get("day", ""), hij.get("month", {}).get("ar", ""),
+                               hij.get("year", "")),
+        "times": {k: t[k][:5] for k in ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha")},
+        "method": (data.get("meta") or {}).get("method", {}).get("name", ""),
+    }
+    cache["prayer_day"] = day
+    cache["prayer"] = out
+    _deen_cache_save(cache)
+    return out
+
+
+def ayah_today():
+    """One verse, stable for the whole day, cached."""
+    day = time.strftime("%Y-%m-%d")
+    cache = _deen_cache_load()
+    if cache.get("ayah_day") == day and cache.get("ayah"):
+        return cache["ayah"]
+    idx = int(time.strftime("%j")) % len(AYAH_REFS)
+    ref = AYAH_REFS[idx]
+    data = _http_json("https://api.alquran.cloud/v1/ayah/" + ref, timeout=25)["data"]
+    out = {"ref": ref, "surah": data["surah"]["name"], "n": data["numberInSurah"],
+           "text": data["text"], "day": day}
+    cache["ayah_day"] = day
+    cache["ayah"] = out
+    _deen_cache_save(cache)
+    return out
+
+
+def kb_deen():
+    return InlineKeyboardMarkup([
+        [_btn("📖 آية اليوم", "deen:ayah"), _btn("📿 أذكار", "deen:adhkar")],
+        [_btn("🕌 مواقيت الصلاة", "deen:prayer")],
+        [_btn("🛒 عروض الجروبات", "deals:now"), _btn("🕌 قرآن الجروبات", "deals:quran")],
+        [_btn("📿 أذكار الجروبات", "deals:adhkar")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+async def do_ayah(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    try:
+        a = await asyncio.to_thread(ayah_today)
+    except Exception as e:  # noqa: BLE001
+        log.warning("ayah failed: %s", e)
+        await msg.reply_text("مش قادر أجيب الآية دلوقتي. جرّب تاني بعد شوية.",
+                             reply_markup=kb_deen())
+        return
+    await send_long(msg, "📖 %s — آية %s\n\n%s" % (a["surah"], a["n"], a["text"]),
+                    kb_deen())
+
+
+async def do_adhkar(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    hour = time.localtime().tm_hour
+    morning = 4 <= hour < 16
+    items = ADHKAR_MORNING if morning else ADHKAR_EVENING
+    head = "📿 أذكار الصباح" if morning else "📿 أذكار المساء"
+    lines = [head, ""]
+    for text, count in items:
+        lines.append("• " + text + "  (" + count + ")")
+    await send_long(msg, "\n".join(lines), kb_deen())
+
+
+async def do_prayer(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    try:
+        p = await asyncio.to_thread(prayer_times_today)
+    except Exception as e:  # noqa: BLE001
+        log.warning("prayer failed: %s", e)
+        await msg.reply_text("مش قادر أجيب المواقيت دلوقتي. جرّب تاني بعد شوية.",
+                             reply_markup=kb_deen())
+        return
+    t = p["times"]
+    body = (
+        "🕌 مواقيت الصلاة في بورسعيد — %s\n%s هـ\n\n"
+        "الفجر: %s\nالشروق: %s\nالظهر: %s\nالعصر: %s\nالمغرب: %s\nالعشاء: %s\n\n"
+        "الطريقة: الهيئة المصرية العامة للمساحة."
+        % (p["day"], p.get("hijri") or "", t["Fajr"], t["Sunrise"], t["Dhuhr"],
+           t["Asr"], t["Maghrib"], t["Isha"])
+    )
+    await send_long(msg, body, kb_deen())
+
+
+# --------------------------------------------------------------------------
 # tool handlers
 # --------------------------------------------------------------------------
 def _pile(ctx):
@@ -4612,6 +5079,40 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await on_tool(update, ctx, data)
         return
 
+    if data.startswith("deen:"):
+        act = data.split(":")[1]
+        if act == "ayah":
+            await do_ayah(update, ctx)
+            return
+        if act == "adhkar":
+            await do_adhkar(update, ctx)
+            return
+        if act == "prayer":
+            await do_prayer(update, ctx)
+            return
+        await msg.reply_text("الزرار ده مش متاح.", reply_markup=kb_deen())
+        return
+
+    if data.startswith("deals:"):
+        act = data.split(":")[1]
+        if act == "now":
+            await do_deals(update, ctx)
+            return
+        if act == "twice":
+            await deals_toggle(update, ctx)
+            return
+        if act == "stat":
+            await deals_stat(update, ctx)
+            return
+        if act == "quran":
+            await do_deen_digest(update, ctx, "deen")
+            return
+        if act == "adhkar":
+            await do_deen_digest(update, ctx, "deen")
+            return
+        await msg.reply_text("الزرار ده مش متاح.")
+        return
+
     if data.startswith("ai:"):
         act = data.split(":")[1]
         if act == "script":
@@ -4954,6 +5455,40 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
     if not text:
         return
+    if update.effective_chat is not None and update.effective_chat.type != "private":
+        # groups: capture offers silently, never answer there
+        try:
+            await on_group_msg(update, ctx)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    try:
+        if update.effective_chat is not None and update.effective_chat.type == "private":
+            st = await asyncio.to_thread(deal_state)
+            if st.get("owner") != update.effective_chat.id:
+                st["owner"] = update.effective_chat.id
+                await asyncio.to_thread(deal_save_state, st)
+    except Exception:  # noqa: BLE001
+        pass
+    word = text.strip().strip("؟!.").strip()
+    if word in ("العروض", "عروض"):
+        await do_deals(update, ctx)
+        return
+    if word in ("القرآن", "القران", "قرآن الجروبات"):
+        await do_deen_digest(update, ctx, "deen")
+        return
+    if word in ("الأذكار", "الاذكار", "أذكار الجروبات"):
+        await do_deen_digest(update, ctx, "deen")
+        return
+    if word in ("آية اليوم", "اية اليوم", "آيه اليوم"):
+        await do_ayah(update, ctx)
+        return
+    if word in ("أذكار", "اذكار"):
+        await do_adhkar(update, ctx)
+        return
+    if word in ("مواقيت الصلاة", "الصلاة", "مواعيد الصلاة"):
+        await do_prayer(update, ctx)
+        return
     awaiting = ctx.user_data.get("await")
     m = ctx.user_data.get("media")
 
@@ -5159,6 +5694,10 @@ def start_health():
 async def post_init(app: Application):
     rc, out, _ = await run_ydl(["--version"], 60)
     log.info("yt-dlp version rc=%s :: %s", rc, (out or "").strip().splitlines()[-1:] or "")
+    try:
+        app.bot_data["deal_task"] = asyncio.create_task(deals_loop(app))
+    except Exception as e:  # noqa: BLE001
+        log.warning("deals loop start failed: %s", e)
     await app.bot.set_my_commands([
         BotCommand("start", "ابدأ من هنا"),
         BotCommand("help", "كل اللي البوت بيعمله"),
@@ -5204,6 +5743,8 @@ def main():
         filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.Document.ALL,
         route_media,
     ))
+    app.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION), on_group_msg))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     if mode == "webhook" and public_url.startswith("https://"):
         path = "/tg/" + str(abs(hash(TOKEN)) % 10 ** 12)
