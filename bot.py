@@ -15,6 +15,11 @@ import sys
 import threading
 import time
 import urllib.parse
+
+try:
+    from PIL import Image
+except Exception:  # noqa: BLE001
+    Image = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # --------------------------------------------------------------------------
@@ -410,7 +415,8 @@ HELP_TEXT = (
     "• تدوير الفيديو 90 / 180 / 270\n"
     "• معلومات الملف: المدة والحجم والدقة\n"
     "• كلام عربي ← ملف صوتي (سلمى أو شاكر)\n"
-    "• ابعت لينك (يوتيوب/تيك توك/فيسبوك/أي موقع) وأنزّل الفيديو أو الصوت\n\n"
+    "• ابعت لينك (يوتيوب/تيك توك/فيسبوك/أي موقع) وأنزّل الفيديو أو الصوت\n"
+    "• صوّر ورقة (فاتورة/إيصال/مستند) وأنا أعدّلها وأعملها PDF أو أطلع النص منها\n\n"
     "*حدود لازم تعرفها:*\n"
     "• أقصى ملف تبعتلياه 20 ميجا (ده حد تيليجرام نفسه، مش البوت).\n"
     "• أقصى حاجة أبعتهالك 50 ميجا.\n"
@@ -897,6 +903,274 @@ async def do_link_download(update, ctx, want):
 
 
 # --------------------------------------------------------------------------
+# document scanning (photos -> clean page, PDF, text)
+# --------------------------------------------------------------------------
+SCAN_MAX_PAGES = 12
+OCR_WIDTH = 1000
+TESS_URL = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/%s.traineddata"
+AR_HINTS = ("من", "في", "على", "الى", "إلى", "ال", "محمد", "شركة", "التاريخ", "رقم", "اسم", "جنيه")
+AR_RE = re.compile(r"[\u0600-\u06FF]")
+LATIN_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.,:/%()-]*")
+
+
+def _scan_dir(uid):
+    d = os.path.join(WORK, str(uid), "scan")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _numpy():
+    import numpy as np
+
+    return np
+
+
+def scan_deskew(img, max_angle=8.0, step=0.5):
+    """Straighten a photographed page by maximising the row projection variance."""
+    np = _numpy()
+    small = img.convert("L").copy()
+    small.thumbnail((900, 900))
+    arr = np.asarray(small, dtype=np.uint8)
+    thr = max(60.0, float(arr.mean()) * 0.80)
+    bw = (arr < thr).astype(np.uint8)
+    best_a, best_s = 0.0, -1.0
+    for a in np.arange(-max_angle, max_angle + 1e-9, step):
+        rot = np.asarray(Image.fromarray(bw * 255).rotate(float(a), resample=Image.BILINEAR))
+        rows = (rot > 127).sum(axis=1).astype(np.float64)
+        score = float(rows.var())
+        if score > best_s:
+            best_a, best_s = float(a), score
+    return img.rotate(best_a, resample=Image.BICUBIC, expand=True, fillcolor="white"), best_a
+
+
+def _box_mean(np, arr, k):
+    p = k // 2
+    a = np.pad(arr.astype(np.float32), p, mode="edge")
+    c = a.cumsum(0).cumsum(1)
+    c = np.pad(c, ((1, 0), (1, 0)))
+    h, w = arr.shape
+    return (c[k:k + h, k:k + w] - c[0:h, k:k + w] - c[k:k + h, 0:w] + c[0:h, 0:w]) / (k * k)
+
+
+def scan_enhance(img, bw=True):
+    """Contrast, sharpen, then a local threshold so paper texture drops out."""
+    from PIL import ImageFilter, ImageOps
+
+    g = ImageOps.autocontrast(img.convert("L"), cutoff=1)
+    g = g.filter(ImageFilter.UnsharpMask(radius=2, percent=120, threshold=3))
+    if not bw:
+        return g.convert("RGB")
+    np = _numpy()
+    arr = np.asarray(g, dtype=np.uint8)
+    k = max(15, (min(arr.shape) // 40) | 1)
+    mean = _box_mean(np, arr, k)
+    out = np.where(arr.astype(np.float32) < mean - 6, 0, 255).astype(np.uint8)
+    return Image.fromarray(out).convert("RGB")
+
+
+def scan_page(path, out_path):
+    """Photo -> straight, high-contrast page saved to disk."""
+    if Image is None:
+        raise RuntimeError("Pillow is not installed")
+    img = Image.open(path)
+    img = img.convert("RGB")
+    deskewed, angle = scan_deskew(img)
+    cleaned = scan_enhance(deskewed, bw=True)
+    cleaned.save(out_path, "PNG")
+    return out_path, angle, cleaned.size
+
+
+def scan_make_pdf(pages, out_path):
+    if Image is None:
+        raise RuntimeError("Pillow is not installed")
+    imgs = [Image.open(p).convert("RGB") for p in pages]
+    imgs[0].save(out_path, "PDF", resolution=150.0, save_all=True, append_images=imgs[1:])
+    return out_path
+
+
+def _tess_bin():
+    for cand in (os.environ.get("TESSERACT_BIN"), shutil.which("tesseract"),
+                 "/usr/bin/tesseract", "/usr/local/bin/tesseract"):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
+def _ensure_tessdata():
+    """Arabic is not in the image; fetch it over 443 into /data and point tesseract at it."""
+    base = os.environ.get("TESSDATA_PREFIX") or os.path.join(WORK, "tessdata")
+    os.makedirs(base, exist_ok=True)
+    import urllib.request
+
+    for lang in ("ara", "eng"):
+        dst = os.path.join(base, lang + ".traineddata")
+        if os.path.exists(dst) and os.path.getsize(dst) > 100000:
+            continue
+        url = TESS_URL % lang
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(dst + ".part", "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+            os.replace(dst + ".part", dst)
+            log.info("fetched %s traineddata (%s bytes)", lang, os.path.getsize(dst))
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not fetch %s traineddata: %s", lang, e)
+            if os.path.exists(dst + ".part"):
+                os.remove(dst + ".part")
+    return base
+
+
+def _orient(text):
+    """Tesseract can return Arabic in visual order; pick whichever reads better."""
+    if not AR_RE.search(text):
+        return text
+    fixed = "\n".join(LATIN_RUN_RE.sub(lambda m: m.group(0)[::-1], line[::-1]) for line in text.splitlines())
+    score_now = sum(text.count(w) for w in AR_HINTS)
+    score_fix = sum(fixed.count(w) for w in AR_HINTS)
+    return fixed if score_fix > score_now else text
+
+
+def scan_ocr(path, tessdata):
+    """One page -> text. Arabic and English in the same pass."""
+    import pytesseract
+
+    binary = _tess_bin()
+    if not binary:
+        raise RuntimeError("tesseract is not installed on this host")
+    pytesseract.pytesseract.tesseract_cmd = binary
+    env_prefix = os.environ.get("TESSDATA_PREFIX")
+    os.environ["TESSDATA_PREFIX"] = tessdata
+    try:
+        img = Image.open(path).convert("L")
+        if img.width > OCR_WIDTH:
+            img = img.resize((OCR_WIDTH, int(img.height * OCR_WIDTH / img.width)), Image.LANCZOS)
+        try:
+            raw = pytesseract.image_to_string(img, lang="ara+eng", config="--psm 3")
+        except Exception:  # noqa: BLE001
+            raw = pytesseract.image_to_string(img, lang="eng", config="--psm 3")
+    finally:
+        if env_prefix is not None:
+            os.environ["TESSDATA_PREFIX"] = env_prefix
+    return _orient(raw).strip()
+
+
+def kb_scan():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📄 PDF واحد", callback_data="scan:pdf"),
+         InlineKeyboardButton("🔤 النص", callback_data="scan:txt")],
+        [InlineKeyboardButton("🗑️ ابدأ من جديد", callback_data="scan:clear")],
+    ])
+
+
+async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """A photographed page: straighten it, keep it in the scan pile."""
+    msg = update.message
+    att = None
+    if msg.photo:
+        att = msg.photo[-1]
+    elif msg.document and (msg.document.mime_type or "").startswith("image/"):
+        att = msg.document
+    if att is None:
+        return
+    pile = ctx.user_data.setdefault("scan", [])
+    if len(pile) >= SCAN_MAX_PAGES:
+        await msg.reply_text("الحد %d صفحة في المرة. اضغط PDF وخلصهم الأول." % SCAN_MAX_PAGES)
+        return
+    status = await msg.reply_text("بجهّز الصفحة... 🖼️")
+    d = _scan_dir(update.effective_user.id)
+    stamp = int(time.time() * 1000)
+    src = os.path.join(d, "src_%s.jpg" % stamp)
+    out = os.path.join(d, "page_%s.png" % stamp)
+    try:
+        f = await att.get_file()
+        await f.download_to_drive(src)
+    except Exception as e:  # noqa: BLE001
+        log.warning("photo download failed: %s", e)
+        await edit_status(status, "مش قادر أسحب الصورة. جرّب تبعتها تاني.")
+        return
+    try:
+        async with JOB_LOCK:
+            _, angle, size = await asyncio.to_thread(scan_page, src, out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("scan prep failed")
+        await edit_status(status, "مش قادر أعدّل الصورة دي. جرّب صورة أوضح.")
+        return
+    pile.append(out)
+    log.info("scan page %d added angle=%.1f size=%s", len(pile), angle, size)
+    await edit_status(
+        status,
+        "صفحة %d جاهزة ✅ (عدّلت الميل %.1f درجة)\n"
+        "ابعت صفحة تانية لو الملف كذا صفحة، أو اختار:" % (len(pile), abs(angle)),
+    )
+    await msg.reply_text("تحب تعمل إيه؟", reply_markup=kb_scan())
+
+
+async def do_scan_pdf(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = ctx.user_data.get("scan") or []
+    if not pile:
+        await msg.reply_text("ابعتلي صورة الورقة الأول.")
+        return
+    status = await msg.reply_text("بجمّع الـ PDF... 📄")
+    out = os.path.join(_scan_dir(update.effective_user.id), "scan_%d.pdf" % int(time.time()))
+    try:
+        await asyncio.to_thread(scan_make_pdf, pile, out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("pdf build failed")
+        await edit_status(status, "مش قادر أجمّع الـ PDF. جرّب تاني.")
+        return
+    size = os.path.getsize(out)
+    if size > MAX_OUT:
+        await edit_status(status, "الـ PDF طلع %s وأكبر من حد تيليجرام (50 ميجا)." % mb(size))
+        return
+    await edit_status(status, "برفع الـ PDF... 📤")
+    try:
+        with open(out, "rb") as fh:
+            await msg.reply_document(document=fh, filename="scan.pdf",
+                                     caption="📄 %d صفحة" % len(pile))
+    except Exception as e:  # noqa: BLE001
+        log.exception("pdf upload failed")
+        await edit_status(status, "الرفع فشل. جرّب تاني.")
+        return
+    await edit_status(status, "خلص ✅")
+
+
+async def do_scan_text(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = ctx.user_data.get("scan") or []
+    if not pile:
+        await msg.reply_text("ابعتلي صورة الورقة الأول.")
+        return
+    status = await msg.reply_text("بقرا الكلام من الصور... 🔤 (ممكن ياخد شوية)")
+    tessdata = await asyncio.to_thread(_ensure_tessdata)
+    parts = []
+    async with JOB_LOCK:
+        for i, page in enumerate(pile, 1):
+            try:
+                txt = await asyncio.to_thread(scan_ocr, page, tessdata)
+            except Exception as e:  # noqa: BLE001
+                log.warning("ocr failed on page %d: %s", i, e)
+                txt = ""
+            parts.append(txt or "(الصفحة %d مقروءتش)" % i)
+            await edit_status(status, "بقرا... صفحة %d من %d 🔤" % (i, len(pile)))
+    text = "\n\n".join(parts).strip()
+    if not text or text.count("مقروءتش") == len(parts):
+        await edit_status(status, "مش قادر أقرا كلام من الصور دي. جرّب صورة أقرب وأوضح.")
+        return
+    out = os.path.join(_scan_dir(update.effective_user.id), "text_%d.txt" % int(time.time()))
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    preview = text[:700]
+    await edit_status(status, "النص جاهز ✅")
+    try:
+        with open(out, "rb") as fh:
+            await msg.reply_document(document=fh, filename="النص.txt", caption=preview[:900])
+    except Exception as e:  # noqa: BLE001
+        log.exception("text upload failed")
+        await msg.reply_text(preview[:3500])
+
+
+# --------------------------------------------------------------------------
 # handlers
 # --------------------------------------------------------------------------
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1002,6 +1276,17 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["voice"] = data.split(":")[1]
         which = "شاكر (راجل)" if ctx.user_data["voice"] == "m" else "سلمى (بنت)"
         await msg.reply_text(f"تمام، الصوت بقى {which}. ابعتلي الكلام.")
+        return
+
+    if data.startswith("scan:"):
+        act = data.split(":")[1]
+        if act == "pdf":
+            await do_scan_pdf(update, ctx)
+        elif act == "txt":
+            await do_scan_text(update, ctx)
+        else:
+            ctx.user_data["scan"] = []
+            await msg.reply_text("مسحت الصفحات. ابعت أول صورة.")
         return
 
     if data.startswith("lnk:"):
@@ -1341,6 +1626,7 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("voice", cmd_voice))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(
         filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.Document.ALL,
         route_media,
