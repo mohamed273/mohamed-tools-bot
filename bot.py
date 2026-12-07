@@ -416,7 +416,17 @@ HELP_TEXT = (
     "• معلومات الملف: المدة والحجم والدقة\n"
     "• كلام عربي ← ملف صوتي (سلمى أو شاكر)\n"
     "• ابعت لينك (يوتيوب/تيك توك/فيسبوك/أي موقع) وأنزّل الفيديو أو الصوت\n"
-    "• صوّر ورقة (فاتورة/إيصال/مستند) وأنا أعدّلها وأعملها PDF أو أطلع النص منها\n\n"
+    "• صوّر ورقة (فاتورة/إيصال/مستند) وأنا أعدّلها وأعملها PDF أو أطلع النص منها\n"
+    "• PDF ← صور، ودمج أكتر من PDF في ملف واحد\n"
+    "• ضغط الصور، وكولاج من كذا صورة\n"
+    "• تغيير صيغة أي صوت أو فيديو (MP4/MKV/WEBM/AVI/MOV/MP3/WAV/OGG/M4A/FLAC/AAC)\n"
+    "• QR كود لأي لينك أو نص\n"
+    "• ترجمة عربي ↔ إنجليزي\n"
+    "• الكتابة على الصورة (اسم أو لوجو)\n"
+    "• معلومات أي ملف بالتفصيل\n"
+    "• النص ← صوت بسرعات مختلفة\n"
+    "• اعمل صورة من وصف بالكلام (واقعي / كرتون / أنمي / ٣د / بوستر)\n\n"
+    "اكتب /menu في أي وقت تفتح القائمة من الأول.\n\n"
     "*حدود لازم تعرفها:*\n"
     "• أقصى ملف تبعتلياه 20 ميجا (ده حد تيليجرام نفسه، مش البوت).\n"
     "• أقصى حاجة أبعتهالك 50 ميجا.\n"
@@ -456,14 +466,15 @@ async def send_result(update, path, caption, as_voice=False, thumb=None):
         await msg.reply_text("حصلت مشكلة وأنا ببعت الملف. جرّب تاني.")
 
 
-async def tts(text, voice, out, tries=3):
+async def tts(text, voice, out, tries=3, rate_pct=0):
     """Edge TTS with retries; the endpoint intermittently closes the socket."""
     import edge_tts
 
+    rate = "%+d%%" % int(rate_pct)
     last = "unknown error"
     for i in range(tries):
         try:
-            await edge_tts.Communicate(text, voice).save(out)
+            await edge_tts.Communicate(text, voice, rate=rate).save(out)
             if os.path.exists(out) and os.path.getsize(out) > 1000:
                 return
             last = "audio came back empty"
@@ -472,7 +483,7 @@ async def tts(text, voice, out, tries=3):
         await asyncio.sleep(2 + 2 * i)
     if voice == VOICES["m"]:
         try:
-            await edge_tts.Communicate(text, "ar-SA-HamedNeural").save(out)
+            await edge_tts.Communicate(text, "ar-SA-HamedNeural", rate=rate).save(out)
             if os.path.exists(out) and os.path.getsize(out) > 1000:
                 return
         except Exception as e:  # noqa: BLE001
@@ -1143,7 +1154,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "صفحة %d جاهزة ✅ (عدّلت الميل %.1f درجة)\n"
         "ابعت صفحة تانية لو الملف كذا صفحة، أو اختار:" % (len(pile), abs(angle)),
     )
-    await msg.reply_text("تحب تعمل إيه؟", reply_markup=kb_scan())
+    await msg.reply_text("تحب تعمل إيه؟", reply_markup=kb_photo())
 
 
 async def do_scan_pdf(update, ctx):
@@ -1212,14 +1223,832 @@ async def do_scan_text(update, ctx):
 
 
 # --------------------------------------------------------------------------
+# menus
+# --------------------------------------------------------------------------
+def _btn(label, data):
+    return InlineKeyboardButton(label, callback_data=data)
+
+
+def kb_main():
+    return InlineKeyboardMarkup([
+        [_btn("🎬 فيديو", "menu:video"), _btn("🎵 صوت", "menu:audio")],
+        [_btn("🖼️ صور وملفات", "menu:files"), _btn("🧰 أدوات", "menu:tools")],
+        [_btn("ℹ️ كل اللي البوت بيعمله", "menu:help")],
+    ])
+
+
+def kb_video_menu():
+    return InlineKeyboardMarkup([
+        [_btn("🎬 MP4", "op:mp4"), _btn("🔊 MP3", "op:mp3"), _btn("🗜️ ضغط", "op:compress")],
+        [_btn("✂️ قص", "op:trim"), _btn("📐 مقاس", "op:aspect"), _btn("⏩ سرعة", "op:speed")],
+        [_btn("🖼️ صورة", "op:frame"), _btn("🎞️ GIF", "op:gif"), _btn("🔄 تدوير", "op:rotate")],
+        [_btn("🔇 بدون صوت", "op:mute"), _btn("🎵 دمج صوت", "op:merge"), _btn("ℹ️ معلومات", "x:info")],
+        [_btn("🔁 صيغة تانية", "x:fmt"), _btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_audio_menu():
+    return InlineKeyboardMarkup([
+        [_btn("🔊 MP3", "op:mp3"), _btn("💿 WAV", "op:wav"), _btn("🎧 OGG", "op:ogg")],
+        [_btn("🎙️ رسالة صوتية", "op:voice"), _btn("⏩ سرعة", "op:speed")],
+        [_btn("ℹ️ معلومات", "x:info"), _btn("🔁 صيغة تانية", "x:fmt")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_files_menu():
+    return InlineKeyboardMarkup([
+        [_btn("📄 صور ← PDF", "x:scanhint"), _btn("🖼️ PDF ← صور", "x:pdf2img")],
+        [_btn("📎 دمج PDF", "x:mergepdf"), _btn("🗜️ ضغط صورة", "x:imgcompress")],
+        [_btn("🖼️ كولاج صور", "x:collage"), _btn("✏️ اكتب على صورة", "x:write")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_tools_menu():
+    return InlineKeyboardMarkup([
+        [_btn("🎨 اعمل صورة", "x:img"), _btn("🔳 QR كود", "x:qr")],
+        [_btn("🔤 ترجمة", "x:tr")],
+        [_btn("🔊 نص ← صوت", "x:tts"), _btn("ℹ️ معلومات ملف", "x:info")],
+        [_btn("🔗 تنزيل من لينك", "x:linkhint")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_formats_video():
+    return InlineKeyboardMarkup([
+        [_btn("MP4", "x:fmt:mp4"), _btn("MKV", "x:fmt:mkv"), _btn("WEBM", "x:fmt:webm")],
+        [_btn("AVI", "x:fmt:avi"), _btn("MOV", "x:fmt:mov"), _btn("GIF", "x:fmt:gif")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_formats_audio():
+    return InlineKeyboardMarkup([
+        [_btn("MP3", "x:fmt:mp3"), _btn("WAV", "x:fmt:wav"), _btn("OGG", "x:fmt:ogg")],
+        [_btn("M4A", "x:fmt:m4a"), _btn("FLAC", "x:fmt:flac"), _btn("AAC", "x:fmt:aac")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_tts_rates():
+    return InlineKeyboardMarkup([
+        [_btn("🐢 بطيء", "x:tts:-25"), _btn("➡️ عادي", "x:tts:0"), _btn("🐇 سريع", "x:tts:40")],
+        [_btn("⚡ سريع جداً", "x:tts:80")],
+        [_btn("🎙️ بنت (سلمى)", "ttsv:f"), _btn("🎙️ راجل (شاكر)", "ttsv:m")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_photo():
+    return InlineKeyboardMarkup([
+        [_btn("📄 PDF واحد", "scan:pdf"), _btn("🔤 النص", "scan:txt")],
+        [_btn("🗜️ ضغط", "x:imgcompress"), _btn("🖼️ كولاج", "x:collage")],
+        [_btn("✏️ اكتب عليها", "x:write"), _btn("ℹ️ معلومات", "x:info")],
+        [_btn("🗑️ ابدأ من جديد", "scan:clear")],
+    ])
+
+
+def kb_pdf():
+    return InlineKeyboardMarkup([
+        [_btn("🖼️ حوّله صور", "x:pdf2img"), _btn("📎 ادمج الكل", "x:mergepdf")],
+        [_btn("🗑️ ابدأ من جديد", "x:pdfclear")],
+    ])
+
+
+MENU_TEXTS = {
+    "main": "أهلاً 👋 اختار القسم اللي محتاجه:",
+    "video": "🎬 *فيديو*\nابعت الفيديو الأول، وبعدين اختار اللي عايزه:",
+    "audio": "🎵 *صوت*\nابعت الملف الصوتي الأول، وبعدين اختار:",
+    "files": "🖼️ *صور وملفات*\nصوّر ورقة أو ابعت PDF، وبعدين اختار:",
+    "tools": "🧰 *أدوات*",
+}
+
+
+async def show_menu(update, ctx, which):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    kbs = {"main": kb_main, "video": kb_video_menu, "audio": kb_audio_menu,
+           "files": kb_files_menu, "tools": kb_tools_menu}
+    if which == "help":
+        try:
+            await msg.edit_text(HELP_TEXT, parse_mode="Markdown", reply_markup=kb_main())
+        except Exception:  # noqa: BLE001
+            await msg.reply_text(HELP_TEXT, parse_mode="Markdown", reply_markup=kb_main())
+        return
+    text = MENU_TEXTS.get(which, MENU_TEXTS["main"])
+    kb = kbs.get(which, kb_main)()
+    try:
+        await msg.edit_text(text, parse_mode="Markdown", reply_markup=kb)
+    except Exception:  # noqa: BLE001
+        await msg.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+
+
+# --------------------------------------------------------------------------
+# extra tools (images, pdf, qr, translation, text-on-image, file info)
+# --------------------------------------------------------------------------
+FONT_URL = ("https://github.com/google/fonts/raw/main/ofl/notonaskharabic/"
+            "NotoNaskhArabic%5Bwght%5D.ttf")
+
+
+def _pil():
+    if Image is None:
+        raise RuntimeError("Pillow is not installed")
+    return Image
+
+
+def img_compress(path, out, max_side=1600, quality=72):
+    Image = _pil()
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    if max(w, h) > max_side:
+        scale = max_side / float(max(w, h))
+        img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+    img.save(out, "JPEG", quality=quality, optimize=True)
+    return out
+
+
+def make_collage(paths, out, cell=760):
+    Image = _pil()
+    import math
+
+    n = len(paths)
+    cols = int(math.ceil(math.sqrt(n)))
+    rows = int(math.ceil(n / float(cols)))
+    canvas = Image.new("RGB", (cols * cell, rows * cell), (255, 255, 255))
+    for i, p in enumerate(paths):
+        img = Image.open(p).convert("RGB")
+        img.thumbnail((cell, cell), Image.LANCZOS)
+        x = (i % cols) * cell + (cell - img.width) // 2
+        y = (i // cols) * cell + (cell - img.height) // 2
+        canvas.paste(img, (x, y))
+    canvas.save(out, "JPEG", quality=88)
+    return out
+
+
+def _ensure_font():
+    d = os.path.join(WORK, "fonts")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "arabic.ttf")
+    if os.path.exists(p) and os.path.getsize(p) > 50000:
+        return p
+    import urllib.request
+
+    req = urllib.request.Request(FONT_URL, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as resp, open(p + ".part", "wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    os.replace(p + ".part", p)
+    log.info("font ready %s bytes", os.path.getsize(p))
+    return p
+
+
+def _shape_ar(text):
+    """Pillow with raqm shapes Arabic itself; without it, reshape and reorder by hand."""
+    try:
+        from PIL import features
+
+        if features.check("raqm"):
+            return text
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        return get_display(arabic_reshaper.reshape(text))
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def write_on_image(path, out, text, where="bottom"):
+    """Put a caption on the image; Arabic is shaped so the letters join properly."""
+    Image = _pil()
+    from PIL import ImageDraw, ImageFont
+
+    shown = _shape_ar(text)
+    img = Image.open(path).convert("RGB")
+    font = ImageFont.truetype(_ensure_font(), max(28, int(img.width * 0.055)))
+    draw = ImageDraw.Draw(img)
+    box = draw.textbbox((0, 0), shown, font=font)
+    tw, th = box[2] - box[0], box[3] - box[1]
+    pad = max(10, int(font.size * 0.35))
+    strip_h = th + pad * 2
+    if where == "top":
+        draw.rectangle([0, 0, img.width, strip_h], fill=(0, 0, 0))
+        y = pad - box[1]
+    else:
+        draw.rectangle([0, img.height - strip_h, img.width, img.height], fill=(0, 0, 0))
+        y = img.height - strip_h + pad - box[1]
+    draw.text(((img.width - tw) // 2 - box[0], y), shown, font=font, fill=(255, 255, 255))
+    img.save(out, "JPEG", quality=88)
+    return out
+
+
+def make_qr(text, out):
+    import qrcode
+
+    qr = qrcode.QRCode(box_size=10, border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(text)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    img.save(out)
+    return out
+
+
+def translate_text(text, target="en"):
+    """Google's public endpoint first, MyMemory as backup. Both keyless over 443."""
+    q = urllib.parse.quote(text)
+    try:
+        data = _http_json(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=%s&dt=t&q=%s"
+            % (target, q), timeout=20)
+        out = "".join(seg[0] for seg in data[0] if seg and seg[0])
+        src = data[2] if len(data) > 2 else "?"
+        if out.strip():
+            return out.strip(), src or "?"
+    except Exception as e:  # noqa: BLE001
+        log.warning("google translate failed: %s", e)
+    pair = "%s|%s" % ("ar" if target == "en" else "en", target)
+    data = _http_json("https://api.mymemory.translated.net/get?q=%s&langpair=%s" % (q, pair), timeout=20)
+    out = (data.get("responseData") or {}).get("translatedText") or ""
+    if not out.strip():
+        raise RuntimeError("no translation came back")
+    return out.strip(), "?"
+
+
+def pdf_pages(path):
+    import pymupdf
+
+    with pymupdf.open(path) as doc:
+        return doc.page_count
+
+
+def pdf_to_images(path, outdir, dpi=140, max_pages=12):
+    import pymupdf
+
+    os.makedirs(outdir, exist_ok=True)
+    outs = []
+    with pymupdf.open(path) as doc:
+        total = doc.page_count
+        for i in range(min(total, max_pages)):
+            pix = doc.load_page(i).get_pixmap(dpi=dpi)
+            p = os.path.join(outdir, "pdfpage_%02d.jpg" % (i + 1))
+            pix.save(p)
+            outs.append(p)
+    return outs, total
+
+
+def pdf_merge(paths, out):
+    import pymupdf
+
+    doc = pymupdf.open()
+    try:
+        for p in paths:
+            with pymupdf.open(p) as src:
+                doc.insert_pdf(src)
+        doc.save(out, garbage=3, deflate=True)
+    finally:
+        doc.close()
+    return out
+
+
+def convert_cmd(inp, out, fmt, kind):
+    """Format recipes ffmpeg can finish on 0.25 vCPU."""
+    fmt = fmt.lower()
+    if fmt == "gif":
+        return args_gif(inp, out, 0, 6)
+    if fmt == "mp3":
+        return args_audio(inp, out, "libmp3lame", "192k")
+    if fmt == "wav":
+        return args_audio(inp, out, "pcm_s16le", "1536k", ["-ar", "44100"])
+    if fmt == "ogg":
+        return args_audio(inp, out, "libopus", "96k")
+    if fmt == "m4a":
+        return args_audio(inp, out, "aac", "160k")
+    if fmt == "flac":
+        return args_audio(inp, out, "flac", "0")
+    if fmt == "aac":
+        return args_audio(inp, out, "aac", "160k")
+    if fmt == "mkv":
+        return ["-i", inp, "-c:v", "copy", "-c:a", "copy", "-y", out]
+    vcodec = {
+        "mp4": ["-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "28", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart"],
+        "webm": ["-vf", "scale='min(1280,iw)':-2", "-c:v", "libvpx-vp9", "-crf", "36",
+                 "-b:v", "0", "-c:a", "libopus", "-b:a", "96k"],
+        "avi": ["-vf", "scale='min(1280,iw)':-2", "-c:v", "mpeg4", "-q:v", "5",
+                "-c:a", "libmp3lame", "-b:a", "128k"],
+        "mov": ["-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "28", "-c:a", "aac", "-b:a", "128k"],
+    }.get(fmt)
+    if not vcodec:
+        raise RuntimeError("unsupported format")
+    return ["-i", inp, "-threads", "1"] + vcodec + ["-y", out]
+
+
+async def file_report(path):
+    """Everything we can say about a file without guessing."""
+    size = os.path.getsize(path)
+    name = os.path.basename(path)
+    ext = os.path.splitext(name)[1].lower()
+    lines = ["📄 " + name, "الحجم: %s (%d بايت)" % (mb(size), size), "الصيغة: " + (ext or "?")]
+    if ext == ".pdf":
+        try:
+            lines.append("عدد الصفحات: %d" % pdf_pages(path))
+        except Exception:  # noqa: BLE001
+            pass
+        return "\n".join(lines)
+    if ext in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif") and Image is not None:
+        try:
+            img = Image.open(path)
+            lines.append("المقاس: %d x %d بكسل" % img.size)
+            lines.append("الوضع: %s" % img.mode)
+        except Exception:  # noqa: BLE001
+            pass
+        return "\n".join(lines)
+    try:
+        info = await probe(path)
+    except Exception:  # noqa: BLE001
+        return "\n".join(lines)
+    if info.get("duration"):
+        lines.append("المدة: %s (%.1f ثانية)" % (hms(info["duration"]), info["duration"]))
+    if info.get("width"):
+        lines.append("الدقة: %d x %d" % (info["width"], info["height"]))
+    if info.get("vcodec"):
+        lines.append("فيديو: %s" % info["vcodec"])
+    if info.get("acodec"):
+        lines.append("صوت: %s" % info["acodec"])
+    if not info.get("vcodec") and not info.get("acodec"):
+        lines.append("مش قادر أقرا تفاصيل الملف ده")
+    return "\n".join(lines)
+
+
+async def tts_custom(text, voice, out, rate_pct=0, pitch_hz=0):
+    import edge_tts
+
+    rate = "%+d%%" % int(rate_pct)
+    pitch = "%+dHz" % int(pitch_hz)
+    await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(out)
+    if not os.path.exists(out) or os.path.getsize(out) < 1000:
+        raise RuntimeError("audio came back empty")
+
+
+# --------------------------------------------------------------------------
+# text to image (pollinations, anonymous tier: sana, 768x768, 1 image / 45 s)
+# --------------------------------------------------------------------------
+POLL_URL = "https://image.pollinations.ai/prompt/%s?width=%d&height=%d&model=sana&nologo=true"
+FLUX_BASE = "https://black-forest-labs-flux-1-schnell.hf.space/gradio_api/call/infer"
+IMG_STYLES = {
+    "realistic": ("واقعي", "ultra realistic photograph, natural light, sharp detail, "),
+    "cartoon": ("كرتون", "clean cartoon illustration, bold outlines, flat colors, "),
+    "anime": ("أنمي", "anime style illustration, cel shading, expressive faces, "),
+    "3d": ("٣د", "3d render, soft studio lighting, high detail, "),
+    "poster": ("بوستر إعلاني", "advertising poster design, bold layout, vibrant colors, "),
+}
+
+
+def gen_image_flux(prompt, out, width=1024, height=1024):
+    """FLUX.1-schnell through the public Hugging Face Space. No key, no watermark."""
+    import urllib.request
+
+    body = json.dumps({"data": [prompt, 0, True, int(width), int(height), 4]}).encode()
+    req = urllib.request.Request(
+        FLUX_BASE, data=body,
+        headers={"Content-Type": "application/json", "User-Agent": UA},
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        event_id = json.loads(resp.read().decode()).get("event_id")
+    if not event_id:
+        raise RuntimeError("no event id")
+    with urllib.request.urlopen(FLUX_BASE + "/" + event_id, timeout=120) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    if "event: error" in raw:
+        raise RuntimeError("flux error")
+    data = None
+    for line in raw.splitlines():
+        if line.startswith("data: "):
+            data = line[6:].strip()
+    if not data:
+        raise RuntimeError("no sse data")
+    payload = json.loads(data)
+    url = None
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        url = payload[0].get("url")
+    if not url:
+        raise RuntimeError("no image url")
+    raw_img = os.path.join(os.path.dirname(out), "flux_%d.webp" % int(time.time()))
+    dl = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(dl, timeout=90) as resp, open(raw_img, "wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    Image = _pil()
+    with Image.open(raw_img) as im:
+        im.convert("RGB").save(out, "JPEG", quality=92)
+    try:
+        os.remove(raw_img)
+    except OSError:
+        pass
+    if not os.path.exists(out) or os.path.getsize(out) < 5000:
+        raise RuntimeError("empty image")
+    return out
+
+
+def gen_image_sana(prompt, out, width=1024, height=1024):
+    import urllib.error
+    import urllib.request
+
+    url = POLL_URL % (urllib.parse.quote(prompt), int(width), int(height))
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=100) as resp, open(out, "wb") as fh:
+            shutil.copyfileobj(resp, fh)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:400]
+        log.warning("image gen http %s :: %s", e.code, body)
+        if e.code in (402, 429) or "FREE_LIMIT" in body:
+            raise RuntimeError("limit")
+        raise RuntimeError("http %s" % e.code)
+    if not os.path.exists(out) or os.path.getsize(out) < 5000:
+        raise RuntimeError("empty image")
+    return out
+
+
+def gen_image(prompt, out, style="realistic", width=1024, height=1024):
+    """Try FLUX first; fall back to the anonymous pollinations route if it fails."""
+    prefix = IMG_STYLES.get(style, ("", ""))[1]
+    full = prefix + prompt
+    try:
+        return gen_image_flux(full, out, width, height)
+    except Exception as e:  # noqa: BLE001
+        log.warning("flux failed (%s), falling back to pollinations", e)
+    return gen_image_sana(full, out, width, height)
+
+
+def crop_bottom(path, out, frac=0.08):
+    Image = _pil()
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    img.crop((0, 0, w, int(h * (1 - frac)))).save(out, "JPEG", quality=92)
+    return out
+
+
+def kb_gen():
+    return InlineKeyboardMarkup([
+        [_btn("واقعي", "img:style:realistic"), _btn("كرتون", "img:style:cartoon"),
+         _btn("أنمي", "img:style:anime")],
+        [_btn("٣د", "img:style:3d"), _btn("بوستر إعلاني", "img:style:poster")],
+        [_btn("🔁 جرّب تاني", "img:again"), _btn("✂️ اقص اللوجو", "img:crop")],
+        [_btn("مقاس ١٠٢٤", "img:size:1024"), _btn("مقاس ٧٦٨", "img:size:768")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+async def do_gen_image(update, ctx, prompt=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    prompt = prompt or ctx.user_data.get("img_prompt")
+    if not prompt:
+        ctx.user_data["await"] = "img"
+        await msg.reply_text("اكتب وصف الصورة اللي عايزها (مثال: محل بقالة في بورسعيد بالليل).")
+        return
+    style = ctx.user_data.get("img_style", "realistic")
+    size = ctx.user_data.get("img_size", 1024)
+    ctx.user_data["img_prompt"] = prompt
+    out = os.path.join(_scan_dir(update.effective_user.id), "gen_%d.jpg" % int(time.time()))
+    status = await msg.reply_text("برسم... 🎨 (ممكن ياخد ١٠ ثواني)")
+    try:
+        await asyncio.to_thread(gen_image, prompt, out, style, size, size)
+    except Exception as e:  # noqa: BLE001
+        if "limit" in str(e):
+            await edit_status(status, "الخدمة المجانية بتسمح بصورة كل ٤٥ ثانية. استنى شوية واضغط "
+                                      "«جرّب تاني».")
+        else:
+            await edit_status(status, "مش قادر أعمل الصورة دلوقتي. جرّب تاني بعد شوية.")
+        return
+    ctx.user_data["img_path"] = out
+    await edit_status(status, "الصورة جاهزة ✅ (%s)" % IMG_STYLES.get(style, ("واقعي",))[0])
+    with open(out, "rb") as fh:
+        await msg.reply_photo(photo=fh, caption="🎨 " + prompt[:150], reply_markup=kb_gen())
+
+
+# --------------------------------------------------------------------------
+# tool handlers
+# --------------------------------------------------------------------------
+def _pile(ctx):
+    return ctx.user_data.setdefault("scan", [])
+
+
+def _pdfpile(ctx):
+    return ctx.user_data.setdefault("pdfpile", [])
+
+
+async def on_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """A PDF he sent: keep it, offer page rendering or merging."""
+    msg = update.message
+    doc = msg.document
+    size = getattr(doc, "file_size", 0) or 0
+    if size > MAX_IN:
+        await msg.reply_text("الـ PDF أكبر من 20 ميجا، وتيليجرام مش بيسمحلي أسحبه.")
+        return
+    status = await msg.reply_text("بستلم الـ PDF... 📄")
+    d = _scan_dir(update.effective_user.id)
+    path = os.path.join(d, "pdf_%d.pdf" % int(time.time() * 1000))
+    try:
+        f = await doc.get_file()
+        await f.download_to_drive(path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("pdf download failed: %s", e)
+        await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
+        return
+    pile = _pdfpile(ctx)
+    if len(pile) >= 10:
+        pile.pop(0)
+    pile.append(path)
+    try:
+        pages = await asyncio.to_thread(pdf_pages, path)
+    except Exception:  # noqa: BLE001
+        pages = 0
+    await edit_status(status, "وصل ✅ %d صفحة — الحجم %s\nعندك %d ملف في القائمة."
+                      % (pages, mb(size), len(pile)))
+    await msg.reply_text("اختار:", reply_markup=kb_pdf())
+
+
+async def do_pdf2img(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pdfpile(ctx)
+    if not pile:
+        await msg.reply_text("ابعتلي ملف PDF الأول.")
+        return
+    status = await msg.reply_text("بحوّل الصفحات لصور... 🖼️")
+    d = _scan_dir(update.effective_user.id)
+    try:
+        async with JOB_LOCK:
+            outs, total = await asyncio.to_thread(pdf_to_images, pile[-1], d)
+    except Exception as e:  # noqa: BLE001
+        log.exception("pdf2img failed")
+        await edit_status(status, "مش قادر أقرا الـ PDF ده.")
+        return
+    await edit_status(status, "الصور جاهزة ✅ (%d من %d صفحة)" % (len(outs), total))
+    for p in outs[:8]:
+        try:
+            with open(p, "rb") as fh:
+                await msg.reply_document(document=fh, filename=os.path.basename(p))
+        except Exception as e:  # noqa: BLE001
+            log.warning("page send failed: %s", e)
+            break
+    if total > 8:
+        import zipfile
+
+        z = os.path.join(d, "pdf_pages_%d.zip" % int(time.time()))
+        with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+            for p in outs:
+                zf.write(p, os.path.basename(p))
+        with open(z, "rb") as fh:
+            await msg.reply_document(document=fh, filename="pages.zip",
+                                     caption="باقي الصفحات في ملف مضغوط")
+
+
+async def do_mergepdf(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pdfpile(ctx)
+    if len(pile) < 2:
+        await msg.reply_text("محتاج ملفين PDF على الأقل. ابعت التاني وأنا أدمجهم.")
+        return
+    status = await msg.reply_text("بدمج الملفات... 📎")
+    out = os.path.join(_scan_dir(update.effective_user.id), "merged_%d.pdf" % int(time.time()))
+    try:
+        async with JOB_LOCK:
+            await asyncio.to_thread(pdf_merge, pile, out)
+        pages = await asyncio.to_thread(pdf_pages, out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("merge failed")
+        await edit_status(status, "الدمج فشل. جرّب تاني.")
+        return
+    size = os.path.getsize(out)
+    if size > MAX_OUT:
+        await edit_status(status, "الملف المدموج %s وأكبر من حد تيليجرام (50 ميجا)." % mb(size))
+        return
+    with open(out, "rb") as fh:
+        await msg.reply_document(document=fh, filename="merged.pdf",
+                                 caption="📎 %d ملف — %d صفحة — %s" % (len(pile), pages, mb(size)))
+    await edit_status(status, "خلص ✅")
+
+
+async def do_imgcompress(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pile(ctx)
+    if not pile:
+        await msg.reply_text("ابعتلي صورة الأول.")
+        return
+    src = pile[-1]
+    out = os.path.join(_scan_dir(update.effective_user.id), "small_%d.jpg" % int(time.time()))
+    try:
+        async with JOB_LOCK:
+            await asyncio.to_thread(img_compress, src, out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("image compress failed")
+        await msg.reply_text("مش قادر أضغط الصورة دي.")
+        return
+    before, after = os.path.getsize(src), os.path.getsize(out)
+    with open(out, "rb") as fh:
+        await msg.reply_document(document=fh, filename="small.jpg",
+                                 caption="🗜️ %s ← %s" % (mb(after), mb(before)))
+
+
+async def do_collage(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pile(ctx)
+    if len(pile) < 2:
+        await msg.reply_text("ابعت صورتين على الأقل عشان أعمل كولاج.")
+        return
+    out = os.path.join(_scan_dir(update.effective_user.id), "collage_%d.jpg" % int(time.time()))
+    status = await msg.reply_text("بعمل الكولاج... 🖼️")
+    try:
+        async with JOB_LOCK:
+            await asyncio.to_thread(make_collage, pile[:9], out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("collage failed")
+        await edit_status(status, "الكولاج فشل. جرّب صور تانية.")
+        return
+    await edit_status(status, "جاهز ✅")
+    with open(out, "rb") as fh:
+        await msg.reply_document(document=fh, filename="collage.jpg",
+                                 caption="🖼️ كولاج %d صورة" % min(len(pile), 9))
+
+
+async def do_fmt_menu(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    m = ctx.user_data.get("media")
+    if not m:
+        await msg.reply_text("ابعتلي ملف صوت أو فيديو الأول.")
+        return
+    if m["kind"] == "video":
+        await msg.reply_text("تحوّله لإيه؟", reply_markup=kb_formats_video())
+    else:
+        await msg.reply_text("تحوّله لإيه؟", reply_markup=kb_formats_audio())
+
+
+async def do_convert(update, ctx, fmt):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    m = ctx.user_data.get("media")
+    if not m:
+        await msg.reply_text("ابعتلي الملف الأول.")
+        return
+    out = os.path.join(os.path.dirname(m["path"]), "conv_%d.%s" % (int(time.time()), fmt))
+    status = await msg.reply_text("بحوّل لـ %s... ⏳" % fmt.upper())
+    try:
+        async with JOB_LOCK:
+            await ff(*convert_cmd(m["path"], out, fmt, m["kind"]))
+    except Exception as e:  # noqa: BLE001
+        log.warning("convert failed: %s", e)
+        await edit_status(status, "التحويل فشل. الصيغة دي ممكن مش مناسبة للملف ده.")
+        return
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        await edit_status(status, "التحويل طلع ملف فاضي. جرّب صيغة تانية.")
+        return
+    size = os.path.getsize(out)
+    if size > MAX_OUT:
+        await edit_status(status, "الناتج %s وأكبر من حد تيليجرام (50 ميجا)." % mb(size))
+        return
+    await edit_status(status, "جاهز ✅")
+    with open(out, "rb") as fh:
+        await msg.reply_document(document=fh, filename=os.path.basename(out),
+                                 caption="🔁 %s — %s" % (fmt.upper(), mb(size)))
+
+
+async def do_info_any(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    m = ctx.user_data.get("media")
+    target = None
+    if m and os.path.exists(m["path"]):
+        target = m["path"]
+    elif _pdfpile(ctx):
+        target = _pdfpile(ctx)[-1]
+    elif _pile(ctx):
+        target = _pile(ctx)[-1]
+    if not target:
+        await msg.reply_text("ابعتلي أي ملف الأول وأنا أقولك كل حاجة عنه.")
+        return
+    text = await file_report(target)
+    await msg.reply_text(text)
+
+
+async def do_qr_text(update, ctx, text):
+    out = os.path.join(_scan_dir(update.effective_user.id), "qr_%d.png" % int(time.time()))
+    try:
+        await asyncio.to_thread(make_qr, text, out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("qr failed")
+        await update.message.reply_text("مش قادر أعمل QR للنص ده.")
+        return
+    with open(out, "rb") as fh:
+        await update.message.reply_photo(photo=fh, caption="🔳 " + text[:100])
+
+
+async def do_tr_text(update, ctx, text):
+    status = await update.message.reply_text("بترجم... 🔤")
+    try:
+        out, src = await asyncio.to_thread(translate_text, text, "en" if AR_RE.search(text) else "ar")
+    except Exception as e:  # noqa: BLE001
+        log.warning("translate failed: %s", e)
+        await edit_status(status, "الترجمة مش شغالة دلوقتي. جرّب تاني.")
+        return
+    await edit_status(status, "%s\n\n(من %s)" % (out, src))
+
+
+async def do_write_text(update, ctx, text):
+    pile = _pile(ctx)
+    if not pile:
+        await update.message.reply_text("ابعتلي الصورة الأول.")
+        return
+    out = os.path.join(_scan_dir(update.effective_user.id), "written_%d.jpg" % int(time.time()))
+    try:
+        async with JOB_LOCK:
+            await asyncio.to_thread(write_on_image, pile[-1], out, text)
+    except Exception as e:  # noqa: BLE001
+        log.exception("write on image failed")
+        await update.message.reply_text("مش قادر أكتب على الصورة دي.")
+        return
+    with open(out, "rb") as fh:
+        await update.message.reply_photo(photo=fh, caption="✏️ " + text[:80])
+
+
+async def on_tool(update, ctx, data):
+    """One dispatcher for the x:* buttons."""
+    parts = data.split(":")
+    act = parts[1] if len(parts) > 1 else ""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    if act == "scanhint":
+        await msg.reply_text("صوّر الورقة وابعتها، وأنا أعدّلها وأعملها PDF.")
+        return
+    if act == "linkhint":
+        await msg.reply_text("ابعت أي لينك في رسالة، وأنا أنزّل الفيديو أو الصوت منه.")
+        return
+    if act == "pdf2img":
+        await do_pdf2img(update, ctx)
+        return
+    if act == "mergepdf":
+        await do_mergepdf(update, ctx)
+        return
+    if act == "pdfclear":
+        ctx.user_data["pdfpile"] = []
+        await msg.reply_text("مسحت قايمة الـ PDF. ابعت ملف جديد.")
+        return
+    if act == "imgcompress":
+        await do_imgcompress(update, ctx)
+        return
+    if act == "collage":
+        await do_collage(update, ctx)
+        return
+    if act == "fmt":
+        if len(parts) > 2:
+            await do_convert(update, ctx, parts[2])
+        else:
+            await do_fmt_menu(update, ctx)
+        return
+    if act == "info":
+        await do_info_any(update, ctx)
+        return
+    if act == "qr":
+        ctx.user_data["await"] = "qr"
+        await msg.reply_text("ابعت اللينك أو النص وأنا أعملك QR كود.")
+        return
+    if act == "tr":
+        ctx.user_data["await"] = "tr"
+        await msg.reply_text("ابعت النص العربي وأنا أترجمه إنجليزي (أو العكس).")
+        return
+    if act == "write":
+        if not _pile(ctx):
+            await msg.reply_text("ابعتلي الصورة الأول، وبعدين اضغط الزرار تاني.")
+            return
+        ctx.user_data["await"] = "write"
+        await msg.reply_text("اكتب الكلام اللي عايزه يظهر على الصورة.")
+        return
+    if act == "img":
+        await do_gen_image(update, ctx)
+        return
+    if act == "tts":
+        if len(parts) > 2:
+            ctx.user_data["tts_rate"] = int(parts[2])
+            await msg.reply_text("تمام، السرعة اتظبطت. ابعت الكلام.")
+            return
+        await msg.reply_text("اختار سرعة الكلام والصوت:", reply_markup=kb_tts_rates())
+        return
+    await msg.reply_text("الزرار ده مش متاح دلوقتي.")
+
+
+# --------------------------------------------------------------------------
 # handlers
 # --------------------------------------------------------------------------
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(MENU_TEXTS["main"], reply_markup=kb_main())
     await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
 
 
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+
+
+async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(MENU_TEXTS["main"], reply_markup=kb_main())
 
 
 async def cmd_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1317,6 +2146,45 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["voice"] = data.split(":")[1]
         which = "شاكر (راجل)" if ctx.user_data["voice"] == "m" else "سلمى (بنت)"
         await msg.reply_text(f"تمام، الصوت بقى {which}. ابعتلي الكلام.")
+        return
+
+    if data.startswith("menu:"):
+        await show_menu(update, ctx, data.split(":")[1])
+        return
+
+    if data.startswith("x:"):
+        await on_tool(update, ctx, data)
+        return
+
+    if data.startswith("img:"):
+        parts = data.split(":")
+        if parts[1] == "style" and len(parts) > 2:
+            ctx.user_data["img_style"] = parts[2]
+            await do_gen_image(update, ctx)
+            return
+        if parts[1] == "size" and len(parts) > 2:
+            ctx.user_data["img_size"] = int(parts[2])
+            await do_gen_image(update, ctx)
+            return
+        if parts[1] == "again":
+            await do_gen_image(update, ctx)
+            return
+        if parts[1] == "crop":
+            src_path = ctx.user_data.get("img_path")
+            if not src_path or not os.path.exists(src_path):
+                await msg.reply_text("ابعتلي الوصف تاني وأنا أعمل صورة جديدة.")
+                return
+            out = src_path.replace(".jpg", "_crop.jpg")
+            try:
+                await asyncio.to_thread(crop_bottom, src_path, out)
+            except Exception:  # noqa: BLE001
+                await msg.reply_text("مش قادر أقص الصورة.")
+                return
+            ctx.user_data["img_path"] = out
+            with open(out, "rb") as fh:
+                await msg.reply_photo(photo=fh, caption="✂️ من غير اللوجو", reply_markup=kb_gen())
+            return
+        await msg.reply_text("الزرار ده مش متاح.")
         return
 
     if data.startswith("scan:"):
@@ -1553,6 +2421,26 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
         return
 
+    if awaiting == "img":
+        ctx.user_data["await"] = None
+        await do_gen_image(update, ctx, prompt=text)
+        return
+
+    if awaiting == "qr":
+        ctx.user_data["await"] = None
+        await do_qr_text(update, ctx, text)
+        return
+
+    if awaiting == "tr":
+        ctx.user_data["await"] = None
+        await do_tr_text(update, ctx, text)
+        return
+
+    if awaiting == "write":
+        ctx.user_data["await"] = None
+        await do_write_text(update, ctx, text)
+        return
+
     # a link -> download it
     hit = URL_RE.search(text)
     if hit:
@@ -1570,7 +2458,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     os.makedirs(outdir, exist_ok=True)
     out = os.path.join(outdir, f"tts_{int(time.time())}.mp3")
     try:
-        await tts(text, VOICES[voice_key], out)
+        await tts(text, VOICES[voice_key], out, rate_pct=ctx.user_data.get("tts_rate", 0))
     except Exception as e:
         log.exception("tts failed")
         await edit_status(status, "الصوت مش راضي يتولد دلوقتي. جرّب تاني بعد شوية.")
@@ -1641,6 +2529,7 @@ async def post_init(app: Application):
         BotCommand("start", "ابدأ من هنا"),
         BotCommand("help", "كل اللي البوت بيعمله"),
         BotCommand("voice", "غيّر صوت الكلام (بنت/راجل)"),
+        BotCommand("menu", "القائمة الرئيسية"),
     ])
 
 
@@ -1667,7 +2556,9 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("voice", cmd_voice))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(
         filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.Document.ALL,
         route_media,
