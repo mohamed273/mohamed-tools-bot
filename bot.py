@@ -4305,11 +4305,13 @@ def deal_digest(hours=24, kind="offer"):
     if kind == "deen":
         lines = ["🕌 منشورات دينية آخر ٢٤ ساعة — %d منشور من %d جروب" % (total, len(per_group)), ""]
     else:
-        lines = ["🛒 عروض آخر ٢٤ ساعة — %d عرض من %d جروب" % (total, len(per_group)), ""]
+        lines = ["🛒 عروض آخر ٢٤ ساعة — %d عرض من %d مصدر" % (total, len(per_group)), ""]
     for title, items in sorted(per_group.items(), key=lambda kv: -len(kv[1])):
         lines.append("▫️ %s" % title[:60])
         for _, text in items[:12]:
             one = re.sub(r"\s+", " ", text).strip()
+            if len(one) < 8:
+                continue
             code = DEAL_CODE.search(one)
             url = DEAL_URL.search(one)
             bit = one[:170]
@@ -4350,6 +4352,7 @@ def kb_deals():
     return InlineKeyboardMarkup([
         [_btn("🛒 عروض آخر ٢٤ ساعة", "deals:now")],
         [_btn("⏰ ابعتهم مرتين يوميًا (٩ص و٩م)", "deals:twice")],
+        [_btn("📡 قنواتي", "deals:chans"), _btn("🔄 حدّث القنوات", "deals:refresh")],
         [_btn("📊 كام رسالة متخزنة؟", "deals:stat"), _btn("⬅️ رجوع", "menu:tools")],
     ])
 
@@ -4358,6 +4361,10 @@ async def do_deals(update, ctx):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     if update.effective_chat and update.effective_chat.type != "private":
         return
+    try:
+        await asyncio.to_thread(chan_refresh)
+    except Exception as e:  # noqa: BLE001
+        log.warning("channel refresh failed: %s", e)
     digest = await asyncio.to_thread(deal_digest)
     if not digest:
         await msg.reply_text(
@@ -4608,6 +4615,284 @@ async def do_prayer(update, ctx):
            t["Asr"], t["Maghrib"], t["Isha"])
     )
     await send_long(msg, body, kb_deen())
+
+
+# --------------------------------------------------------------------------
+# public channels: read the t.me/s/<name> web preview (bots cannot join them)
+# --------------------------------------------------------------------------
+CHAN_FILE = os.path.join(DEAL_DIR, "channels.json")
+CHAN_MAX = 15
+CHAN_REFRESH_SECS = 300
+TG_UA = ("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36")
+POST_RE = re.compile(r'data-post="([^"]+)"')
+TEXT_RE = re.compile(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', re.S)
+TIME_RE = re.compile(r'<time[^>]*datetime="([^"]+)"')
+TITLE_RE = re.compile(r'class="tgme_channel_info_header_title"[^>]*>(?:<i[^>]*></i>)?([^<]+)<')
+OG_TITLE_RE = re.compile(r'<meta property="og:title" content="([^"]*)"')
+CHAN_NOISE_RE = re.compile(r"(تابعنا على|قناتنا على|للانضمام|اشترك في|Follow us)", re.I)
+
+
+def _chan_load():
+    try:
+        with open(CHAN_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {"channels": []}
+    except Exception:  # noqa: BLE001
+        return {"channels": []}
+
+
+def _chan_save(data):
+    try:
+        _deal_dir()
+        tmp = CHAN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, CHAN_FILE)
+    except Exception as e:  # noqa: BLE001
+        log.warning("channels save failed: %s", e)
+
+
+def chan_name(raw):
+    """t.me/<name>, https://t.me/s/<name>, @name, or a bare name."""
+    t = (raw or "").strip()
+    t = re.sub(r"^https?://", "", t)
+    t = re.sub(r"^(?:www\.)?t(?:elegram)?\.me/", "", t)
+    t = re.sub(r"^s/", "", t)
+    t = t.split("?")[0].split("/")[0].strip().lstrip("@")
+    return t if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", t or "") else ""
+
+
+def _tg_get(url, timeout=25):
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": TG_UA,
+                                               "Accept-Language": "ar,en;q=0.7"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read().decode("utf-8", "replace")
+
+
+def _trim_channel_text(text):
+    """Drop the channel's own promo footer and keep the offer itself."""
+    t = re.sub(r"[ \t]+", " ", text or "").strip()
+    m = CHAN_NOISE_RE.search(t)
+    if m and m.start() > 30:
+        t = t[:m.start()].strip(" \n-•|")
+    t = re.sub(r"\n{2,}", "\n", t)
+    return t[:280].strip()
+
+
+def _clean_html(chunk):
+    txt = re.sub(r"<br\s*/?>", "\n", chunk)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    txt = html_unescape(txt)
+    return re.sub(r"\n{3,}", "\n\n", txt).strip()
+
+
+def html_unescape(txt):
+    try:
+        import html as _html
+
+        return _html.unescape(txt)
+    except Exception:  # noqa: BLE001
+        return txt
+
+
+def tg_channel_fetch(name):
+    """Returns (posts, status, title). status: ok / private / missing / blocked."""
+    import urllib.error
+
+    try:
+        _, body = _tg_get("https://t.me/s/" + name)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return [], "missing", ""
+        return [], "blocked", ""
+    except Exception as e:  # noqa: BLE001
+        log.warning("t.me fetch failed: %s", e)
+        return [], "blocked", ""
+
+    marks = [m.start() for m in POST_RE.finditer(body)]
+    title = ""
+    mt = TITLE_RE.search(body) or OG_TITLE_RE.search(body)
+    if mt:
+        title = _clean_html(mt.group(1))[:60].strip()
+    posts = []
+    for i, start in enumerate(marks):
+        end = marks[i + 1] if i + 1 < len(marks) else len(body)
+        chunk = body[start:end]
+        pid = POST_RE.search(chunk).group(1)
+        mt2 = TEXT_RE.search(chunk)
+        text = _trim_channel_text(_clean_html(mt2.group(1))) if mt2 else ""
+        mtime = TIME_RE.search(chunk)
+        ts = 0.0
+        if mtime:
+            try:
+                ts = time.mktime(time.strptime(mtime.group(1)[:19], "%Y-%m-%dT%H:%M:%S"))
+                ts -= time.timezone
+            except Exception:  # noqa: BLE001
+                ts = 0.0
+        if text:
+            posts.append({"id": pid, "text": text, "t": ts or time.time()})
+    if posts:
+        return posts, "ok", title
+    # nothing parsed: is the channel there at all?
+    try:
+        _, page = _tg_get("https://t.me/" + name)
+        if "tgme_page_extra" in page or "tgme_page_title" in page:
+            return [], "private", title
+    except Exception:  # noqa: BLE001
+        return [], "blocked", ""
+    return [], "missing", ""
+
+
+def chan_store_posts(name, title, posts):
+    """Append the new offers from one channel. Returns how many were new."""
+    _deal_dir()
+    path = os.path.join(DEAL_DIR, "ch_" + re.sub(r"[^A-Za-z0-9_]", "", name) + ".jsonl")
+    seen = set()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    seen.add(json.loads(line).get("pid"))
+                except ValueError:
+                    continue
+    except FileNotFoundError:
+        pass
+    added = 0
+    rows = []
+    for post in posts:
+        if post["id"] in seen:
+            continue
+        if classify_group_text(post["text"]) != "offer":
+            continue
+        rows.append({"t": post["t"], "chat": name, "title": title or name,
+                     "from": "channel", "kind": "offer", "pid": post["id"],
+                     "text": post["text"][:1500]})
+    if rows:
+        try:
+            with open(path, "a", encoding="utf-8") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            _deal_trim(path)
+            added = len(rows)
+        except Exception as e:  # noqa: BLE001
+            log.warning("channel store failed: %s", e)
+    return added
+
+
+def chan_refresh(force=False):
+    """Fetch every saved channel at most once per CHAN_REFRESH_SECS."""
+    data = _chan_load()
+    now = time.time()
+    added, errors = 0, []
+    for ch in data.get("channels", []):
+        if not force and now - float(ch.get("last") or 0) < CHAN_REFRESH_SECS:
+            continue
+        posts, status, title = tg_channel_fetch(ch["name"])
+        ch["last"] = now
+        if status == "ok":
+            if title and title != ch.get("title"):
+                ch["title"] = title
+            added += chan_store_posts(ch["name"], ch.get("title") or ch["name"], posts)
+        else:
+            errors.append((ch["name"], status))
+    _chan_save(data)
+    return added, errors
+
+
+def chan_add(raw):
+    """Returns (status, name, title). status: ok / dup / full / private / missing / blocked / bad."""
+    name = chan_name(raw)
+    if not name:
+        return "bad", "", ""
+    data = _chan_load()
+    names = [c["name"].lower() for c in data.get("channels", [])]
+    if name.lower() in names:
+        return "dup", name, ""
+    if len(names) >= CHAN_MAX:
+        return "full", name, ""
+    posts, status, title = tg_channel_fetch(name)
+    if status != "ok":
+        return status, name, ""
+    data.setdefault("channels", []).append(
+        {"name": name, "title": title or name, "added": time.time(), "last": time.time()})
+    _chan_save(data)
+    chan_store_posts(name, title or name, posts)
+    return "ok", name, title or name
+
+
+def chan_remove(raw):
+    name = chan_name(raw)
+    data = _chan_load()
+    before = len(data.get("channels", []))
+    data["channels"] = [c for c in data.get("channels", []) if c["name"].lower() != name.lower()]
+    if len(data["channels"]) == before:
+        return False
+    _chan_save(data)
+    try:
+        os.remove(os.path.join(DEAL_DIR, "ch_" + re.sub(r"[^A-Za-z0-9_]", "", name) + ".jsonl"))
+    except OSError:
+        pass
+    return True
+
+
+def chan_list_text():
+    data = _chan_load()
+    chans = data.get("channels", [])
+    if not chans:
+        return ("مفيش قنوات مضافة.\n"
+                "ابعتلي لينك القناة بالشكل ده: «ضيف قناة https://t.me/OffersEgyptofficial»")
+    lines = ["📡 قنواتك (%d من %d):" % (len(chans), CHAN_MAX)]
+    for c in chans:
+        when = time.strftime("%d/%m %H:%M", time.localtime(float(c.get("last") or 0)))
+        lines.append("• %s — %s — آخر تحديث %s" % (c.get("title") or c["name"], c["name"], when))
+    lines.append("")
+    lines.append("تشيل واحدة: «شيل قناة الاسم».")
+    return "\n".join(lines)
+
+
+async def do_chan_add(update, ctx, raw):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    status = await msg.reply_text("بجيب القناة... 📡")
+    st, name, title = await asyncio.to_thread(chan_add, raw)
+    if st == "ok":
+        await edit_status(status, "ضفتها ✅ %s\nهجيب عروضها أول ما تكتب «العروض»." % title)
+        return
+    if st == "dup":
+        await edit_status(status, "القناة دي مضافة عندك أصلاً.")
+        return
+    if st == "full":
+        await edit_status(status, "وصلت للحد %d قناة. شيل واحدة الأول." % CHAN_MAX)
+        return
+    if st == "bad":
+        await edit_status(status, "مش عارف أقرا اسم القناة. ابعت اللينك كامل: https://t.me/اسم_القناة")
+        return
+    if st == "private":
+        await edit_status(status, "القناة دي مش بتعرض منشوراتها للعامة (خاصة)، فمش هقدر أقراها.")
+        return
+    if st == "missing":
+        await edit_status(status, "مفيش قناة بالاسم ده على تليجرام. اتأكد من اللينك.")
+        return
+    await edit_status(status, "تليجرام مش راضي يديني الصفحة دلوقتي. جرّب بعد شوية.")
+
+
+async def do_chan_list(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    await send_long(msg, chan_list_text(), kb_deals())
+
+
+async def do_chan_refresh(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    status = await msg.reply_text("بحدّث القنوات... 🔄")
+    added, errors = await asyncio.to_thread(chan_refresh, True)
+    text = "اتجابت %d عروض جديدة." % added
+    if errors:
+        names = "، ".join(n for n, _ in errors[:5])
+        text += "\nفي قنوات مش راضية تفتح دلوقتي: " + names
+    await edit_status(status, text)
 
 
 # --------------------------------------------------------------------------
@@ -5104,6 +5389,12 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if act == "stat":
             await deals_stat(update, ctx)
             return
+        if act == "chans":
+            await do_chan_list(update, ctx)
+            return
+        if act == "refresh":
+            await do_chan_refresh(update, ctx)
+            return
         if act == "quran":
             await do_deen_digest(update, ctx, "deen")
             return
@@ -5471,6 +5762,23 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:  # noqa: BLE001
         pass
     word = text.strip().strip("؟!.").strip()
+    low = text.strip()
+    for pref in ("ضيف قناة", "أضف قناة", "اضف قناة", "ضيفلي قناة", "add channel"):
+        if low.lower().startswith(pref):
+            await do_chan_add(update, ctx, low[len(pref):].strip())
+            return
+    for pref in ("شيل قناة", "امسح قناة", "احذف قناة", "remove channel"):
+        if low.lower().startswith(pref):
+            raw = low[len(pref):].strip()
+            ok = await asyncio.to_thread(chan_remove, raw)
+            if ok:
+                await update.message.reply_text("شلتها. القنوات الباقية:\n" + chan_list_text())
+            else:
+                await update.message.reply_text("مفيش قناة بالاسم ده في قايمتك. اكتب «قنواتي» تشوفهم.")
+            return
+    if word in ("قنواتي", "القنوات"):
+        await do_chan_list(update, ctx)
+        return
     if word in ("العروض", "عروض"):
         await do_deals(update, ctx)
         return
