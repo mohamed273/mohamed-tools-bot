@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Mohamed tools bot: video/audio toolkit + Arabic text-to-speech.
+
+Runs as a long-polling Telegram bot so it needs no inbound webhook.
+A tiny HTTP server on $PORT exists only for the Render health check / uptime pinger.
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# httpx logs the full request URL, which contains the bot token. Keep it quiet.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+log = logging.getLogger("bot")
+
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+PORT = int(os.environ.get("PORT", "10000"))
+WORK = os.environ.get("WORK_DIR", "/tmp/botwork")
+MAX_IN = 20 * 1024 * 1024          # Bot API getFile limit
+MAX_OUT = 49 * 1024 * 1024         # Bot API send limit is 50 MB
+JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "600"))
+VIDEO_MAX_SEC = 300                # refuse long re-encodes on a 0.1 CPU box
+os.makedirs(WORK, exist_ok=True)
+
+VOICES = {"f": "ar-EG-SalmaNeural", "m": "ar-EG-ShakirNeural"}
+JOB_LOCK = asyncio.Semaphore(1)
+
+
+# --------------------------------------------------------------------------
+# process helpers
+# --------------------------------------------------------------------------
+async def _run(cmd, timeout=JOB_TIMEOUT):
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise TimeoutError("job took too long")
+    if proc.returncode != 0:
+        raise RuntimeError(err.decode("utf-8", "ignore")[-700:])
+    return out
+
+
+async def ff(*args, timeout=JOB_TIMEOUT):
+    return await _run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1", *args],
+        timeout=timeout,
+    )
+
+
+async def probe(path):
+    out = await _run(
+        ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+        timeout=90,
+    )
+    data = json.loads(out.decode("utf-8", "ignore") or "{}")
+    info = {"duration": 0.0, "width": 0, "height": 0, "vcodec": "", "acodec": "", "size": 0}
+    try:
+        info["duration"] = float(data.get("format", {}).get("duration") or 0)
+        info["size"] = int(data.get("format", {}).get("size") or 0)
+    except Exception:
+        pass
+    for st in data.get("streams", []):
+        if st.get("codec_type") == "video" and not info["vcodec"]:
+            info["vcodec"] = st.get("codec_name", "")
+            info["width"] = int(st.get("width") or 0)
+            info["height"] = int(st.get("height") or 0)
+        elif st.get("codec_type") == "audio" and not info["acodec"]:
+            info["acodec"] = st.get("codec_name", "")
+    return info
+
+
+def hms(sec):
+    sec = max(0, int(round(sec)))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def mb(n):
+    return f"{n / (1024 * 1024):.1f} ميجا"
+
+
+# --------------------------------------------------------------------------
+# ffmpeg recipes
+# --------------------------------------------------------------------------
+def args_mp4(inp, out):
+    return ["-i", inp, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", out]
+
+
+def args_audio(inp, out, codec="libmp3lame", bitrate="128k", extra=None):
+    a = ["-i", inp, "-vn", "-c:a", codec, "-b:a", bitrate]
+    if extra:
+        a += extra
+    return a + [out]
+
+
+def args_voice(inp, out):
+    return ["-i", inp, "-vn", "-c:a", "libopus", "-b:a", "48k", "-ar", "48000",
+            "-ac", "1", out]
+
+
+def args_compress(inp, out):
+    return ["-i", inp,
+            "-vf", "scale='min(1280,iw)':-2",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+            "-movflags", "+faststart", out]
+
+
+def args_trim(inp, out, start, dur, kind):
+    a = ["-ss", str(start), "-i", inp, "-t", str(dur)]
+    if kind == "video":
+        a += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k"]
+    else:
+        a += ["-vn", "-c:a", "libmp3lame", "-b:a", "128k"]
+    return a + ["-movflags", "+faststart", out]
+
+
+ASPECTS = {
+    "9:16": (720, 1280),
+    "1:1": (720, 720),
+    "16:9": (1280, 720),
+    "4:5": (720, 900),
+}
+
+
+def args_aspect(inp, out, ratio):
+    w, h = ASPECTS[ratio]
+    vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,"
+          f"crop={w}:{h}")
+    return ["-i", inp, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "26", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", out]
+
+
+def args_speed(inp, out, factor):
+    return ["-i", inp, "-filter_complex",
+            f"[0:v]setpts=PTS/{factor}[v];[0:a]atempo={factor}[a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "26", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", out]
+
+
+def args_frame(inp, out, t):
+    return ["-ss", str(t), "-i", inp, "-frames:v", "1", "-q:v", "2", out]
+
+
+def args_gif(inp, out, start, dur, width=480):
+    return ["-ss", str(start), "-t", str(dur), "-i", inp,
+            "-vf", f"fps=12,scale={width}:-1:flags=lanczos", "-loop", "0", out]
+
+
+def args_merge(video, audio, out):
+    return ["-i", video, "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest",
+            "-movflags", "+faststart", out]
+
+
+def args_mute(inp, out):
+    return ["-i", inp, "-c:v", "copy", "-an", out]
+
+
+def args_rotate(inp, out, deg):
+    vf = {90: "transpose=1", 180: "transpose=1,transpose=1", 270: "transpose=2"}[deg]
+    return ["-i", inp, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "26", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", out]
+
+
+# --------------------------------------------------------------------------
+# keyboards
+# --------------------------------------------------------------------------
+def kb_video():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎬 MP4", callback_data="op:mp4"),
+         InlineKeyboardButton("🔊 MP3", callback_data="op:mp3"),
+         InlineKeyboardButton("🎙️ رسالة صوتية", callback_data="op:voice")],
+        [InlineKeyboardButton("🗜️ ضغط", callback_data="op:compress"),
+         InlineKeyboardButton("✂️ قص", callback_data="op:trim"),
+         InlineKeyboardButton("📐 مقاس", callback_data="op:aspect")],
+        [InlineKeyboardButton("⏩ سرعة", callback_data="op:speed"),
+         InlineKeyboardButton("🖼️ صورة", callback_data="op:frame"),
+         InlineKeyboardButton("🎞️ GIF", callback_data="op:gif")],
+        [InlineKeyboardButton("🎵 دمج صوت", callback_data="op:merge"),
+         InlineKeyboardButton("🔇 بدون صوت", callback_data="op:mute"),
+         InlineKeyboardButton("🔄 تدوير", callback_data="op:rotate")],
+        [InlineKeyboardButton("ℹ️ معلومات الملف", callback_data="op:info")],
+    ])
+
+
+def kb_audio():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔊 MP3", callback_data="op:mp3"),
+         InlineKeyboardButton("💿 WAV", callback_data="op:wav"),
+         InlineKeyboardButton("🎧 OGG", callback_data="op:ogg")],
+        [InlineKeyboardButton("🎙️ رسالة صوتية", callback_data="op:voice"),
+         InlineKeyboardButton("⏩ سرعة", callback_data="op:speed")],
+        [InlineKeyboardButton("✂️ قص", callback_data="op:trim"),
+         InlineKeyboardButton("ℹ️ معلومات الملف", callback_data="op:info")],
+    ])
+
+
+def kb_aspect():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("9:16 شورتس", callback_data="asp:9:16"),
+        InlineKeyboardButton("1:1", callback_data="asp:1:1"),
+        InlineKeyboardButton("16:9", callback_data="asp:16:9"),
+        InlineKeyboardButton("4:5", callback_data="asp:4:5"),
+    ]])
+
+
+def kb_speed():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("0.5x", callback_data="spd:0.5"),
+        InlineKeyboardButton("1.5x", callback_data="spd:1.5"),
+        InlineKeyboardButton("2x", callback_data="spd:2"),
+    ]])
+
+
+def kb_rotate():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("90°", callback_data="rot:90"),
+        InlineKeyboardButton("180°", callback_data="rot:180"),
+        InlineKeyboardButton("270°", callback_data="rot:270"),
+    ]])
+
+
+def kb_gif():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("3 ثواني", callback_data="gif:3"),
+        InlineKeyboardButton("6 ثواني", callback_data="gif:6"),
+        InlineKeyboardButton("10 ثواني", callback_data="gif:10"),
+    ]])
+
+
+def kb_trim_quick():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("أول 15 ثانية", callback_data="trq:0:15"),
+        InlineKeyboardButton("أول 30 ثانية", callback_data="trq:0:30"),
+        InlineKeyboardButton("آخر 15 ثانية", callback_data="trq:last:15"),
+    ]])
+
+
+def kb_tts_voice():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("👩 صوت بنت (سلمى)", callback_data="ttsv:f"),
+        InlineKeyboardButton("👨 صوت راجل (شاكر)", callback_data="ttsv:m"),
+    ]])
+
+
+def kb_after_tts():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🎙️ ابعتها رسالة صوتية", callback_data="op:voice"),
+        InlineKeyboardButton("👨 صوت راجل", callback_data="ttsv:m"),
+        InlineKeyboardButton("👩 صوت بنت", callback_data="ttsv:f"),
+    ]])
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+HELP_TEXT = (
+    "أهلاً يا محمد 👋\n\n"
+    "ابعتلي أي فيديو أو ملف صوت، وأنا أعمل عليه اللي تحبه. أو اكتب أي كلام عربي "
+    "وأحوّله لصوت تسمعه.\n\n"
+    "*اللي البوت بيعمله:*\n"
+    "• تحويل بين MP4 و MP3 و WAV و OGG\n"
+    "• استخراج الصوت من الفيديو (وحتى كرسالة صوتية)\n"
+    "• ضغط الفيديو عشان حجمه يصغر\n"
+    "• قص من ثانية لثانية\n"
+    "• تغيير المقاس: 9:16 للشورتس والريلز، 1:1، 16:9، 4:5\n"
+    "• تسريع (1.5x / 2x) وتبطيء (0.5x)\n"
+    "• صورة (ثامبنيل) من أي ثانية في الفيديو\n"
+    "• تحويل مقطع لـ GIF\n"
+    "• دمج ملف صوت على فيديو\n"
+    "• شيل الصوت من الفيديو\n"
+    "• تدوير الفيديو 90 / 180 / 270\n"
+    "• معلومات الملف: المدة والحجم والدقة\n"
+    "• كلام عربي ← ملف صوتي (سلمى أو شاكر)\n\n"
+    "*حدود لازم تعرفها:*\n"
+    "• أقصى ملف تبعتلياه 20 ميجا (ده حد تيليجرام نفسه، مش البوت).\n"
+    "• أقصى حاجة أبعتهالك 50 ميجا.\n"
+    "• الفيديو الطويل بياخد وقت: البوت شغال على سيرفر مجاني ضعيف، "
+    "الدقيقة فيديو تقريباً بتاخد دقيقة أو أكتر.\n"
+    "• ابعت الفيديو كـ *ملف* مش كصورة، عشان ميتضغطش.\n"
+)
+
+
+async def edit_status(msg, text):
+    try:
+        await msg.edit_text(text)
+    except Exception:
+        pass
+
+
+async def send_result(update, path, caption, as_voice=False, thumb=None):
+    msg = update.effective_message
+    size = os.path.getsize(path)
+    if size > MAX_OUT:
+        await msg.reply_text(
+            f"الملف الناتج {mb(size)} وده أكبر من حد تيليجرام (50 ميجا).\n"
+            "جرّب الضغط أو قسّم الملف لأجزاء أصغر."
+        )
+        return
+    try:
+        if as_voice:
+            with open(path, "rb") as f:
+                await msg.reply_voice(voice=f, caption=caption)
+        else:
+            with open(path, "rb") as f:
+                await msg.reply_document(
+                    document=f, filename=os.path.basename(path), caption=caption
+                )
+    except Exception as e:
+        log.exception("send failed")
+        await msg.reply_text(f"حصلت مشكلة وأنا ببعت الملف: {e}")
+
+
+async def tts(text, voice, out, tries=3):
+    """Edge TTS with retries; the endpoint intermittently closes the socket."""
+    import edge_tts
+
+    last = "unknown error"
+    for i in range(tries):
+        try:
+            await edge_tts.Communicate(text, voice).save(out)
+            if os.path.exists(out) and os.path.getsize(out) > 1000:
+                return
+            last = "audio came back empty"
+        except Exception as e:  # noqa: BLE001
+            last = str(e)[:200]
+        await asyncio.sleep(2 + 2 * i)
+    if voice == VOICES["m"]:
+        try:
+            await edge_tts.Communicate(text, "ar-SA-HamedNeural").save(out)
+            if os.path.exists(out) and os.path.getsize(out) > 1000:
+                return
+        except Exception as e:  # noqa: BLE001
+            last = str(e)[:200]
+    raise RuntimeError(last)
+
+
+# --------------------------------------------------------------------------
+# handlers
+# --------------------------------------------------------------------------
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+
+
+async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+
+
+async def cmd_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["voice"] = "m" if ctx.user_data.get("voice", "f") == "f" else "f"
+    which = "شاكر (راجل)" if ctx.user_data["voice"] == "m" else "سلمى (بنت)"
+    await update.message.reply_text(f"تمام، الصوت بقى {which}. ابعتلي أي كلام عربي.")
+
+
+async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    att = None
+    kind = "video"
+    if msg.video:
+        att, kind = msg.video, "video"
+    elif msg.video_note:
+        att, kind = msg.video_note, "video"
+    elif msg.audio:
+        att, kind = msg.audio, "audio"
+    elif msg.voice:
+        att, kind = msg.voice, "audio"
+    elif msg.document:
+        att = msg.document
+        mime = (att.mime_type or "").lower()
+        kind = "video" if mime.startswith("video") else "audio" if mime.startswith("audio") else "video"
+    if att is None:
+        return
+
+    size = getattr(att, "file_size", 0) or 0
+    if size > MAX_IN:
+        await msg.reply_text(
+            f"الملف ده {mb(size)}، وأنا مش أقدر أسحبه من تيليجرام لأنه أكبر من 20 ميجا.\n\n"
+            "حل سريع: افتح الفيديو في أي برنامج قص على الموبايل وطلّع الجزء اللي عايزه "
+            "(دقيقة أو دقيقتين)، وبعدين ابعتهولي. أو لو ملف صوت، حوّله MP3 بجودة أقل "
+            "عشان يصغر.\n\n"
+            "الـ 20 ميجا دي حدود تيليجرام للبوتات، مش حدود البوت بتاعي."
+        )
+        return
+
+    await ctx.bot.send_chat_action(msg.chat_id, ChatAction.UPLOAD_DOCUMENT)
+    status = await msg.reply_text("بستلم الملف... ⏳")
+    user_dir = os.path.join(WORK, str(update.effective_user.id))
+    os.makedirs(user_dir, exist_ok=True)
+    name = getattr(att, "file_name", None) or f"{kind}_{int(time.time())}"
+    ext = os.path.splitext(name)[1] or (".mp4" if kind == "video" else ".mp3")
+    path = os.path.join(user_dir, f"in_{int(time.time())}{ext}")
+    try:
+        tg_file = await att.get_file()
+        await tg_file.download_to_drive(path)
+    except Exception as e:
+        log.exception("download failed")
+        await edit_status(status, f"مش قادر أسحب الملف من تيليجرام: {e}")
+        return
+
+    info = await probe(path)
+    ctx.user_data["media"] = {
+        "path": path,
+        "kind": kind,
+        "dur": info["duration"],
+        "w": info["width"],
+        "h": info["height"],
+    }
+    ctx.user_data["await"] = None
+    dur = hms(info["duration"]) if info["duration"] else "؟"
+    await edit_status(status, f"وصل ✅ المدة {dur} — الحجم {mb(size)}\nاختار عايز تعمل إيه:")
+    await msg.reply_text("اختار من الأزرار:", reply_markup=kb_video() if kind == "video" else kb_audio())
+
+
+async def do_info(update, ctx):
+    m = ctx.user_data.get("media") or {}
+    if not m:
+        return
+    info = await probe(m["path"])
+    lines = [
+        "*معلومات الملف*",
+        f"• المدة: {hms(info['duration'])}",
+        f"• الحجم: {mb(info['size'])}",
+    ]
+    if info["width"]:
+        lines.append(f"• الفيديو: {info['vcodec'] or '؟'} — {info['width']}×{info['height']}")
+    if info["acodec"]:
+        lines.append(f"• الصوت: {info['acodec']}")
+    text = "\n".join(lines)
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+
+async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    data = q.data or ""
+    m = ctx.user_data.get("media")
+    msg = q.message
+
+    if data.startswith("ttsv:"):
+        ctx.user_data["voice"] = data.split(":")[1]
+        which = "شاكر (راجل)" if ctx.user_data["voice"] == "m" else "سلمى (بنت)"
+        await msg.reply_text(f"تمام، الصوت بقى {which}. ابعتلي الكلام.")
+        return
+
+    if not m:
+        await msg.reply_text("ابعتلي الملف الأول وبعدين اختار.")
+        return
+
+    if data == "op:info":
+        await do_info(update, ctx)
+        return
+    if data == "op:aspect":
+        await msg.reply_text("اختار المقاس:", reply_markup=kb_aspect())
+        return
+    if data == "op:speed":
+        await msg.reply_text("اختار السرعة:", reply_markup=kb_speed())
+        return
+    if data == "op:rotate":
+        await msg.reply_text("اختار زاوية التدوير:", reply_markup=kb_rotate())
+        return
+    if data == "op:gif":
+        await msg.reply_text("الـ GIF هيبقى من أول الفيديو. اختار المدة:", reply_markup=kb_gif())
+        return
+    if data == "op:trim":
+        ctx.user_data["await"] = "trim"
+        await msg.reply_text(
+            "ابعتلي الوقت بالشكل ده: `من-إلى` مثال: `0:05-0:20`\n"
+            "أو اختار من الأزرار:",
+            parse_mode="Markdown",
+            reply_markup=kb_trim_quick(),
+        )
+        return
+    if data == "op:frame":
+        ctx.user_data["await"] = "frame"
+        await msg.reply_text("ابعتلي الثانية اللي عايز الصورة عندها (مثال: 3)، أو اكتب 0 لأول لحظة.")
+        return
+    if data == "op:merge":
+        ctx.user_data["await"] = "merge"
+        await msg.reply_text("ابعتلي ملف الصوت اللي عايز أدمجه على الفيديو ده.")
+        return
+    if data.startswith("asp:"):
+        ratio = ":".join(data.split(":")[1:])
+        await run_op(update, ctx, "aspect", ratio=ratio)
+        return
+    if data.startswith("spd:"):
+        await run_op(update, ctx, "speed", factor=float(data.split(":")[1]))
+        return
+    if data.startswith("rot:"):
+        await run_op(update, ctx, "rotate", deg=int(data.split(":")[1]))
+        return
+    if data.startswith("gif:"):
+        await run_op(update, ctx, "gif", dur=float(data.split(":")[1]))
+        return
+    if data.startswith("trq:"):
+        _, a, b = data.split(":")
+        if a == "last":
+            start = max(0.0, float(m["dur"]) - float(b))
+            dur = float(b)
+        else:
+            start, dur = float(a), float(b)
+        await run_op(update, ctx, "trim", start=start, dur=dur)
+        return
+    if data.startswith("op:"):
+        await run_op(update, ctx, data.split(":", 1)[1])
+        return
+
+
+async def run_op(update, ctx, op, **kw):
+    m = ctx.user_data.get("media")
+    msg = update.effective_message
+    if not m:
+        await msg.reply_text("ابعتلي الملف الأول.")
+        return
+    inp = m["path"]
+    kind = m["kind"]
+    dur = float(m["dur"] or 0)
+    stamp = int(time.time())
+    outdir = os.path.dirname(inp)
+
+    heavy = op in {"mp4", "compress", "aspect", "speed", "rotate", "trim", "gif", "merge"}
+    if heavy and kind == "video" and dur > VIDEO_MAX_SEC:
+        await msg.reply_text(
+            f"الفيديو ده {hms(dur)}، وده طويل على السيرفر المجاني (هيفضل يشتغل نص ساعة "
+            "وممكن يفصل).\n\n"
+            "الأحسن: اقصّه الأول (زرار ✂️ قص) لدقيقة أو دقيقتين، وبعدين اعمل عليه اللي عايزه."
+        )
+        return
+
+    await ctx.bot.send_chat_action(msg.chat_id, ChatAction.UPLOAD_DOCUMENT)
+    status = await msg.reply_text("بشتغل... ⏳ (ممكن ياخد دقيقة)")
+
+    if op == "mp4":
+        out = os.path.join(outdir, f"out_{stamp}.mp4")
+        cmd = args_mp4(inp, out)
+        as_voice = False
+        caption = "اتحوّل لـ MP4 ✅"
+    elif op == "mp3":
+        out = os.path.join(outdir, f"out_{stamp}.mp3")
+        cmd = args_audio(inp, out)
+        as_voice, caption = False, "الصوت جاهز MP3 ✅"
+    elif op == "wav":
+        out = os.path.join(outdir, f"out_{stamp}.wav")
+        cmd = args_audio(inp, out, "pcm_s16le", "1536k", ["-ar", "44100"])
+        as_voice, caption = False, "اتحوّل لـ WAV ✅"
+    elif op == "ogg":
+        out = os.path.join(outdir, f"out_{stamp}.ogg")
+        cmd = args_audio(inp, out, "libopus", "64k")
+        as_voice, caption = False, "اتحوّل لـ OGG ✅"
+    elif op == "voice":
+        out = os.path.join(outdir, f"out_{stamp}.ogg")
+        cmd = args_voice(inp, out)
+        as_voice, caption = True, ""
+    elif op == "compress":
+        out = os.path.join(outdir, f"out_{stamp}.mp4")
+        cmd = args_compress(inp, out)
+        as_voice, caption = False, "اتضغط ✅"
+    elif op == "trim":
+        out = os.path.join(outdir, f"out_{stamp}.{'mp4' if kind == 'video' else 'mp3'}")
+        cmd = args_trim(inp, out, kw["start"], kw["dur"], kind)
+        as_voice, caption = False, f"اتقص ✅ من {hms(kw['start'])} لمدة {hms(kw['dur'])}"
+    elif op == "aspect":
+        out = os.path.join(outdir, f"out_{stamp}.mp4")
+        cmd = args_aspect(inp, out, kw["ratio"])
+        as_voice, caption = False, f"المقاس بقى {kw['ratio']} ✅"
+    elif op == "speed":
+        out = os.path.join(outdir, f"out_{stamp}.{'mp4' if kind == 'video' else 'mp3'}")
+        cmd = args_speed(inp, out, kw["factor"])
+        as_voice, caption = False, f"السرعة {kw['factor']}x ✅"
+    elif op == "frame":
+        t = kw.get("t", 1.0)
+        out = os.path.join(outdir, f"out_{stamp}.jpg")
+        cmd = args_frame(inp, out, t)
+        as_voice, caption = False, f"الصورة من الثانية {t} ✅"
+    elif op == "gif":
+        out = os.path.join(outdir, f"out_{stamp}.gif")
+        cmd = args_gif(inp, out, 0, kw.get("dur", 6))
+        as_voice, caption = False, "الـ GIF جاهز ✅"
+    elif op == "merge":
+        out = os.path.join(outdir, f"out_{stamp}.mp4")
+        cmd = args_merge(inp, kw["audio"], out)
+        as_voice, caption = False, "الصوت اندمج على الفيديو ✅"
+    elif op == "mute":
+        out = os.path.join(outdir, f"out_{stamp}.mp4")
+        cmd = args_mute(inp, out)
+        as_voice, caption = False, "اتشال الصوت ✅"
+    elif op == "rotate":
+        out = os.path.join(outdir, f"out_{stamp}.mp4")
+        cmd = args_rotate(inp, out, kw["deg"])
+        as_voice, caption = False, f"اتدوّر {kw['deg']}° ✅"
+    else:
+        await edit_status(status, "الأمر ده مش معروف.")
+        return
+
+    async with JOB_LOCK:
+        started = time.time()
+        try:
+            await ff(*cmd)
+        except TimeoutError:
+            await edit_status(status, "الشغل خد وقت أطول من المسموح والسيرفر وقّفه.\n"
+                                      "جرّب مقطع أقصر أو ملف أصغر.")
+            return
+        except Exception as e:
+            log.exception("ffmpeg failed")
+            await edit_status(status, f"ffmpeg رفض الملف ده:\n{e}"[:900])
+            return
+        took = time.time() - started
+
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        await edit_status(status, "الملف الناتج فاضي — غالباً الصيغة مش مدعومة. جرّب تحوّله MP4 الأول.")
+        return
+    await edit_status(status, f"خلص في {int(took)} ثانية ✅")
+    await send_result(update, out, caption, as_voice=as_voice)
+    if op == "compress":
+        await msg.reply_text(f"الأصلي {mb(os.path.getsize(inp))} ← الجديد {mb(os.path.getsize(out))}")
+
+
+def parse_trim(text, dur):
+    t = text.replace("،", "-").replace(" ", "")
+    m = re.match(r"^(\d+(?::\d+)?(?:\.\d+)?)[-–](\d+(?::\d+)?(?:\.\d+)?)$", t)
+    if not m:
+        return None
+    def sec(x):
+        if ":" in x:
+            a, b = x.split(":")
+            return int(a) * 60 + float(b)
+        return float(x)
+    a, b = sec(m.group(1)), sec(m.group(2))
+    if b <= a:
+        return None
+    return a, b - a
+
+
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    if not text:
+        return
+    awaiting = ctx.user_data.get("await")
+    m = ctx.user_data.get("media")
+
+    if awaiting == "trim" and m:
+        parsed = parse_trim(text, m["dur"])
+        if not parsed:
+            await update.message.reply_text("مش فاهم الوقت. اكتبه بالشكل ده: 0:05-0:20")
+            return
+        ctx.user_data["await"] = None
+        await run_op(update, ctx, "trim", start=parsed[0], dur=parsed[1])
+        return
+
+    if awaiting == "frame" and m:
+        try:
+            t = float(text.replace(",", "."))
+        except ValueError:
+            await update.message.reply_text("اكتب رقم الثانية بس، مثال: 3")
+            return
+        ctx.user_data["await"] = None
+        await run_op(update, ctx, "frame", t=t)
+        return
+
+    if awaiting == "merge" and m:
+        await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
+        return
+
+    # plain text -> text to speech
+    if len(text) > 2500:
+        await update.message.reply_text("الكلام طويل أوي. قسّمه لجزئين وابعتهم واحد ورا التاني.")
+        return
+    voice_key = ctx.user_data.get("voice", "f")
+    await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_VOICE)
+    status = await update.message.reply_text("بحوّل الكلام لصوت... 🎙️")
+    outdir = os.path.join(WORK, str(update.effective_user.id))
+    os.makedirs(outdir, exist_ok=True)
+    out = os.path.join(outdir, f"tts_{int(time.time())}.mp3")
+    try:
+        await tts(text, VOICES[voice_key], out)
+    except Exception as e:
+        log.exception("tts failed")
+        await edit_status(status, f"الصوت مش راضي يتولد دلوقتي: {e}\nجرّب تاني بعد شوية.")
+        return
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        await edit_status(status, "الصوت طلع فاضي. جرّب تاني.")
+        return
+    await edit_status(status, "الصوت جاهز ✅")
+    ctx.user_data["media"] = {"path": out, "kind": "audio", "dur": 0, "w": 0, "h": 0}
+    with open(out, "rb") as f:
+        await update.message.reply_audio(
+            audio=f, title="رسالة صوتية", caption="الصوت جاهز — تقدر تحوّله رسالة صوتية من الزرار تحت",
+            reply_markup=kb_after_tts(),
+        )
+
+
+async def on_audio_for_merge(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Audio sent while we are waiting for a merge track."""
+    if ctx.user_data.get("await") != "merge":
+        return False
+    msg = update.message
+    att = msg.audio or msg.voice or msg.document
+    if att is None:
+        return False
+    user_dir = os.path.join(WORK, str(update.effective_user.id))
+    os.makedirs(user_dir, exist_ok=True)
+    path = os.path.join(user_dir, f"merge_{int(time.time())}.mp3")
+    tg_file = await att.get_file()
+    await tg_file.download_to_drive(path)
+    ctx.user_data["await"] = None
+    await run_op(update, ctx, "merge", audio=path)
+    return True
+
+
+# --------------------------------------------------------------------------
+# health server for Render / pinger
+# --------------------------------------------------------------------------
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def start_health():
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Health)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("health server on :%s", PORT)
+
+
+# --------------------------------------------------------------------------
+async def post_init(app: Application):
+    await app.bot.set_my_commands([
+        BotCommand("start", "ابدأ من هنا"),
+        BotCommand("help", "كل اللي البوت بيعمله"),
+        BotCommand("voice", "غيّر صوت الكلام (بنت/راجل)"),
+    ])
+
+
+def main():
+    if not TOKEN:
+        raise SystemExit("TELEGRAM_BOT_TOKEN is missing")
+    mode = os.environ.get("MODE", "polling").strip().lower()
+    public_url = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .build()
+    )
+
+    async def route_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if ctx.user_data.get("await") == "merge":
+            if await on_audio_for_merge(update, ctx):
+                return
+        await on_media(update, ctx)
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("voice", cmd_voice))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(
+        filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.Document.ALL,
+        route_media,
+    ))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    if mode == "webhook" and public_url.startswith("https://"):
+        path = "/tg/" + str(abs(hash(TOKEN)) % 10 ** 12)
+        log.info("starting webhook mode on %s%s", public_url, path)
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=PORT,
+            url_path=path,
+            webhook_url=public_url + path,
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=False,
+        )
+        return
+    start_health()
+    log.info("starting polling")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+
+
+if __name__ == "__main__":
+    main()
