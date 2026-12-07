@@ -1269,6 +1269,7 @@ def kb_files_menu():
         [_btn("🖼️ كولاج صور", "x:collage"), _btn("✏️ اكتب على صورة", "x:write")],
         [_btn("🎬 صور ← فيديو", "x:slideshow"), _btn("📊 جدول ← CSV (إنجليزي)", "x:tablecsv")],
         [_btn("🔤 ترجمة صورة", "x:imgtr"), _btn("💾 الأرشيف", "x:archive")],
+        [_btn("📊 تعديل إكسل", "x:xlsx")],
         [_btn("⬅️ رجوع", "menu:main")],
     ])
 
@@ -2155,6 +2156,650 @@ async def do_calc(update, ctx, text):
 
 
 # --------------------------------------------------------------------------
+# excel: Arabic instructions -> small JSON op list -> openpyxl
+# --------------------------------------------------------------------------
+XL_TEXT_URL = "https://text.pollinations.ai/openai"
+XL_MODEL = "openai"
+XL_MAX_ROWS = 4000
+
+
+def _xl_dir(uid):
+    d = os.path.join(WORK, str(uid), "xlsx")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _col_letter(i):
+    from openpyxl.utils import get_column_letter
+
+    return get_column_letter(i)
+
+
+def _find_col(ws, name):
+    """Header name (Arabic or English), a column letter, or a 1-based number."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    if name.isdigit():
+        return int(name)
+    if re.fullmatch(r"[A-Za-z]{1,2}", name):
+        from openpyxl.utils import column_index_from_string
+
+        try:
+            return column_index_from_string(name.upper())
+        except Exception:  # noqa: BLE001
+            return None
+    best = None
+    for c in range(1, ws.max_column + 1):
+        v = ws.cell(row=1, column=c).value
+        if v is None:
+            continue
+        vs = str(v).strip()
+        if vs == name:
+            return c
+        if best is None and (name in vs or vs in name):
+            best = c
+    return best
+
+
+def _headers(ws):
+    return [str(ws.cell(row=1, column=c).value or "").strip()
+            for c in range(1, ws.max_column + 1)]
+
+
+def xl_preview(path, max_rows=6, max_cols=7):
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path, data_only=False)
+    out = []
+    for ws in wb.worksheets[:2]:
+        out.append("📄 %s — %d صف × %d عمود" % (ws.title, ws.max_row, ws.max_column))
+        for row in ws.iter_rows(min_row=1, max_row=min(max_rows, ws.max_row),
+                                max_col=min(max_cols, ws.max_column), values_only=True):
+            out.append(" | ".join("—" if c is None else str(c)[:16] for c in row))
+    return "\n".join(out)
+
+
+def xl_sheets(path):
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    return [(ws.title, ws.max_row, ws.max_column) for ws in wb.worksheets]
+
+
+def _num(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+_REF_RE = re.compile(r"\$?([A-Z]{1,3})\$?(\d{1,6})")
+
+
+def _cell_num(ws, row, col, depth=0):
+    """A number, or a simple formula (=B2*C2) evaluated against the sheet."""
+    v = ws.cell(row=row, column=col).value
+    n = _num(v)
+    if n is not None:
+        return n
+    if not isinstance(v, str) or not v.startswith("=") or depth > 4:
+        return None
+    from openpyxl.utils import column_index_from_string
+
+    expr = v[1:]
+    for ref in _REF_RE.findall(expr):
+        inner = _cell_num(ws, int(ref[1]), column_index_from_string(ref[0]), depth + 1)
+        if inner is None:
+            return None
+        expr = expr.replace(ref[0] + ref[1], str(inner))
+    if not re.fullmatch(r"[0-9+\-*/(). ]+", expr):
+        return None
+    try:
+        return float(eval(expr, {"__builtins__": {}}, {}))  # noqa: S307
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _formula_for(ws, expr, row):
+    """=الكمية * السعر  ->  =B2*C2, using the header row to find each column."""
+    expr = expr.strip().lstrip("=").strip()
+    pairs = []
+    for c in range(1, ws.max_column + 1):
+        h = ws.cell(row=1, column=c).value
+        if h is None:
+            continue
+        hs = str(h).strip()
+        if hs and hs in expr:
+            pairs.append((hs, _col_letter(c) + str(row)))
+    for hs, ref in sorted(pairs, key=lambda p: -len(p[0])):
+        expr = expr.replace(hs, ref)
+    return "=" + expr
+
+
+def _set(ws, row, col, value):
+    ws.cell(row=row, column=col).value = value
+
+
+def _shift_formula(text, delta):
+    if not isinstance(text, str) or not text.startswith("=") or not delta:
+        return text
+
+    def bump(m):
+        return m.group(1) + str(int(m.group(2)) + delta)
+
+    return _REF_RE.sub(bump, text)
+
+
+def xl_apply(path, ops, out_path):
+    """Apply a list of ops to a copy of the workbook. Returns (path, notes)."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    notes = []
+    for op in _normalize_ops(ops):
+        kind = str(op.get("op") or "").lower()
+        ws = wb.worksheets[0]
+        if op.get("sheet") and op["sheet"] in wb.sheetnames:
+            ws = wb[op["sheet"]]
+
+        if kind in ("add_column", "add_col", "calc"):
+            name = str(op.get("name") or op.get("column") or "عمود جديد").strip()
+            col = ws.max_column + 1
+            ws.cell(row=1, column=col, value=name)
+            expr = op.get("formula") or op.get("expr") or ""
+            fixed = op.get("value")
+            for r in range(2, ws.max_row + 1):
+                if all(ws.cell(row=r, column=c2).value in (None, "")
+                       for c2 in range(1, col)):
+                    continue
+                if expr:
+                    ws.cell(row=r, column=col, value=_formula_for(ws, expr, r))
+                elif fixed is not None:
+                    ws.cell(row=r, column=col, value=fixed)
+            notes.append("ضفت عمود «%s» في %s" % (name, ws.title))
+
+        elif kind in ("rename_column", "rename_col"):
+            old = op.get("old") or op.get("from")
+            new = str(op.get("new") or op.get("to") or "").strip()
+            c = _find_col(ws, str(old or ""))
+            if not c or not new:
+                notes.append("مش لاقي العمود «%s»" % old)
+                continue
+            ws.cell(row=1, column=c, value=new)
+            notes.append("غيّرت اسم «%s» لـ «%s»" % (old, new))
+
+        elif kind in ("delete_column", "delete_col", "drop_col"):
+            c = _find_col(ws, str(op.get("column") or op.get("name") or ""))
+            if not c:
+                notes.append("مش لاقي العمود اللي عايز تمسحه")
+                continue
+            ws.delete_cols(c)
+            notes.append("مسحت العمود «%s»" % (op.get("column") or op.get("name")))
+
+        elif kind == "sort":
+            c = _find_col(ws, str(op.get("by") or op.get("column") or ""))
+            if not c:
+                notes.append("مش لاقي عمود الترتيب")
+                continue
+            desc = bool(op.get("desc"))
+            body = [(r, [ws.cell(row=r, column=c2).value
+                         for c2 in range(1, ws.max_column + 1)])
+                    for r in range(2, ws.max_row + 1)]
+            filled, blanks = [], []
+            for item in body:
+                if _cell_num(ws, item[0], c) is None and item[1][c - 1] in (None, ""):
+                    blanks.append(item)
+                else:
+                    filled.append(item)
+
+            def sort_key(item, c=c):
+                num = _cell_num(ws, item[0], c)
+                if num is not None:
+                    return (0, 0, num, "")
+                return (1, 0, 0.0, str(item[1][c - 1] or ""))
+
+            filled.sort(key=sort_key, reverse=desc)
+            ordered = filled + blanks
+            for i, (orig, row) in enumerate(ordered, start=2):
+                delta = i - orig
+                for j, v in enumerate(row, start=1):
+                    _set(ws, i, j, _shift_formula(v, delta))
+            notes.append("رتبت حسب «%s» (%s)" % (op.get("by") or op.get("column"),
+                                                 "تنازلي" if desc else "تصاعدي"))
+
+        elif kind in ("filter", "filter_rows"):
+            c = _find_col(ws, str(op.get("column") or ""))
+            if not c:
+                notes.append("مش لاقي عمود الفلترة")
+                continue
+            want = op.get("eq", op.get("value"))
+            contains = op.get("contains")
+            gt, lt = op.get("gt"), op.get("lt")
+            keep = [list(ws.iter_rows(min_row=1, max_row=1, values_only=True))[0]]
+            dropped = 0
+            for r in ws.iter_rows(min_row=2, values_only=True):
+                cell = r[c - 1]
+                ok = True
+                if contains is not None:
+                    ok = str(contains) in str(cell or "")
+                elif gt is not None or lt is not None:
+                    num = _num(cell)
+                    ok = num is not None
+                    if ok and gt is not None:
+                        ok = num > _num(gt)
+                    if ok and lt is not None:
+                        ok = num < _num(lt)
+                elif want is not None:
+                    ok = str(cell or "").strip() == str(want).strip()
+                if op.get("invert"):
+                    ok = not ok
+                if ok:
+                    keep.append(list(r))
+                else:
+                    dropped += 1
+            for r in range(ws.max_row, 1, -1):
+                ws.delete_rows(r)
+            for i, row in enumerate(keep, start=1):
+                for j, v in enumerate(row, start=1):
+                    _set(ws, i, j, v)
+            notes.append("فلترت «%s» — سبت %d صف وشلت %d" % (op.get("column"), len(keep) - 1, dropped))
+
+        elif kind in ("sum", "avg", "count", "aggregate"):
+            c = _find_col(ws, str(op.get("column") or ""))
+            if not c:
+                notes.append("مش لاقي العمود اللي أحسبه")
+                continue
+            func = str(op.get("func") or kind).lower()
+            vals = [_cell_num(ws, r, c) for r in range(2, ws.max_row + 1)]
+            vals = [v for v in vals if v is not None]
+            total = sum(vals) if func in ("sum", "total") else (sum(vals) / len(vals) if vals and func == "avg" else len(vals))
+            r = ws.max_row + 2
+            label = {"sum": "المجموع", "total": "المجموع", "avg": "المتوسط", "count": "العدد"}.get(func, func)
+            ws.cell(row=r, column=max(1, c - 1), value="%s %s" % (label, op.get("column")))
+            ws.cell(row=r, column=c, value=round(total, 4) if isinstance(total, float) else total)
+            notes.append("%s «%s» = %s" % (label, op.get("column"), round(total, 2) if isinstance(total, float) else total))
+
+        elif kind in ("reverse", "reverse_rows"):
+            body = [(r, [ws.cell(row=r, column=c2).value
+                         for c2 in range(1, ws.max_column + 1)])
+                    for r in range(2, ws.max_row + 1)]
+            body.reverse()
+            for i, (orig, row) in enumerate(body, start=2):
+                delta = i - orig
+                for j, v in enumerate(row, start=1):
+                    _set(ws, i, j, _shift_formula(v, delta))
+            notes.append("عكست ترتيب الصفوف")
+
+        elif kind in ("drop_empty", "clean"):
+            removed = 0
+            for r in range(ws.max_row, 1, -1):
+                empty = True
+                for c2 in range(1, ws.max_column + 1):
+                    v = ws.cell(row=r, column=c2).value
+                    if v in (None, ""):
+                        continue
+                    if isinstance(v, str) and v.startswith("=") and _cell_num(ws, r, c2) is None:
+                        continue
+                    empty = False
+                    break
+                if empty:
+                    ws.delete_rows(r)
+                    removed += 1
+            notes.append("شلت %d صف فاضي" % removed)
+
+        elif kind in ("merge_sheets", "merge"):
+            target = ws
+            for other in wb.worksheets:
+                if other.title == target.title:
+                    continue
+                for r in other.iter_rows(min_row=2, values_only=True):
+                    if all(v in (None, "") for v in r):
+                        continue
+                    target.append(list(r))
+            for other in list(wb.worksheets):
+                if other.title != target.title:
+                    wb.remove(other)
+            notes.append("دمجت الشيتات في «%s»" % target.title)
+
+        elif kind in ("rename_sheet", "sheet_name"):
+            new = str(op.get("new") or op.get("name") or "").strip()
+            if new:
+                ws.title = new[:31]
+                notes.append("غيّرت اسم الشيت لـ «%s»" % ws.title)
+
+        elif kind == "to_csv":
+            pass  # handled by the caller
+
+        else:
+            notes.append("عملية مش معروفة: %s" % kind)
+
+    wb.save(out_path)
+    return out_path, notes
+
+
+def xl_to_csv(path, out_path, sheet=None):
+    import csv
+
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    ws = wb[sheet] if sheet and sheet in wb.sheetnames else wb.worksheets[0]
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.writer(fh)
+        for row in ws.iter_rows(values_only=True):
+            w.writerow(["" if v is None else v for v in row])
+    return out_path
+
+
+XL_SYSTEM = (
+    "You turn an Egyptian Arabic Excel instruction into a JSON list of operations. "
+    "Reply with JSON only, no prose, no code fences: {\"ops\":[...]}. "
+    "Allowed ops: "
+    "add_column {name, formula or value}, rename_column {old,new}, delete_column {column}, "
+    "sort {by, desc}, filter {column, eq|contains|gt|lt, invert} , reverse {}, sum {column}, "
+    "avg {column}, count {column}, "
+    "drop_empty {}, merge_sheets {}, rename_sheet {new}, to_csv {}. "
+    "formula uses header names, e.g. \"الكمية * السعر\". Use the exact header names given. "
+    "Every op is a flat object with an \"op\" key, like "
+    "{\"ops\":[{\"op\":\"delete_column\",\"column\":\"المدينة\"},{\"op\":\"sort\",\"by\":\"السعر\",\"desc\":true}]}."
+)
+
+
+def _normalize_ops(ops):
+    """Accept both {"op":"sort","by":...} and {"sort":{"by":...}}."""
+    out = []
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        if op.get("op"):
+            out.append(op)
+            continue
+        if len(op) == 1:
+            key, val = next(iter(op.items()))
+            if isinstance(val, dict):
+                merged = {"op": key}
+                merged.update(val)
+                out.append(merged)
+                continue
+            if isinstance(val, list) and val and isinstance(val[0], dict):
+                merged = {"op": key}
+                merged.update(val[0])
+                out.append(merged)
+                continue
+        if op.get("name") and len(op) == 1:
+            out.append({"op": "add_column", "name": op["name"]})
+    return out
+
+
+def xl_model_ops(instruction, headers, sample):
+    import urllib.error
+
+    user = "Headers: %s\nSample rows: %s\nInstruction: %s" % (
+        ", ".join(headers), json.dumps(sample, ensure_ascii=False), instruction)
+    body = json.dumps({"model": XL_MODEL, "seed": 7, "private": True, "messages": [
+        {"role": "system", "content": XL_SYSTEM},
+        {"role": "user", "content": user}]}).encode()
+    req = urllib.request.Request(XL_TEXT_URL, data=body,
+                                 headers={"Content-Type": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        txt = e.read().decode("utf-8", "replace")[:300]
+        log.warning("xl model http %s :: %s", e.code, txt)
+        if e.code in (402, 429) or "FREE_LIMIT" in txt:
+            raise RuntimeError("limit")
+        raise RuntimeError("http %s" % e.code)
+    content = ""
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("bad model reply")
+    content = content.strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```[a-zA-Z]*", "", content).rstrip("`").strip()
+    start, end = content.find("{"), content.rfind("}")
+    if start < 0 or end < 0:
+        raise RuntimeError("no json")
+    parsed = json.loads(content[start:end + 1])
+    ops = parsed.get("ops") if isinstance(parsed, dict) else parsed
+    if not isinstance(ops, list) or not ops:
+        raise RuntimeError("empty ops")
+    return _normalize_ops(ops)
+
+
+def xl_parse_ar(text, headers):
+    """Deterministic Arabic parser for the everyday edits. Returns ops or []."""
+    t = re.sub(r"\s+", " ", text).strip()
+    low = t
+    ops = []
+
+    def hdr(word):
+        word = (word or "").strip().strip("«»\"'")
+        for h in headers:
+            if h and (h == word or h in word or word in h):
+                return h
+        return word
+
+    m = re.search(r"(?:ضيف|أضف|اضف|زود|حط|اعمل|اعمللي)\s+عمود\s+(.+?)(?:\s+(?:بـ?|يساوي|=)\s*(.+))?$", low)
+    if m:
+        name = m.group(1).strip()
+        expr = (m.group(2) or "").strip()
+        op = {"op": "add_column", "name": hdr(name)}
+        if expr:
+            op["formula"] = expr
+        ops.append(op)
+        return ops
+
+    m = re.search(r"(?:احسب|احسبلي|خلي)\s+(.+?)\s*(?:=|يساوي)\s*(.+)$", low)
+    if m:
+        return [{"op": "add_column", "name": hdr(m.group(1)), "formula": m.group(2).strip()}]
+
+    m = re.search(r"(?:غير|غيّر|بدل|خلي)\s+(?:اسم\s+)?(?:العمود\s+)?(.+?)\s+(?:لـ|ل|الى|إلى|يبقى)\s+(.+)$", low)
+    if m:
+        return [{"op": "rename_column", "old": hdr(m.group(1)), "new": hdr(m.group(2))}]
+
+    m = re.search(r"(?:امسح|احذف|شيل|الغي|ألغي)\s+(?:عمود\s+)?(.+)$", low)
+    if m and "فاضي" not in low and "صف" not in low:
+        return [{"op": "delete_column", "column": hdr(m.group(1))}]
+
+    if re.search(r"(?:امسح|شيل|احذف).*(?:فاضي|فاضية|الفاضية)", low):
+        return [{"op": "drop_empty"}]
+
+    m = re.search(r"(?:رتب|رتّب|اعمل\s+ترتيب)\s+(?:حسب|على|بـ)?\s*(.+?)(?:\s+(تنازلي|بالعكس|من\s+الأكبر|من\s+الاكبر|تصاعدي|من\s+الأصغر))?$", low)
+    if m:
+        col = hdr(m.group(1))
+        desc = bool(m.group(2) and any(w in m.group(2) for w in ("تنازلي", "بالعكس", "الأكبر", "الاكبر")))
+        return [{"op": "sort", "by": col, "desc": desc}]
+
+    m = re.search(r"(?:اجمع|طلع)\s+(?:مجموع|إجمالي|اجمالي|total)?\s*(?:عمود\s*)?(.+)$", low)
+    if m:
+        return [{"op": "sum", "column": hdr(m.group(1))}]
+    m = re.search(r"(?:متوسط|average|avg)\s*(?:عمود\s*)?(.+)$", low)
+    if m:
+        return [{"op": "avg", "column": hdr(m.group(1))}]
+    m = re.search(r"(?:عدد|count)\s*(?:صفوف|قيم)?\s*(?:عمود\s*)?(.+)$", low)
+    if m:
+        return [{"op": "count", "column": hdr(m.group(1))}]
+
+    m = re.search(r"(?:فلتر|افلتر|فلترة|سيب|اعرض|شيل|امسح|احذف)\s+(?:بس\s+)?(?:اللي\s+)?(.+?)\s*(?:=|فيه|بيحتوي|فيها)\s*(.+)$", low)
+    if m:
+        invert = bool(re.match(r"(?:شيل|امسح|احذف)", low))
+        return [{"op": "filter", "column": hdr(m.group(1)), "eq": m.group(2).strip(), "invert": invert}]
+
+    if re.search(r"(?:اعكس|اقلب|عكس)\s+(?:ترتيب|الترتيب)", low):
+        return [{"op": "reverse"}]
+
+    m = re.search(r"(?:شيل|امسح|احذف|فلتر|سيب)\s+(?:كل\s+)?(?:الصفوف\s+)?(?:اللي\s+)?"
+                  r"(.+?)\s+(أقل\s+من|اقل\s+من|أكبر\s+من|اكبر\s+من|أعلى\s+من|اكتر\s+من)\s+(.+)$", low)
+    if m:
+        col = hdr(m.group(1))
+        val = m.group(3).strip()
+        invert = bool(re.match(r"(?:شيل|امسح|احذف)", low))
+        if any(w in m.group(2) for w in ("أقل", "اقل")):
+            return [{"op": "filter", "column": col, "lt": val, "invert": invert}]
+        return [{"op": "filter", "column": col, "gt": val, "invert": invert}]
+
+    if re.search(r"csv", low):
+        return [{"op": "to_csv"}]
+    if re.search(r"(?:ادمج|دمج|جمع)\s+(?:ال)?شيتات", low):
+        return [{"op": "merge_sheets"}]
+    m = re.search(r"(?:غير|غيّر)\s+اسم\s+الشيت\s+(?:لـ|ل|الى|إلى)\s+(.+)$", low)
+    if m:
+        return [{"op": "rename_sheet", "new": m.group(1).strip()}]
+    return ops
+
+
+def kb_xlsx():
+    return InlineKeyboardMarkup([
+        [_btn("✍️ اكتب التعديل بالعربي", "xl:ask")],
+        [_btn("➕ عمود جديد", "xl:ask"), _btn("📊 ترتيب", "xl:ask")],
+        [_btn("🧹 نضّف الصفوف الفاضية", "xl:clean"), _btn("📄 حوّله CSV", "xl:csv")],
+        [_btn("🗂️ ادمج الشيتات", "xl:merge"), _btn("👀 اعرض الجدول", "xl:view")],
+        [_btn("⬅️ رجوع", "menu:files")],
+    ])
+
+
+def _xl_path(ctx):
+    return ctx.user_data.get("xlsx")
+
+
+async def on_xlsx(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    doc = msg.document
+    size = getattr(doc, "file_size", 0) or 0
+    if size > MAX_IN:
+        await msg.reply_text("الملف أكبر من 20 ميجا، وتيليجرام مش بيسمحلي أسحبه.")
+        return
+    name = getattr(doc, "file_name", "book.xlsx")
+    ext = os.path.splitext(name)[1].lower() or ".xlsx"
+    status = await msg.reply_text("بستلم ملف الإكسل... 📊")
+    d = _xl_dir(update.effective_user.id)
+    path = os.path.join(d, "in_%d%s" % (int(time.time() * 1000), ext))
+    try:
+        f = await doc.get_file()
+        await f.download_to_drive(path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("xlsx download failed: %s", e)
+        await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
+        return
+    try:
+        sheets = await asyncio.to_thread(xl_sheets, path)
+        preview = await asyncio.to_thread(xl_preview, path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("xlsx open failed: %s", e)
+        await edit_status(status, "الملف ده مش مقروء كإكسل. لو قديم جداً جرّب تحفظه xlsx من إكسل.")
+        return
+    ctx.user_data["xlsx"] = path
+    ctx.user_data["await"] = None
+    info = "، ".join("%s (%d×%d)" % (t, r, c) for t, r, c in sheets[:4])
+    await edit_status(status, "وصل ✅ %s\n%s" % (info, preview[:1200]))
+    await msg.reply_text(
+        "اكتب اللي عايز تعدله بالعربي، زي:\n"
+        "• ضيف عمود الإجمالي = الكمية * السعر\n"
+        "• رتب حسب الإجمالي تنازلي\n"
+        "• امسح الصفوف الفاضية\n"
+        "• اجمع عمود الإجمالي\n"
+        "أو استخدم الأزرار:",
+        reply_markup=kb_xlsx())
+
+
+async def do_xl_edit(update, ctx, text):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    path = _xl_path(ctx)
+    if not path or not os.path.exists(path):
+        await msg.reply_text("ابعتلي ملف الإكسل الأول.")
+        return
+    status = await msg.reply_text("بطبّق التعديل... 📊")
+    try:
+        headers, sample = await asyncio.to_thread(_xl_headers_sample, path)
+    except Exception:  # noqa: BLE001
+        headers, sample = [], []
+    ops = []
+    try:
+        ops = xl_parse_ar(text, headers)
+    except Exception as e:  # noqa: BLE001
+        log.warning("xl parse failed: %s", e)
+    if not ops:
+        try:
+            ops = await asyncio.to_thread(xl_model_ops, text, headers, sample)
+            await edit_status(status, "فهمت المطلوب من الكلام، بطبق... 📊")
+        except Exception as e:  # noqa: BLE001
+            if "limit" in str(e):
+                await edit_status(status, "الخدمة المجانية بتسمح بطلب واحد كل ٤٥ ثانية. استنى شوية وابعت التعديل تاني، "
+                                          "أو استخدم الأزرار الجاهزة.")
+            else:
+                await edit_status(status, "مش فاهم التعديل ده. جرب صيغة أبسط، مثال:\n"
+                                          "«ضيف عمود الإجمالي = الكمية * السعر» أو «رتب حسب الإجمالي تنازلي».")
+            return
+    d = _xl_dir(update.effective_user.id)
+    out = os.path.join(d, "edited_%d.xlsx" % int(time.time()))
+    try:
+        out, notes = await asyncio.to_thread(xl_apply, path, ops, out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("xl apply failed")
+        await edit_status(status, "حصلت مشكلة وأنا بعدّل الملف. جرّب تعديل أبسط.")
+        return
+    ctx.user_data["xlsx"] = out
+    summary = "\n".join("• " + n for n in notes) or "مفيش تغيير واضح"
+    await edit_status(status, "تم ✅\n" + summary[:900])
+    with open(out, "rb") as fh:
+        await msg.reply_document(document=fh, filename="edited.xlsx",
+                                 caption="الملف بعد التعديل. لو عايز تعديل تاني ابعته بالعربي.")
+
+
+def _xl_headers_sample(path):
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    ws = wb.worksheets[0]
+    heads = _headers(ws)
+    rows = []
+    for r in ws.iter_rows(min_row=2, max_row=min(4, ws.max_row), values_only=True):
+        rows.append([str(v)[:20] if v is not None else "" for v in r])
+    return heads, rows
+
+
+async def do_xl_tool(update, ctx, act):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    path = _xl_path(ctx)
+    if not path or not os.path.exists(path):
+        await msg.reply_text("ابعتلي ملف الإكسل الأول.")
+        return
+    if act == "ask":
+        ctx.user_data["await"] = "xl"
+        await msg.reply_text("اكتب التعديل اللي عايزه بالعربي، وأنا أطبقه وأرجّعلك الملف.")
+        return
+    if act == "view":
+        try:
+            preview = await asyncio.to_thread(xl_preview, path)
+        except Exception:  # noqa: BLE001
+            await msg.reply_text("مش قادر أقرا الملف.")
+            return
+        await msg.reply_text(preview[:3500])
+        return
+    if act == "csv":
+        d = _xl_dir(update.effective_user.id)
+        out = os.path.join(d, "book_%d.csv" % int(time.time()))
+        try:
+            await asyncio.to_thread(xl_to_csv, path, out)
+        except Exception:  # noqa: BLE001
+            await msg.reply_text("مش قادر أحوله CSV.")
+            return
+        with open(out, "rb") as fh:
+            await msg.reply_document(document=fh, filename="book.csv",
+                                     caption="الـ CSV بيفتح في إكسل عادي.")
+        return
+    if act in ("clean", "merge"):
+        await do_xl_edit(update, ctx, "امسح الصفوف الفاضية" if act == "clean" else "ادمج الشيتات")
+        return
+    await msg.reply_text("الزرار ده مش متاح.")
+
+
+# --------------------------------------------------------------------------
 # tool handlers
 # --------------------------------------------------------------------------
 def _pile(ctx):
@@ -2475,6 +3120,13 @@ async def on_tool(update, ctx, data):
     if act in ("archsave", "archlist"):
         await do_archive(update, ctx, act)
         return
+    if act == "xlsx":
+        path = _xl_path(ctx)
+        if not path:
+            await msg.reply_text("ابعتلي ملف إكسل (.xlsx) الأول وأنا أعدّله.")
+            return
+        await msg.reply_text("اختار:", reply_markup=kb_xlsx())
+        return
     if act == "calc":
         ctx.user_data["await"] = "calc"
         await msg.reply_text(
@@ -2611,6 +3263,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("x:"):
         await on_tool(update, ctx, data)
+        return
+
+    if data.startswith("xl:"):
+        await do_xl_tool(update, ctx, data.split(":")[1])
         return
 
     if data.startswith("arc:get:"):
@@ -2888,6 +3544,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
         return
 
+    if awaiting == "xl":
+        ctx.user_data["await"] = None
+        await do_xl_edit(update, ctx, text)
+        return
+
     if awaiting == "calc":
         ctx.user_data["await"] = None
         await do_calc(update, ctx, text)
@@ -3030,6 +3691,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
+    app.add_handler(MessageHandler(
+        filters.Document.FileExtension("xlsx") | filters.Document.FileExtension("xlsm"),
+        on_xlsx,
+    ))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(
         filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.Document.ALL,
