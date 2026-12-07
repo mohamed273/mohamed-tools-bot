@@ -933,13 +933,17 @@ def scan_deskew(img, max_angle=8.0, step=0.5):
     arr = np.asarray(small, dtype=np.uint8)
     thr = max(60.0, float(arr.mean()) * 0.80)
     bw = (arr < thr).astype(np.uint8)
-    best_a, best_s = 0.0, -1.0
+    scores = {}
     for a in np.arange(-max_angle, max_angle + 1e-9, step):
         rot = np.asarray(Image.fromarray(bw * 255).rotate(float(a), resample=Image.BILINEAR))
         rows = (rot > 127).sum(axis=1).astype(np.float64)
-        score = float(rows.var())
-        if score > best_s:
-            best_a, best_s = float(a), score
+        scores[round(float(a), 3)] = float(rows.var())
+    best_a = max(scores, key=scores.get)
+    base = scores.get(0.0, 0.0)
+    if base and scores[best_a] < base * 1.15:
+        best_a = 0.0
+    if abs(best_a) < 0.5:
+        return img, 0.0
     return img.rotate(best_a, resample=Image.BICUBIC, expand=True, fillcolor="white"), best_a
 
 
@@ -968,12 +972,49 @@ def scan_enhance(img, bw=True):
     return Image.fromarray(out).convert("RGB")
 
 
+def scan_autocrop(img):
+    """A screenshot of a receipt has dark chrome around it; keep the bright page only."""
+    if Image is None:
+        return img
+    try:
+        np = _numpy()
+        g = img.convert("L")
+        w, h = g.size
+        sw = 160
+        sh = max(1, int(sw * h / w))
+        small = g.resize((sw, sh))
+        arr = np.asarray(small, dtype=np.float32)
+        thr = max(90.0, float(arr.mean()) + 25.0)
+        mask = arr > thr
+        frac = float(mask.mean())
+        if frac < 0.05 or frac > 0.95:
+            return img
+        rows = np.where(mask.sum(axis=1) > sw * 0.15)[0]
+        cols = np.where(mask.sum(axis=0) > sh * 0.15)[0]
+        if len(rows) < 2 or len(cols) < 2:
+            return img
+        sy, sx = h / sh, w / sw
+        box = (int(cols[0] * sx), int(rows[0] * sy),
+               int((cols[-1] + 1) * sx), int((rows[-1] + 1) * sy))
+        bw_, bh_ = box[2] - box[0], box[3] - box[1]
+        if bw_ < 50 or bh_ < 50 or bw_ * bh_ < 0.15 * w * h:
+            return img
+        padx, pady = int(bw_ * 0.02), int(bh_ * 0.02)
+        box = (max(0, box[0] - padx), max(0, box[1] - pady),
+               min(w, box[2] + padx), min(h, box[3] + pady))
+        log.info("scan crop %sx%s -> %sx%s", w, h, box[2] - box[0], box[3] - box[1])
+        return img.crop(box)
+    except Exception:  # noqa: BLE001
+        return img
+
+
 def scan_page(path, out_path):
     """Photo -> straight, high-contrast page saved to disk."""
     if Image is None:
         raise RuntimeError("Pillow is not installed")
     img = Image.open(path)
     img = img.convert("RGB")
+    img = scan_autocrop(img)
     deskewed, angle = scan_deskew(img)
     cleaned = scan_enhance(deskewed, bw=True)
     cleaned.save(out_path, "PNG")
