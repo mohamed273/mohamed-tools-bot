@@ -14,6 +14,7 @@ import shutil
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # --------------------------------------------------------------------------
@@ -446,7 +447,7 @@ async def send_result(update, path, caption, as_voice=False, thumb=None):
                 )
     except Exception as e:
         log.exception("send failed")
-        await msg.reply_text(f"حصلت مشكلة وأنا ببعت الملف: {e}")
+        await msg.reply_text("حصلت مشكلة وأنا ببعت الملف. جرّب تاني.")
 
 
 async def tts(text, voice, out, tries=3):
@@ -474,15 +475,40 @@ async def tts(text, voice, out, tries=3):
 
 
 # --------------------------------------------------------------------------
-# link downloading (yt-dlp)
+# link downloading
 # --------------------------------------------------------------------------
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+TIKTOK_RE = re.compile(r"https?://(?:www\.|m\.|vt\.|vm\.)?tiktok\.com/", re.I)
 YDL_TIMEOUT = int(os.environ.get("YDL_TIMEOUT", "300"))
 YDL_PROBE_TIMEOUT = int(os.environ.get("YDL_PROBE_TIMEOUT", "60"))
 YDL_MAX_BYTES = int(os.environ.get("YDL_MAX_BYTES", str(300 * 1024 * 1024)))
+DL_TIMEOUT = int(os.environ.get("DL_TIMEOUT", "420"))
+UA = "Mozilla/5.0 (Linux; Android 13; SM-A536B) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 YDL_FORMAT_VIDEO = (
     "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[height<=720]/bv*+ba/b"
 )
+SITE_NAMES = (
+    ("tiktok", "تيك توك"),
+    ("youtube", "يوتيوب"),
+    ("youtu.be", "يوتيوب"),
+    ("facebook", "فيسبوك"),
+    ("fb.watch", "فيسبوك"),
+    ("instagram", "إنستجرام"),
+    ("twitter", "تويتر"),
+    ("x.com", "تويتر"),
+)
+
+
+def site_name(url):
+    host = ""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+    for key, name in SITE_NAMES:
+        if key in host:
+            return name
+    return host or ""
 
 
 def _ydl_env():
@@ -521,7 +547,7 @@ async def run_ydl(args, timeout, on_line=None):
             env=_ydl_env(),
         )
     except FileNotFoundError as e:
-        return 127, f"yt-dlp could not start: {e}", False
+        return 127, "yt-dlp could not start: %s" % e, False
     deadline = time.time() + timeout
     lines = []
     killed = False
@@ -571,16 +597,18 @@ async def ydl_probe(url):
     return None, "error", out
 
 
-def ydl_reason(raw, state):
-    """Turn yt-dlp's message into something Mohamed can act on."""
+def ydl_reason(raw, state, site=""):
+    """One Arabic sentence a person can act on. Never the raw exception text."""
     low = (raw or "").lower()
+    where = site or "الموقع"
     if state == "timeout":
         return "الموقع خد وقت طويل ومردّش."
     if "sign in to confirm" in low or "not a bot" in low:
-        return ("يوتيوب رافض السيرفر المجاني (بيطلب تسجيل دخول).\n"
-                "جرّب تيك توك أو فيسبوك، أو نزّل من يوتيوب على التليفون وابعتهولي ملف.")
-    if "unexpected response from webpage request" in low or "403" in low or "forbidden" in low:
-        return "الموقع رافض الطلب من السيرفر (بيحجب مراكز البيانات)."
+        return ("%s رافض السيرفر ده لأنه بيطلب تسجيل دخول. الحل: نزّل الفيديو على تليفونك "
+                "وابعتهولي ملف، وأنا هعمل عليه كل حاجة." % where)
+    if "unexpected response" in low or "403" in low or "forbidden" in low or "blocked" in low:
+        return ("%s بيحجب السيرفرات المجانية. جرّب لينك تاني، أو نزّله على تليفونك "
+                "وابعتهولي الملف." % where)
     if "unsupported url" in low:
         return "اللينك ده مش مدعوم."
     if "private" in low or "unavailable" in low or "removed" in low or "not available" in low:
@@ -589,35 +617,96 @@ def ydl_reason(raw, state):
         return "مفيش صيغة مناسبة للفيديو ده."
     if "max-filesize" in low or "larger than max" in low:
         return "الملف أكبر من الحد المسموح على السيرفر."
-    if "no such file" in low or "module named" in low or "could not start" in low:
-        return "أداة التنزيل مش موجودة على السيرفر."
-    return "مش عرفت أنزّل اللينك ده."
+    if "could not start" in low or "no module named" in low:
+        return "أداة التنزيل مش متاحة على السيرفر دلوقتي."
+    return ("%s مش راضي يديني الفيديو. جرّب لينك تاني، أو نزّله على تليفونك وابعتهولي الملف."
+            % where)
 
 
 def _first_error(raw):
     for line in (raw or "").splitlines():
         if line.startswith("ERROR:") or "Error:" in line:
             return line.strip()[:200]
-    return (raw or "").strip().splitlines()[-1][:200] if (raw or "").strip() else ""
+    tail = (raw or "").strip().splitlines()
+    return tail[-1][:200] if tail else ""
 
 
-async def handle_link(update, ctx, url):
-    msg = update.effective_message
-    status = await msg.reply_text("بفتح اللينك... 🔗")
-    info, state, raw = await ydl_probe(url)
-    if state != "ok":
-        log.warning("link probe failed %s :: %s", url, (raw or "")[-500:])
-        await edit_status(
-            status,
-            "مش قادر أوصل للفيديو ده.\n" + ydl_reason(raw, state) + "\n\n" + _first_error(raw),
-        )
-        return
-    dur = float(info.get("duration") or 0)
-    title = (info.get("title") or "").strip()[:120]
-    site = (info.get("extractor_key") or info.get("extractor") or "").strip()
-    size = info.get("filesize") or info.get("filesize_approx") or 0
-    ctx.user_data["link"] = {"url": url, "title": title, "dur": dur, "site": site}
-    log.info("link ok site=%s dur=%.1f size=%s title=%s", site, dur, size, title)
+def _http_json(url, timeout=25):
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def tiktok_resolve(url):
+    """TikTok blocks datacenter IPs directly; a public resolver hands back the CDN link."""
+    api = "https://tikwm.com/api/?hd=1&url=" + urllib.parse.quote(url, safe="")
+    payload = _http_json(api, timeout=25)
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        msg = str(payload.get("msg") or payload.get("code")) if isinstance(payload, dict) else "bad payload"
+        log.warning("tikwm refused %s :: %s", url, msg[:200])
+        return None, "الموقع مش راضي يديني الفيديو ده (ممكن يكون خاص أو محذوف)."
+    data = payload.get("data") or {}
+    direct = data.get("hdplay") or data.get("play") or data.get("wmplay")
+    if not direct:
+        return None, "مالقيتش لينك تحميل للفيديو ده."
+    info = {
+        "title": (data.get("title") or "").strip()[:120],
+        "dur": float(data.get("duration") or 0),
+        "size": int(data.get("hd_size") or data.get("size") or 0),
+        "direct": direct,
+        "site": "تيك توك",
+    }
+    log.info("tiktok resolved id=%s dur=%s size=%s", data.get("id"), info["dur"], info["size"])
+    return info, None
+
+
+def _download_to(url, path, state):
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as resp, open(path, "wb") as fh:
+        total = int(resp.headers.get("Content-Length") or 0)
+        state["total"] = total
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            fh.write(chunk)
+            state["got"] += len(chunk)
+    return state["got"]
+
+
+async def _watch_progress(state, status):
+    while True:
+        await asyncio.sleep(4)
+        try:
+            if state.get("total"):
+                pct = int(100 * state["got"] / state["total"])
+                await edit_status(status, "بنزّل... %d%% ⏳" % pct)
+            elif state.get("got"):
+                await edit_status(status, "بنزّل... %s 📥" % mb(state["got"]))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def download_direct(url, path, status):
+    """Stream a resolved media URL to disk, updating the message as it goes."""
+    state = {"got": 0, "total": 0}
+    watcher = asyncio.create_task(_watch_progress(state, status))
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_download_to, url, path, state), timeout=DL_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise TimeoutError("download took too long")
+    finally:
+        watcher.cancel()
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        raise RuntimeError("empty file")
+    return path
+
+
+def _offer_text(title, site, dur, size):
     bits = [("🔗 " + title) if title else "🔗 اللينك جاهز"]
     if site:
         bits.append("من: " + site)
@@ -627,54 +716,102 @@ async def handle_link(update, ctx, url):
         bits.append("الحجم التقريبي: " + mb(size))
     bits.append("")
     bits.append("تنزّل إيه؟")
-    try:
-        await status.edit_text("\n".join(bits), reply_markup=kb_link())
-    except Exception:  # noqa: BLE001
-        await msg.reply_text("\n".join(bits), reply_markup=kb_link())
+    return "\n".join(bits)
 
 
-async def _grab(url, want, outdir, stamp, status):
-    """Download one thing. Returns the produced file path, or None."""
-    outtmpl = os.path.join(outdir, "lnk_%s.%%(ext)s" % stamp)
-    state = {"pct": -10.0, "at": 0.0}
+async def handle_link(update, ctx, url):
+    msg = update.effective_message
+    site = site_name(url)
+    status = await msg.reply_text("بفتح اللينك... 🔗")
 
-    async def on_line(line):
-        hit = re.search(r"\[download\]\s+([\d.]+)%", line)
-        if not hit:
+    if TIKTOK_RE.search(url):
+        try:
+            info, err = await asyncio.wait_for(asyncio.to_thread(tiktok_resolve, url), timeout=40)
+        except Exception as e:  # noqa: BLE001
+            log.warning("tiktok resolver failed for %s :: %s", url, str(e)[:300])
+            info, err = None, "مش قادر أوصل لتيك توك دلوقتي. جرّب تاني بعد شوية."
+        if not info:
+            await edit_status(status, "مش قادر أفتح اللينك ده.\n" + (err or ""))
             return
-        pct = float(hit.group(1))
-        now = time.time()
-        if pct - state["pct"] >= 10 and now - state["at"] > 3:
-            state["pct"], state["at"] = pct, now
-            await edit_status(status, "بنزّل... %d%% ⏳" % int(pct))
+        ctx.user_data["link"] = {"url": url, "direct": info["direct"], "title": info["title"],
+                                 "dur": info["dur"], "site": info["site"]}
+        text = _offer_text(info["title"], info["site"], info["dur"], info["size"])
+        try:
+            await status.edit_text(text, reply_markup=kb_link())
+        except Exception:  # noqa: BLE001
+            await msg.reply_text(text, reply_markup=kb_link())
+        return
 
-    common = ["--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl]
-    if want == "a":
-        args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [url]
+    info, state, raw = await ydl_probe(url)
+    if state != "ok":
+        log.warning("link probe failed %s :: %s", url, (raw or "")[-500:])
+        await edit_status(status, "مش قادر أفتح اللينك ده.\n" + ydl_reason(raw, state, site))
+        return
+    dur = float(info.get("duration") or 0)
+    title = (info.get("title") or "").strip()[:120]
+    size = info.get("filesize") or info.get("filesize_approx") or 0
+    ctx.user_data["link"] = {"url": url, "title": title, "dur": dur, "site": site}
+    log.info("link ok site=%s dur=%.1f size=%s title=%s", site, dur, size, title)
+    text = _offer_text(title, site, dur, size)
+    try:
+        await status.edit_text(text, reply_markup=kb_link())
+    except Exception:  # noqa: BLE001
+        await msg.reply_text(text, reply_markup=kb_link())
+
+
+async def _grab(link, want, outdir, stamp, status):
+    """Produce one file: the video, or its mp3. Returns (path, arabic_error)."""
+    site = link.get("site") or ""
+    direct = link.get("direct")
+    path = None
+    if direct:
+        path = os.path.join(outdir, "lnk_%s.mp4" % stamp)
+        try:
+            await download_direct(direct, path, status)
+        except Exception as e:  # noqa: BLE001
+            log.warning("direct download failed %s :: %s", link.get("url"), str(e)[:300])
+            return None, "التنزيل قطع. جرّب تاني."
     else:
-        args = ["-f", YDL_FORMAT_VIDEO, "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [url]
-    rc, out, killed = await run_ydl(args, YDL_TIMEOUT, on_line)
-    made = []
-    for name in sorted(os.listdir(outdir)):
-        if name.startswith("lnk_%s." % stamp):
-            p = os.path.join(outdir, name)
-            if name.endswith((".part", ".ytdl")) or not os.path.isfile(p):
-                continue
-            if os.path.getsize(p) > 0:
-                made.append(p)
-    if not made:
-        log.warning("download failed rc=%s killed=%s :: %s", rc, killed, (out or "")[-500:])
-        return None, (ydl_reason(out, "timeout" if killed else "error") + "\n\n" + _first_error(out))
-    path = made[0]
-    if want == "a" and not path.lower().endswith((".mp3", ".m4a", ".opus", ".ogg", ".wav", ".aac", ".flac")):
-        # the source had no separate audio stream, or extraction was skipped
+        outtmpl = os.path.join(outdir, "lnk_%s.%%(ext)s" % stamp)
+        state = {"pct": -10.0, "at": 0.0}
+
+        async def on_line(line):
+            hit = re.search(r"\[download\]\s+([\d.]+)%", line)
+            if not hit:
+                return
+            pct = float(hit.group(1))
+            now = time.time()
+            if pct - state["pct"] >= 10 and now - state["at"] > 3:
+                state["pct"], state["at"] = pct, now
+                await edit_status(status, "بنزّل... %d%% ⏳" % int(pct))
+
+        common = ["--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl]
+        if want == "a":
+            args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [link["url"]]
+        else:
+            args = ["-f", YDL_FORMAT_VIDEO, "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [link["url"]]
+        rc, out, killed = await run_ydl(args, YDL_TIMEOUT, on_line)
+        made = []
+        for name in sorted(os.listdir(outdir)):
+            if name.startswith("lnk_%s." % stamp):
+                p = os.path.join(outdir, name)
+                if name.endswith((".part", ".ytdl")) or not os.path.isfile(p):
+                    continue
+                if os.path.getsize(p) > 0:
+                    made.append(p)
+        if not made:
+            log.warning("download failed rc=%s killed=%s :: %s", rc, killed, (out or "")[-500:])
+            return None, ydl_reason(out, "timeout" if killed else "error", site)
+        path = made[0]
+
+    if want == "a" and not path.lower().endswith(".mp3"):
         mp3 = os.path.splitext(path)[0] + ".mp3"
         try:
             await ff(*args_audio(path, mp3), timeout=300)
             if os.path.exists(mp3) and os.path.getsize(mp3) > 0:
                 path = mp3
         except Exception as e:  # noqa: BLE001
-            log.warning("audio extraction failed: %s", e)
+            log.warning("audio conversion failed: %s", e)
     return path, None
 
 
@@ -684,16 +821,16 @@ async def do_link_download(update, ctx, want):
     if not link:
         await msg.reply_text("ابعتلي اللينك تاني.")
         return
-    url = link["url"]
     dur = float(link.get("dur") or 0)
     title = (link.get("title") or "").strip()
+    site = link.get("site") or ""
     outdir = os.path.join(WORK, str(update.effective_user.id))
     os.makedirs(outdir, exist_ok=True)
     stamp = int(time.time())
     status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)")
 
     async with JOB_LOCK:
-        path, err = await _grab(url, want, outdir, stamp, status)
+        path, err = await _grab(link, want, outdir, stamp, status)
         if not path:
             await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
             return
@@ -704,15 +841,15 @@ async def do_link_download(update, ctx, want):
             if dur and dur > 240:
                 await edit_status(
                     status,
-                    "الفيديو نزّل بس حجمه %s وده أكبر من حد تيليجرام (50 ميجا)، ومدته %s "
-                    "طويلة على السيرفر عشان أضغطه.\nبنزّل الصوت بدالها..." % (mb(size), hms(dur)),
+                    "الفيديو نزّل بس حجمه %s وأكبر من حد تيليجرام (50 ميجا)، ومدته %s طويلة "
+                    "على السيرفر عشان أضغطه.\nبنزّل الصوت بدالها..." % (mb(size), hms(dur)),
                 )
-                want = "a"
                 stamp = int(time.time())
-                path, err = await _grab(url, "a", outdir, stamp, status)
+                path, err = await _grab(link, "a", outdir, stamp, status)
                 if not path:
                     await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
                     return
+                want = "a"
                 info = await probe(path)
                 size = os.path.getsize(path)
             else:
@@ -742,7 +879,7 @@ async def do_link_download(update, ctx, want):
             "path": path, "kind": "audio" if want == "a" else "video",
             "dur": real_dur, "w": info.get("width", 0), "h": info.get("height", 0),
         }
-        caption = ("🎵 " + title) if want == "a" else ("🎬 " + title)
+        caption = ("🎵 " + (title or site)) if want == "a" else ("🎬 " + (title or site))
         try:
             with open(path, "rb") as fh:
                 if want == "a":
@@ -754,7 +891,7 @@ async def do_link_download(update, ctx, want):
                                           supports_streaming=True, reply_markup=kb_video())
         except Exception as e:  # noqa: BLE001
             log.exception("upload failed")
-            await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل: %s" % str(e)[:150])
+            await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل. جرّب تاني.")
             return
         await edit_status(status, "خلص ✅")
 
@@ -818,7 +955,8 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await tg_file.download_to_drive(path)
     except Exception as e:
         log.exception("download failed")
-        await edit_status(status, f"مش قادر أسحب الملف من تيليجرام: {e}")
+        log.warning("download from telegram failed: %s", e)
+        await edit_status(status, "مش قادر أسحب الملف من تيليجرام. جرّب تبعته تاني.")
         return
 
     info = await probe(path)
@@ -1029,7 +1167,8 @@ async def run_op(update, ctx, op, **kw):
             return
         except Exception as e:
             log.exception("ffmpeg failed")
-            await edit_status(status, f"ffmpeg رفض الملف ده:\n{e}"[:900])
+            log.warning("ffmpeg refused the file: %s", e)
+            await edit_status(status, "الملف ده مش راضي يتقرأ. جرّب صيغة تانية أو ملف أصغر.")
             return
         took = time.time() - started
 
@@ -1108,7 +1247,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await tts(text, VOICES[voice_key], out)
     except Exception as e:
         log.exception("tts failed")
-        await edit_status(status, f"الصوت مش راضي يتولد دلوقتي: {e}\nجرّب تاني بعد شوية.")
+        await edit_status(status, "الصوت مش راضي يتولد دلوقتي. جرّب تاني بعد شوية.")
         return
     if not os.path.exists(out) or os.path.getsize(out) == 0:
         await edit_status(status, "الصوت طلع فاضي. جرّب تاني.")
