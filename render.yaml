@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: mohamed-tools-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    autoDeploy: true
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
