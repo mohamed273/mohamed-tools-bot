@@ -6,6 +6,7 @@ Runs as a long-polling Telegram bot so it needs no inbound webhook.
 A tiny HTTP server on $PORT exists only for the Render health check / uptime pinger.
 """
 import asyncio
+import glob
 import json
 import logging
 import os
@@ -1243,7 +1244,8 @@ def kb_video_menu():
         [_btn("✂️ قص", "op:trim"), _btn("📐 مقاس", "op:aspect"), _btn("⏩ سرعة", "op:speed")],
         [_btn("🖼️ صورة", "op:frame"), _btn("🎞️ GIF", "op:gif"), _btn("🔄 تدوير", "op:rotate")],
         [_btn("🔇 بدون صوت", "op:mute"), _btn("🎵 دمج صوت", "op:merge"), _btn("ℹ️ معلومات", "x:info")],
-        [_btn("🔁 صيغة تانية", "x:fmt"), _btn("⬅️ رجوع", "menu:main")],
+        [_btn("🎞️ إطارات", "x:frames"), _btn("🔁 صيغة تانية", "x:fmt")],
+        [_btn("⬅️ رجوع", "menu:main")],
     ])
 
 
@@ -1261,6 +1263,8 @@ def kb_files_menu():
         [_btn("📄 صور ← PDF", "x:scanhint"), _btn("🖼️ PDF ← صور", "x:pdf2img")],
         [_btn("📎 دمج PDF", "x:mergepdf"), _btn("🗜️ ضغط صورة", "x:imgcompress")],
         [_btn("🖼️ كولاج صور", "x:collage"), _btn("✏️ اكتب على صورة", "x:write")],
+        [_btn("🎬 صور ← فيديو", "x:slideshow"), _btn("📊 جدول ← CSV (إنجليزي)", "x:tablecsv")],
+        [_btn("🔤 ترجمة صورة", "x:imgtr"), _btn("💾 الأرشيف", "x:archive")],
         [_btn("⬅️ رجوع", "menu:main")],
     ])
 
@@ -1270,7 +1274,7 @@ def kb_tools_menu():
         [_btn("🎨 اعمل صورة", "x:img"), _btn("🔳 QR كود", "x:qr")],
         [_btn("🔤 ترجمة", "x:tr")],
         [_btn("🔊 نص ← صوت", "x:tts"), _btn("ℹ️ معلومات ملف", "x:info")],
-        [_btn("🔗 تنزيل من لينك", "x:linkhint")],
+        [_btn("🧮 حاسبة وعملات", "x:calc"), _btn("🔗 تنزيل من لينك", "x:linkhint")],
         [_btn("⬅️ رجوع", "menu:main")],
     ])
 
@@ -1730,6 +1734,423 @@ async def do_gen_image(update, ctx, prompt=None):
 
 
 # --------------------------------------------------------------------------
+# wave 2: frames, slideshow, image translate, table->csv, archive, calculator
+# --------------------------------------------------------------------------
+ARCHIVE = os.path.join(WORK, "archive")
+
+
+def _arc_dir(uid):
+    d = os.path.join(ARCHIVE, str(uid))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def zip_files(paths, out):
+    import zipfile
+
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in paths:
+            z.write(p, os.path.basename(p))
+    return out
+
+
+def slideshow_list(images, workdir, secs=3, size=(1280, 720)):
+    """Normalise every image to the same canvas, then hand back a concat list."""
+    Image = _pil()
+    os.makedirs(workdir, exist_ok=True)
+    paths = []
+    for i, p in enumerate(images):
+        im = Image.open(p).convert("RGB")
+        im.thumbnail(size, Image.LANCZOS)
+        canvas = Image.new("RGB", size, (0, 0, 0))
+        canvas.paste(im, ((size[0] - im.width) // 2, (size[1] - im.height) // 2))
+        q = os.path.join(workdir, "s_%03d.jpg" % i)
+        canvas.save(q, "JPEG", quality=90)
+        paths.append(q)
+    lst = os.path.join(workdir, "list.txt")
+    with open(lst, "w", encoding="utf-8") as fh:
+        for p in paths:
+            fh.write("file '%s'\nduration %g\n" % (p, secs))
+        fh.write("file '%s'\n" % paths[-1])
+    return lst
+
+
+def table_from_image(path, out_csv, lang="eng"):
+    """Words -> rows by line, cells split on wide horizontal gaps."""
+    import csv
+
+    import pytesseract
+    from pytesseract import Output
+
+    binary = _tess_bin()
+    if not binary:
+        raise RuntimeError("tesseract is not installed on this host")
+    pytesseract.pytesseract.tesseract_cmd = binary
+    Image = _pil()
+    img = Image.open(path).convert("L")
+    if img.width < 1600:
+        img = img.resize((1600, int(img.height * 1600 / img.width)), Image.LANCZOS)
+    data = pytesseract.image_to_data(img, lang=lang, config="--psm 6", output_type=Output.DICT)
+    rows = {}
+    for i in range(len(data["text"])):
+        t = (data["text"][i] or "").strip()
+        if not t:
+            continue
+        try:
+            conf = float(data["conf"][i])
+        except (TypeError, ValueError):
+            conf = -1
+        if conf < 30:
+            continue
+        key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+        rows.setdefault(key, []).append(
+            (data["left"][i], data["left"][i] + data["width"][i], t))
+    split = []
+    for key in sorted(rows):
+        words = sorted(rows[key])
+        cells, cur = [], [words[0]]
+        for prev, word in zip(words, words[1:]):
+            if word[0] - prev[1] > 40:
+                cells.append((cur[0][0], " ".join(w[2] for w in cur)))
+                cur = [word]
+            else:
+                cur.append(word)
+        cells.append((cur[0][0], " ".join(w[2] for w in cur)))
+        split.append(cells)
+    template = max(split, key=len)
+    anchors = [c[0] for c in template]
+    lines = []
+    for cells in split:
+        if len(cells) == len(anchors):
+            lines.append([c[1] for c in cells])
+            continue
+        row = [""] * len(anchors)
+        for left, text in cells:
+            idx = min(range(len(anchors)), key=lambda i: abs(anchors[i] - left))
+            row[idx] = (row[idx] + " " + text).strip()
+        lines.append(row)
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as fh:
+        csv.writer(fh).writerows(lines)
+    return out_csv, len(lines)
+
+
+def archive_save(path, uid, name=None):
+    d = _arc_dir(uid)
+    name = name or os.path.basename(path)
+    dst = os.path.join(d, name)
+    shutil.copy2(path, dst)
+    return dst
+
+
+def archive_list(uid, limit=15):
+    d = _arc_dir(uid)
+    items = []
+    for f in os.listdir(d):
+        p = os.path.join(d, f)
+        if os.path.isfile(p):
+            items.append((os.path.getmtime(p), f))
+    return [f for _, f in sorted(items)][-limit:]
+
+
+CUR_NAMES = {
+    "usd": "دولار أمريكي", "egp": "جنيه مصري", "eur": "يورو", "sar": "ريال سعودي",
+    "aed": "درهم إماراتي", "gbp": "جنيه إسترليني", "kwd": "دينار كويتي",
+    "qar": "ريال قطري", "jod": "دينار أردني", "try": "ليرة تركية",
+}
+UNIT_GROUPS = {
+    "length": {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "inch": 0.0254,
+               "ft": 0.3048, "yard": 0.9144, "mile": 1609.344},
+    "weight": {"mg": 1e-6, "g": 0.001, "kg": 1.0, "ton": 1000.0,
+               "lb": 0.45359237, "oz": 0.028349523},
+    "volume": {"ml": 0.001, "l": 1.0, "cup": 0.24, "gal": 3.785411784},
+    "area": {"m2": 1.0, "km2": 1e6, "feddan": 4200.83, "acre": 4046.8564224,
+             "hectare": 10000.0},
+}
+UNIT_AR = {"mm": "مم", "cm": "سم", "m": "متر", "km": "كم", "inch": "بوصة", "ft": "قدم",
+           "yard": "ياردة", "mile": "ميل", "mg": "مجم", "g": "جرام", "kg": "كيلو",
+           "ton": "طن", "lb": "رطل", "oz": "أونصة", "ml": "مل", "l": "لتر",
+           "cup": "كوب", "gal": "جالون", "m2": "متر مربع", "km2": "كم مربع",
+           "feddan": "فدان", "acre": "أكر", "hectare": "هكتار"}
+_AR2EN = str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789.")
+_RATE_CACHE = {}
+
+
+def _norm(text):
+    return (text or "").translate(_AR2EN).replace("،", " ").strip()
+
+
+def _num(raw):
+    try:
+        return float(raw.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _fmt(n):
+    if n is None:
+        return "؟"
+    if abs(n) >= 100:
+        return "{:,.2f}".format(n).rstrip("0").rstrip(".")
+    return ("%.4f" % n).rstrip("0").rstrip(".")
+
+
+def _rates(base):
+    now = time.time()
+    hit = _RATE_CACHE.get(base)
+    if hit and now - hit[0] < 3600:
+        return hit[1]
+    data = _http_json("https://open.er-api.com/v6/latest/" + base.upper(), timeout=20)
+    rates = data.get("rates") or {}
+    if not rates:
+        raise RuntimeError("no rates")
+    _RATE_CACHE[base] = (now, rates)
+    return rates
+
+
+def calc_text(raw):
+    """Currency, units, temperature, or a word count. Returns (title, body)."""
+    text = _norm(raw)
+    low = text.lower()
+
+    m = re.search(r"(-?[\d.,]+)\s*([a-z]{3})\s*(?:to|in|→|->|في|ل|الى|إلى)\s*([a-z]{3})", low)
+    if m and m.group(2) in CUR_NAMES and m.group(3) in CUR_NAMES:
+        amount = _num(m.group(1))
+        src, dst = m.group(2), m.group(3)
+        if amount is None:
+            raise RuntimeError("bad amount")
+        if src == dst:
+            return "عملات", "%s %s = %s %s" % (_fmt(amount), CUR_NAMES[src], _fmt(amount), CUR_NAMES[dst])
+        rates = _rates(src)
+        rate = rates.get(dst.upper())
+        if not rate:
+            raise RuntimeError("no pair")
+        return "عملات", "%s %s = %s %s\n(سعر الصرف %s، من er-api)" % (
+            _fmt(amount), CUR_NAMES[src], _fmt(amount * rate), CUR_NAMES[dst], _fmt(rate))
+
+    m = re.search(r"(-?[\d.,]+)\s*([a-z0-9]+)\s*(?:to|in|→|->|في|ل)\s*([a-z0-9]+)", low)
+    if m:
+        amount, u1, u2 = _num(m.group(1)), m.group(2), m.group(3)
+        if amount is not None:
+            if u1 in ("c", "celsius", "°c", "مئوي") and u2 in ("f", "fahrenheit", "°f", "فهرنهايت"):
+                return "حرارة", "%s°C = %s°F" % (_fmt(amount), _fmt(amount * 9 / 5 + 32))
+            if u1 in ("f", "fahrenheit", "°f", "فهرنهايت") and u2 in ("c", "celsius", "°c", "مئوي"):
+                return "حرارة", "%s°F = %s°C" % (_fmt(amount), _fmt((amount - 32) * 5 / 9))
+            for group in UNIT_GROUPS.values():
+                if u1 in group and u2 in group:
+                    out = amount * group[u1] / group[u2]
+                    return "وحدات", "%s %s = %s %s" % (
+                        _fmt(amount), UNIT_AR.get(u1, u1), _fmt(out), UNIT_AR.get(u2, u2))
+
+    words = [w for w in re.split(r"\s+", text) if w]
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    chars = len(text.replace(" ", "").replace("\n", ""))
+    read_min = max(1, round(len(words) / 200))
+    body = "كلمات: %d\nحروف: %d\nسطور: %d\nوقت القراءة التقريبي: %d دقيقة" % (
+        len(words), chars, len(lines), read_min)
+    if not words:
+        raise RuntimeError("empty")
+    return "عدد كلمات", body
+
+
+def kb_frames():
+    return InlineKeyboardMarkup([
+        [_btn("كل ٢ ثانية", "x:frames:2"), _btn("كل ٥ ثواني", "x:frames:5")],
+        [_btn("كل ١٠ ثواني", "x:frames:10"), _btn("كل ٣٠ ثانية", "x:frames:30")],
+        [_btn("⬅️ رجوع", "menu:video")],
+    ])
+
+
+def kb_slide():
+    return InlineKeyboardMarkup([
+        [_btn("٢ ثانية للصورة", "x:slide:2"), _btn("٣ ثواني", "x:slide:3"),
+         _btn("٥ ثواني", "x:slide:5")],
+        [_btn("⬅️ رجوع", "menu:files")],
+    ])
+
+
+def kb_archive():
+    return InlineKeyboardMarkup([
+        [_btn("💾 احفظ آخر ملف", "x:archsave"), _btn("📂 اعرض الأرشيف", "x:archlist")],
+        [_btn("⬅️ رجوع", "menu:files")],
+    ])
+
+
+async def do_frames(update, ctx, every=5):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    m = ctx.user_data.get("media") or {}
+    if not m or m.get("kind") != "video":
+        await msg.reply_text("ابعتلي فيديو الأول، وبعدين اضغط الزرار.")
+        return
+    status = await msg.reply_text("بطلّع الإطارات... 🎞️")
+    d = _scan_dir(update.effective_user.id)
+    sub = os.path.join(d, "frames_%d" % int(time.time()))
+    os.makedirs(sub, exist_ok=True)
+    pat = os.path.join(sub, "f_%03d.jpg")
+    try:
+        async with JOB_LOCK:
+            await ff("-i", m["path"], "-vf", "fps=1/%g" % every,
+                     "-frames:v", "12", "-q:v", "3", pat)
+    except Exception as e:  # noqa: BLE001
+        log.warning("frames failed: %s", e)
+        await edit_status(status, "مش قادر أطلّع إطارات من الفيديو ده.")
+        return
+    files = sorted(glob.glob(os.path.join(sub, "f_*.jpg")))
+    if not files:
+        await edit_status(status, "الفيديو أقصر من المدة اللي طلبتها، مفيش إطارات.")
+        return
+    zpath = os.path.join(d, "frames_%d.zip" % int(time.time()))
+    try:
+        await asyncio.to_thread(zip_files, files, zpath)
+    except Exception:  # noqa: BLE001
+        zpath = None
+    await edit_status(status, "طلّعت %d إطار (إطار كل %g ثانية) ✅" % (len(files), every))
+    for p in files[:3]:
+        try:
+            with open(p, "rb") as fh:
+                await msg.reply_photo(photo=fh)
+        except Exception:  # noqa: BLE001
+            break
+    if zpath and os.path.exists(zpath):
+        with open(zpath, "rb") as fh:
+            await msg.reply_document(document=fh, filename="frames.zip",
+                                     caption="كل الإطارات في ملف واحد")
+
+
+async def do_slideshow(update, ctx, secs=3):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pile(ctx)
+    if len(pile) < 2:
+        await msg.reply_text("ابعتلي صورتين على الأقل، وبعدين اضغط الزرار تاني.")
+        return
+    status = await msg.reply_text("بجمّع الصور في فيديو... 🎬")
+    d = _scan_dir(update.effective_user.id)
+    work = os.path.join(d, "slide_%d" % int(time.time()))
+    out = os.path.join(d, "slideshow_%d.mp4" % int(time.time()))
+    try:
+        lst = await asyncio.to_thread(slideshow_list, pile[-12:], work, secs)
+        async with JOB_LOCK:
+            await ff("-f", "concat", "-safe", "0", "-i", lst, "-vf", "setsar=1",
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                     "-pix_fmt", "yuv420p", "-r", "25", out)
+    except Exception as e:  # noqa: BLE001
+        log.warning("slideshow failed: %s", e)
+        await edit_status(status, "مش قادر أعمل الفيديو من الصور دي.")
+        return
+    size = os.path.getsize(out)
+    await edit_status(status, "الفيديو جاهز ✅ %d صورة — %s" % (min(len(pile), 12), mb(size)))
+    try:
+        with open(out, "rb") as fh:
+            await msg.reply_video(video=fh, caption="فيديو من صورك 🎬")
+    except Exception:  # noqa: BLE001
+        with open(out, "rb") as fh:
+            await msg.reply_document(document=fh, filename="slideshow.mp4")
+
+
+async def do_img_translate(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pile(ctx)
+    if not pile:
+        await msg.reply_text("ابعتلي صورة فيها كلام الأول.")
+        return
+    status = await msg.reply_text("بقرا الكلام من الصورة... 🔤")
+    try:
+        tess = _ensure_tessdata()
+        text = await asyncio.to_thread(scan_ocr, pile[-1], tess)
+    except Exception as e:  # noqa: BLE001
+        log.warning("img translate ocr failed: %s", e)
+        await edit_status(status, "مش قادر أقرا الصورة دي.")
+        return
+    if not text:
+        await edit_status(status, "مفيش كلام واضح في الصورة.")
+        return
+    arabic = sum(1 for c in text if "\u0600" <= c <= "\u06ff")
+    target = "en" if arabic > len(text) * 0.15 else "ar"
+    try:
+        out, src = await asyncio.to_thread(translate_text, text[:1500], target)
+    except Exception as e:  # noqa: BLE001
+        log.warning("img translate failed: %s", e)
+        await edit_status(status, "قريت النص بس الترجمة مش راضية تشتغل دلوقتي.")
+        return
+    await edit_status(status, "تم ✅ (من %s)" % src)
+    body = "النص اللي قريته:\n%s\n\nالترجمة:\n%s" % (text[:700], out[:1200])
+    if arabic > len(text) * 0.15:
+        body += "\n\n⚠️ قراءة العربي مش دقيقة ١٠٠٪ (حوالي ٨٢٪)، والأرقام العربية ساعات تتقرا غلط."
+    await msg.reply_text(body[:4000])
+
+
+async def do_table_csv(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = _pile(ctx)
+    if not pile:
+        await msg.reply_text("ابعتلي صورة الجدول الأول.")
+        return
+    status = await msg.reply_text("بقرا الجدول... 📊")
+    d = _scan_dir(update.effective_user.id)
+    out = os.path.join(d, "table_%d.csv" % int(time.time()))
+    try:
+        path, rows = await asyncio.to_thread(table_from_image, pile[-1], out, "eng")
+    except Exception as e:  # noqa: BLE001
+        log.warning("table csv failed: %s", e)
+        await edit_status(status, "مش قادر أطلع جدول من الصورة دي.")
+        return
+    if not rows:
+        await edit_status(status, "مفيش جدول واضح في الصورة.")
+        return
+    await edit_status(status, "الجدول جاهز ✅ %d سطر" % rows)
+    with open(path, "rb") as fh:
+        await msg.reply_document(document=fh, filename="table.csv",
+                                 caption="الجدول زي ما قريته. الأعمدة اتقسمت من المسافات، "
+                                         "فتأكد من الأرقام قبل ما تستخدمه.")
+
+
+async def do_archive(update, ctx, act):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    if act == "archsave":
+        cand = None
+        m = ctx.user_data.get("media") or {}
+        if m.get("path") and os.path.exists(m["path"]):
+            cand = m["path"]
+        elif _pile(ctx):
+            cand = _pile(ctx)[-1]
+        if not cand:
+            await msg.reply_text("مفيش ملف أحفظه. ابعت ملف أو صورة الأول.")
+            return
+        try:
+            dst = await asyncio.to_thread(archive_save, cand, uid)
+        except Exception as e:  # noqa: BLE001
+            log.warning("archive save failed: %s", e)
+            await msg.reply_text("مش قادر أحفظ الملف في الأرشيف.")
+            return
+        count = len(await asyncio.to_thread(archive_list, uid, 200))
+        await msg.reply_text("اتحفظ في الأرشيف ✅ (%s)\nعندك %d ملف في الأرشيف."
+                             % (os.path.basename(dst), count))
+        return
+    files = await asyncio.to_thread(archive_list, uid, 12)
+    if not files:
+        await msg.reply_text("الأرشيف فاضي. ابعت ملف واضغط «احفظ آخر ملف».")
+        return
+    rows = [[_btn(f[:32], "arc:get:" + f)] for f in files]
+    rows.append([_btn("⬅️ رجوع", "menu:files")])
+    await msg.reply_text("الأرشيف (%d ملف):" % len(files),
+                         reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def do_calc(update, ctx, text):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    try:
+        title, body = await asyncio.to_thread(calc_text, text)
+    except Exception as e:  # noqa: BLE001
+        log.warning("calc failed: %s", e)
+        await msg.reply_text(
+            "مش فاهم المطلوب. جرب كده:\n"
+            "• 100 usd to egp\n• 5 km to mile\n• 30 c to f\n"
+            "• أو ابعت أي كلام وأنا أعدّ الكلمات.")
+        return
+    await msg.reply_text("🧮 *%s*\n%s" % (title, body), parse_mode="Markdown")
+
+
+# --------------------------------------------------------------------------
 # tool handlers
 # --------------------------------------------------------------------------
 def _pile(ctx):
@@ -2025,6 +2446,38 @@ async def on_tool(update, ctx, data):
     if act == "img":
         await do_gen_image(update, ctx)
         return
+    if act == "frames":
+        if len(parts) > 2:
+            await do_frames(update, ctx, float(parts[2]))
+        else:
+            await msg.reply_text("كل كام ثانية تحب أطلّع إطار؟", reply_markup=kb_frames())
+        return
+    if act == "slideshow":
+        await msg.reply_text("كل صورة تظهر كام ثانية؟", reply_markup=kb_slide())
+        return
+    if act == "slide":
+        await do_slideshow(update, ctx, float(parts[2]) if len(parts) > 2 else 3)
+        return
+    if act == "imgtr":
+        await do_img_translate(update, ctx)
+        return
+    if act == "tablecsv":
+        await do_table_csv(update, ctx)
+        return
+    if act == "archive":
+        await msg.reply_text("الأرشيف محفوظ في مساحة البوت الدائمة.",
+                             reply_markup=kb_archive())
+        return
+    if act in ("archsave", "archlist"):
+        await do_archive(update, ctx, act)
+        return
+    if act == "calc":
+        ctx.user_data["await"] = "calc"
+        await msg.reply_text(
+            "ابعت الحساب أو الكلام. أمثلة:\n"
+            "• 100 usd to egp\n• 5 km to mile\n• 30 c to f\n"
+            "• أو أي نص وأنا أعدّ كلماته.")
+        return
     if act == "tts":
         if len(parts) > 2:
             ctx.user_data["tts_rate"] = int(parts[2])
@@ -2154,6 +2607,16 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("x:"):
         await on_tool(update, ctx, data)
+        return
+
+    if data.startswith("arc:get:"):
+        name = data[len("arc:get:"):]
+        path = os.path.join(_arc_dir(update.effective_user.id), os.path.basename(name))
+        if not os.path.exists(path):
+            await msg.reply_text("الملف ده مش موجود في الأرشيف.")
+            return
+        with open(path, "rb") as fh:
+            await msg.reply_document(document=fh, filename=os.path.basename(path))
         return
 
     if data.startswith("img:"):
@@ -2419,6 +2882,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if awaiting == "merge" and m:
         await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
+        return
+
+    if awaiting == "calc":
+        ctx.user_data["await"] = None
+        await do_calc(update, ctx, text)
         return
 
     if awaiting == "img":
