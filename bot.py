@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -3564,6 +3565,7 @@ def kb_ai_menu():
         [_btn("🎬 سكريبت شورتس", "ai:script"), _btn("📝 لخّص مستند", "ai:sum")],
         [_btn("📄 خطاب رسمي", "ai:letter"), _btn("📊 اسأل الشيت", "ai:sheet")],
         [_btn("📢 إدارة القناة", "ai:channel")],
+        [_btn("🎬 فيديو AI (HF)", "ai:aivid")],
         [_btn("💬 كلمني في أي حاجة", "ai:chat")],
         [_btn("⬅️ رجوع", "menu:main")],
     ])
@@ -3942,6 +3944,185 @@ async def do_channel(update, ctx, idea):
     await send_long(msg, out, kb_ai_again("channel"))
 
 
+# ---- 7. AI text-to-video through a Hugging Face ZeroGPU Space ------------
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+HF_T2V_BASE = "https://lightricks-ltx-video-distilled.hf.space"
+HF_T2V_FN = "text_to_video"
+HF_NEG = "worst quality, inconsistent motion, blurry, jittery, distorted"
+
+PROMPT_SYS = (
+    "حوّل الفكرة دي لبرومت إنجليزي واحد قصير (٢٥ كلمة كتير) لفيديو AI. "
+    "اكتب وصف للمشهد والحركة والإضاءة والكاميرا، عمودي. "
+    "ممنوع أي كلام على الشاشة أو نصوص في الصورة. رجّع البرومت الإنجليزي بس، من غير أي شرح.")
+
+
+def hf_ready():
+    return bool(HF_TOKEN)
+
+
+def hf_token_ok():
+    """Cheap check so a wrong token says so instead of blaming the GPU quota."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request("https://huggingface.co/api/whoami-v2",
+                                 headers={"Authorization": "Bearer " + HF_TOKEN,
+                                          "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        return bool(data.get("name") or data.get("id"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def hf_video(prompt, out, seconds=2.0, height=704, width=512, timeout=420):
+    """One ZeroGPU text-to-video call. Returns the local mp4 path."""
+    import urllib.error
+    import urllib.request
+
+    data = [prompt, HF_NEG, "", "", float(height), float(width), "text-to-video",
+            float(seconds), 9.0, 42, True, 1.0, True]
+    headers = {"Content-Type": "application/json", "User-Agent": UA}
+    if HF_TOKEN:
+        headers["Authorization"] = "Bearer " + HF_TOKEN
+    req = urllib.request.Request(HF_T2V_BASE + "/gradio_api/call/" + HF_T2V_FN,
+                                 data=json.dumps({"data": data}).encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            event_id = json.loads(r.read().decode())["event_id"]
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:300]
+        log.warning("hf call http %s :: %s", e.code, body)
+        if e.code in (401, 403):
+            raise RuntimeError("token")
+        if e.code == 429:
+            raise RuntimeError("quota")
+        raise RuntimeError("http %s" % e.code)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError("net %s" % e)
+
+    url = None
+    try:
+        with urllib.request.urlopen(HF_T2V_BASE + "/gradio_api/call/%s/%s"
+                                    % (HF_T2V_FN, event_id), timeout=timeout) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("event:") and "error" in line:
+                    raise RuntimeError("quota")
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload in ("", "null"):
+                    continue
+                try:
+                    parsed = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                    vid = parsed[0].get("video")
+                    if isinstance(vid, dict) and vid.get("url"):
+                        url = vid["url"]
+                        break
+    except RuntimeError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError("stream %s" % e)
+    if not url:
+        raise RuntimeError("no video")
+    try:
+        with urllib.request.urlopen(url, timeout=180) as r:
+            blob = r.read()
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError("download %s" % e)
+    with open(out, "wb") as fh:
+        fh.write(blob)
+    return out
+
+
+def frame_is_blank(path):
+    """Cheap sanity check: a washed-out or empty clip is not worth sending."""
+    Image = _pil()
+    from PIL import ImageStat
+
+    tmp = path + ".f.png"
+    try:
+        subprocess.run([FFMPEG, "-y", "-v", "error", "-ss", "1.0", "-i", path,
+                        "-frames:v", "1", tmp], timeout=60, check=False)
+        img = Image.open(tmp).convert("L")
+        st = ImageStat.Stat(img)
+        return st.stddev[0] < 6.0
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+async def do_hf_video(update, ctx, idea):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    if not hf_ready():
+        await msg.reply_text(
+            "مسار فيديو الـAI محتاج مفتاح Hugging Face (HF_TOKEN) في إعدادات الهوست.\n"
+            "لحد ما يتحط، استخدم «🎬 فيديو 9:16» من صورك — شغال من غير أي مفتاح.",
+            reply_markup=kb_ai_menu())
+        return
+    ok = await asyncio.to_thread(hf_token_ok)
+    if not ok:
+        await msg.reply_text("مفتاح Hugging Face مرفوض. اتأكد إنه Read token صح ومتحطوط صح في الهوست.")
+        return
+    ctx.user_data["ai_last"] = ("aivid", idea)
+    status = await msg.reply_text("بحوّل فكرتك لبرومت إنجليزي... ✍️")
+    prompt = ""
+    try:
+        prompt = await asyncio.to_thread(ai_ask, PROMPT_SYS, idea)
+        prompt = prompt.strip().strip('"').splitlines()[0][:400]
+    except RuntimeError as e:  # noqa: BLE001
+        log.warning("prompt translate failed: %s", e)
+        prompt = ""
+    if not prompt:
+        prompt = ("vertical cinematic shot, natural light, slow camera push in, "
+                  "no text, no watermark")
+    await edit_status(status, "بولّد الفيديو... 🎬 (من ٢٠ ثانية لـ٣ دقايق حسب الزحمة)")
+    d = _scan_dir(update.effective_user.id)
+    out = os.path.join(d, "aivid_%d.mp4" % int(time.time()))
+    try:
+        async with JOB_LOCK:
+            await asyncio.to_thread(hf_video, prompt, out)
+    except RuntimeError as e:  # noqa: BLE001
+        code = str(e)
+        if code == "token":
+            await edit_status(status, "مفتاح Hugging Face مرفوض. اتأكد إنه Read token صح.")
+        elif code == "quota":
+            await edit_status(status, "كوتة الـGPU المجانية خلصت دلوقتي. جرّب بعد شوية أو استخدم فيديو الصور.")
+        elif code == "no video":
+            await edit_status(status, "السيرفر رجّع من غير فيديو. جرّب برومت تاني.")
+        else:
+            await edit_status(status, "مش قادر أولّد الفيديو دلوقتي. جرّب تاني بعد شوية.")
+        await msg.reply_text("البرومت اللي استخدمته:\n`%s`" % prompt[:300], parse_mode="Markdown")
+        return
+    if frame_is_blank(out):
+        await edit_status(status, "الفيديو طلع فاضي (مفيش تفاصيل). جرّب وصف أوضح.")
+        await msg.reply_text("البرومت اللي استخدمته:\n`%s`" % prompt[:300], parse_mode="Markdown")
+        return
+    size = os.path.getsize(out)
+    await edit_status(status, "الفيديو جاهز ✅ %s" % mb(size))
+    try:
+        with open(out, "rb") as fh:
+            await msg.reply_video(video=fh, caption="فيديو AI 🎬 (٩:١٦)",
+                                  supports_streaming=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("hf video send failed: %s", e)
+        with open(out, "rb") as fh:
+            await msg.reply_document(document=fh, filename="ai.mp4", caption="فيديو AI 🎬")
+
+
 async def do_ai_retry(update, ctx, kind):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     last = ctx.user_data.get("ai_last") or ("", "")
@@ -3956,6 +4137,8 @@ async def do_ai_retry(update, ctx, kind):
         await do_sheet_question(update, ctx, last[1])
     elif kind == "channel":
         await do_channel(update, ctx, last[1])
+    elif kind == "aivid":
+        await do_hf_video(update, ctx, last[1])
     else:
         await msg.reply_text("اختار من الأدوات:", reply_markup=kb_ai_menu())
 
@@ -4455,6 +4638,17 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "اكتبلي موضوع الحلقة في سطر. مثال: «أدوات AI مجانية بتحوّل صورك لفيديو»\n"
                 "وأنا أرجّعلك رسالة واحدة فيها: العنوان، الهوك، السكريبت، برومت الصورة، الكابشن، والهاشتاجات.")
             return
+        if act == "aivid":
+            if not hf_ready():
+                await msg.reply_text(
+                    "مسار فيديو الـAI محتاج مفتاح Hugging Face (HF_TOKEN) في إعدادات الهوست.\n"
+                    "لحد ما يتحط، استخدم «🎬 فيديو 9:16» من صورك — شغال من غير أي مفتاح.")
+                return
+            ctx.user_data["await"] = "aivid"
+            await msg.reply_text(
+                "اكتب فكرة الفيديو بالعربي في سطر، وأنا أحوّلها لبرومت إنجليزي وأولّد الفيديو.\n"
+                "مثال: «محل بقالة بالليل ولافتة نيون بتنوّر»")
+            return
         if act == "chat":
             ctx.user_data["await"] = "chat"
             await msg.reply_text("اتفضل، اسألني أي حاجة 💬")
@@ -4804,6 +4998,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if awaiting == "channel":
         ctx.user_data["await"] = None
         await do_channel(update, ctx, text)
+        return
+
+    if awaiting == "aivid":
+        ctx.user_data["await"] = None
+        await do_hf_video(update, ctx, text)
         return
 
     if awaiting == "chat":
