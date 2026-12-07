@@ -1146,6 +1146,16 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         log.warning("photo download failed: %s", e)
         await edit_status(status, "مش قادر أسحب الصورة. جرّب تبعتها تاني.")
         return
+    raws = ctx.user_data.setdefault("photos_raw", [])
+    raws.append(src)
+    if msg.caption:
+        ctx.user_data["vid_caption"] = msg.caption.strip()
+    if msg.media_group_id:
+        task = ctx.user_data.get("album_task")
+        if task:
+            task.cancel()
+        ctx.user_data["album_task"] = asyncio.create_task(_album_done(ctx, msg))
+
     try:
         async with JOB_LOCK:
             _, angle, size = await asyncio.to_thread(scan_page, src, out)
@@ -1268,7 +1278,7 @@ def kb_files_menu():
         [_btn("📄 صور ← PDF", "x:scanhint"), _btn("🖼️ PDF ← صور", "x:pdf2img")],
         [_btn("📎 دمج PDF", "x:mergepdf"), _btn("🗜️ ضغط صورة", "x:imgcompress")],
         [_btn("🖼️ كولاج صور", "x:collage"), _btn("✏️ اكتب على صورة", "x:write")],
-        [_btn("🎬 صور ← فيديو", "x:slideshow"), _btn("📊 جدول ← CSV (إنجليزي)", "x:tablecsv")],
+        [_btn("🎬 فيديو 9:16", "vid:go"), _btn("📊 جدول ← CSV (إنجليزي)", "x:tablecsv")],
         [_btn("🔤 ترجمة صورة", "x:imgtr"), _btn("🧠 برومبت الصورة", "x:revprompt")],
         [_btn("💾 الأرشيف", "x:archive")],
         [_btn("📊 تعديل إكسل", "x:xlsx")],
@@ -1316,6 +1326,7 @@ def kb_photo():
         [_btn("📄 PDF واحد", "scan:pdf"), _btn("🔤 النص", "scan:txt")],
         [_btn("🗜️ ضغط", "x:imgcompress"), _btn("🖼️ كولاج", "x:collage")],
         [_btn("✏️ اكتب عليها", "x:write"), _btn("🧠 برومبت الصورة", "x:revprompt")],
+        [_btn("🎬 فيديو 9:16 من الصور", "vid:go")],
         [_btn("ℹ️ معلومات", "x:info")],
         [_btn("🗑️ ابدأ من جديد", "scan:clear")],
     ])
@@ -3307,6 +3318,200 @@ async def do_reverse_prompt(update, ctx):
 
 
 # --------------------------------------------------------------------------
+# photo slideshow: 9:16 MP4 with Ken Burns, crossfades, caption and audio
+# --------------------------------------------------------------------------
+VID_W, VID_H, VID_FPS = 1080, 1920, 25
+VID_SECS = 2.8
+VID_FADE = 0.5
+VID_MAX_PHOTOS = 5
+# keep the 1080x1920 encode inside a 1 GB host: x264 lookahead buffers cost
+# ~250 MB at this frame size and buy nothing for a photo slideshow
+X264_LEAN = "rc-lookahead=0:sync-lookahead=0"
+
+
+def _kb_filter(secs, style, frames):
+    up_w, up_h = VID_W * 2, VID_H * 2
+    if style == 0:
+        z = "min(zoom+0.0012,1.18)"
+        x = "iw/2-(iw/zoom/2)"
+        y = "ih/2-(ih/zoom/2)"
+    elif style == 1:
+        z = "1.18"
+        x = "(iw-iw/zoom)*on/%d" % frames
+        y = "ih/2-(ih/zoom/2)"
+    else:
+        z = "if(lte(zoom,1.002),1.18,max(1.002,zoom-0.0012))"
+        x = "iw/2-(iw/zoom/2)"
+        y = "ih/2-(ih/zoom/2)"
+    return ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+            "zoompan=z='%s':x='%s':y='%s':d=%d:s=%dx%d:fps=%d,setsar=1,format=yuv420p"
+            % (up_w, up_h, up_w, up_h, z, x, y, frames, VID_W, VID_H, VID_FPS))
+
+
+async def make_clip(src, out, secs=VID_SECS, style=0):
+    frames = max(4, int(secs * VID_FPS))
+    vf = _kb_filter(secs, style, frames)
+    await _run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+                "-vf", vf, "-frames:v", str(frames), "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                "-x264-params", X264_LEAN, out],
+               timeout=240)
+    return out
+
+
+def caption_png(text, out):
+    """Burn-in caption drawn by Pillow, so Arabic shaping is correct."""
+    Image = _pil()
+    from PIL import ImageDraw, ImageFont
+
+    img = Image.new("RGBA", (VID_W, VID_H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype(_ensure_font(), 58)
+    shown = _shape_ar(text.strip())
+    words = shown.split()
+    lines, cur = [], ""
+    for w in words:
+        probe = (cur + " " + w).strip()
+        if draw.textlength(probe, font=font) <= VID_W - 140:
+            cur = probe
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    lines = lines[:4]
+    if not lines:
+        return None
+    line_h = 78
+    block_h = line_h * len(lines) + 44
+    top = VID_H - block_h - 170
+    band = Image.new("RGBA", (VID_W, block_h), (0, 0, 0, 150))
+    img.alpha_composite(band, (0, top))
+    y = top + 22
+    for line in lines:
+        width = draw.textlength(line, font=font)
+        draw.text(((VID_W - width) / 2, y), line, font=font, fill=(255, 255, 255, 255))
+        y += line_h
+    img.save(out, "PNG")
+    return out
+
+
+async def make_slideshow(clips, out, secs=VID_SECS, fade=VID_FADE,
+                         caption_img=None, audio=None):
+    n = len(clips)
+    total = n * secs - (n - 1) * fade
+    args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"]
+    for c in clips:
+        args += ["-i", c]
+    cap_idx = None
+    if caption_img:
+        cap_idx = len(clips)
+        args += ["-i", caption_img]
+    aud_idx = None
+    if audio:
+        aud_idx = len(clips) + (1 if caption_img else 0)
+        args += ["-i", audio]
+    parts = []
+    prev = "0:v"
+    offset = secs - fade
+    for i in range(1, n):
+        label = "x%d" % i
+        parts.append("[%s][%d:v]xfade=transition=fade:duration=%g:offset=%.3f[%s]"
+                     % (prev, i, fade, offset, label))
+        prev = label
+        offset += secs - fade
+    if caption_img:
+        parts.append("[%s][%d:v]overlay=0:0:eof_action=repeat[vout]" % (prev, cap_idx))
+        prev = "vout"
+    if audio:
+        parts.append("[%d:a]afade=t=out:st=%.2f:d=1[aout]" % (aud_idx, max(0.0, total - 1)))
+    args += ["-filter_complex", ";".join(parts), "-map", "[%s]" % prev]
+    if audio:
+        args += ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"]
+    args += ["-r", str(VID_FPS), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+             "-x264-params", X264_LEAN, "-t", "%.2f" % total, out]
+    await _run(args, timeout=300)
+    return out, total
+
+
+def kb_vid():
+    return InlineKeyboardMarkup([
+        [_btn("🎬 اعمل الفيديو", "vid:go")],
+        [_btn("✍️ اكتب كابشن", "vid:cap"), _btn("🎵 ضيف صوت", "vid:audio")],
+        [_btn("🗑️ ابدأ من جديد", "vid:clear"), _btn("⬅️ رجوع", "menu:files")],
+    ])
+
+
+async def do_photo_video(update, ctx, caption=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    photos = (ctx.user_data.get("photos_raw") or [])[-VID_MAX_PHOTOS:]
+    if len(photos) < 2:
+        pile = _pile(ctx)
+        if len(pile) >= 2:
+            photos = pile[-VID_MAX_PHOTOS:]
+    if len(photos) < 2:
+        await msg.reply_text("ابعتلي صورتين على الأقل الأول، وبعدين اضغط الزرار.")
+        return
+    cap_text = caption if caption is not None else (ctx.user_data.get("vid_caption") or "")
+    audio = None
+    m = ctx.user_data.get("media") or {}
+    if m.get("kind") == "audio" and m.get("path") and os.path.exists(m["path"]):
+        audio = m["path"]
+    status = await msg.reply_text("بجمّع الفيديو... 🎬 (دقيقة تقريبًا، سيب الموبايل مفتوح)")
+    d = _scan_dir(update.effective_user.id)
+    stamp = int(time.time())
+    work = os.path.join(d, "vid_%d" % stamp)
+    os.makedirs(work, exist_ok=True)
+    out = os.path.join(d, "reel_%d.mp4" % stamp)
+    try:
+        async with JOB_LOCK:
+            clips = []
+            for i, p in enumerate(photos):
+                clip = os.path.join(work, "c%d.mp4" % i)
+                await make_clip(p, clip, VID_SECS, i % 3)
+                clips.append(clip)
+            cap_img = None
+            if cap_text.strip():
+                try:
+                    cap_img = await asyncio.to_thread(
+                        caption_png, cap_text, os.path.join(work, "cap.png"))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("caption render failed: %s", e)
+            out, total = await make_slideshow(clips, out, VID_SECS, VID_FADE, cap_img, audio)
+    except Exception as e:  # noqa: BLE001
+        log.exception("slideshow failed: %s", e)
+        await edit_status(status, "مش قادر أعمل الفيديو من الصور دي. جرّب صور أقل أو أوضح.")
+        return
+    size = os.path.getsize(out)
+    await edit_status(status, "الفيديو جاهز ✅ %d صورة — %.1f ثانية — %s"
+                      % (len(photos), total, mb(size)))
+    try:
+        with open(out, "rb") as fh:
+            await msg.reply_video(video=fh, caption="فيديو 9:16 من صورك 🎬",
+                                  width=VID_W, height=VID_H, duration=int(total),
+                                  supports_streaming=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("send video failed: %s", e)
+        with open(out, "rb") as fh:
+            await msg.reply_document(document=fh, filename="reel.mp4",
+                                     caption="فيديو 9:16 من صورك 🎬")
+
+
+async def _album_done(ctx, msg):
+    try:
+        await asyncio.sleep(1.8)
+    except asyncio.CancelledError:
+        return
+    n = len(ctx.user_data.get("photos_raw") or [])
+    try:
+        await msg.reply_text("وصلوا %d صورة ✅\nتحب أعملهم فيديو 9:16 للشورتس؟" % n,
+                             reply_markup=kb_vid())
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------
 # tool handlers
 # --------------------------------------------------------------------------
 def _pile(ctx):
@@ -3775,6 +3980,27 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await on_tool(update, ctx, data)
         return
 
+    if data.startswith("vid:"):
+        what = data.split(":")[1]
+        if what == "go":
+            await do_photo_video(update, ctx)
+            return
+        if what == "cap":
+            ctx.user_data["await"] = "vidcap"
+            await msg.reply_text("اكتب الكابشن اللي عايزه يظهر على الفيديو.")
+            return
+        if what == "audio":
+            ctx.user_data["await"] = "vidaudio"
+            await msg.reply_text("ابعت ملف صوت أو أغنية، وأنا أحطها على الفيديو.")
+            return
+        if what == "clear":
+            ctx.user_data["photos_raw"] = []
+            ctx.user_data["vid_caption"] = ""
+            await msg.reply_text("مسحت الصور. ابعت صور جديدة.")
+            return
+        await msg.reply_text("الزرار ده مش متاح.")
+        return
+
     if data.startswith("rev:"):
         what = data.split(":")[1]
         if what == "again":
@@ -4072,6 +4298,17 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if awaiting == "merge" and m:
         await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
+        return
+
+    if awaiting == "vidcap":
+        ctx.user_data["await"] = None
+        ctx.user_data["vid_caption"] = text
+        await do_photo_video(update, ctx, caption=text)
+        return
+
+    if awaiting == "vidaudio":
+        ctx.user_data["await"] = None
+        await update.message.reply_text("ابعت الملف الصوتي نفسه (مش نص) وأنا أستخدمه.")
         return
 
     if awaiting == "xl":
