@@ -1,2 +1,3 @@
 python-telegram-bot==21.6
 edge-tts==7.4.2
+static-ffmpeg==3.0
