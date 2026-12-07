@@ -1249,6 +1249,7 @@ def kb_main():
     return InlineKeyboardMarkup([
         [_btn("🎬 فيديو", "menu:video"), _btn("🎵 صوت", "menu:audio")],
         [_btn("🖼️ صور وملفات", "menu:files"), _btn("🧰 أدوات", "menu:tools")],
+        [_btn("🤖 ذكاء اصطناعي", "menu:ai")],
         [_btn("ℹ️ كل اللي البوت بيعمله", "menu:help")],
     ])
 
@@ -1345,13 +1346,14 @@ MENU_TEXTS = {
     "audio": "🎵 *صوت*\nابعت الملف الصوتي الأول، وبعدين اختار:",
     "files": "🖼️ *صور وملفات*\nصوّر ورقة أو ابعت PDF، وبعدين اختار:",
     "tools": "🧰 *أدوات*",
+    "ai": "🤖 *ذكاء اصطناعي*\nاختار اللي محتاجه:",
 }
 
 
 async def show_menu(update, ctx, which):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     kbs = {"main": kb_main, "video": kb_video_menu, "audio": kb_audio_menu,
-           "files": kb_files_menu, "tools": kb_tools_menu}
+           "files": kb_files_menu, "tools": kb_tools_menu, "ai": kb_ai_menu}
     if which == "help":
         try:
             await msg.edit_text(HELP_TEXT, parse_mode="Markdown", reply_markup=kb_main())
@@ -3512,6 +3514,453 @@ async def _album_done(ctx, msg):
 
 
 # --------------------------------------------------------------------------
+# AI helpers on the keyless text model (one request per action; 45 s IP limit)
+# --------------------------------------------------------------------------
+AI_WAIT = ("⏳ الموديل المجاني مسموحله رسالة واحدة كل 45 ثانية، وإحنا وصلنا للحد.\n"
+           "استنى نص دقيقة واضغط «🔄 جرّب تاني».")
+AI_ERR = "الخدمة المجانية مش راضية ترد دلوقتي. جرّب تاني بعد دقيقة."
+AI_MAX_CHARS = 12000
+AI_USER_NAME = "محمد ناجي"
+
+
+def ai_ask(system, user, timeout=70):
+    """One round trip to the free text model. Raises RuntimeError('limit') on the cap."""
+    import urllib.error
+    import urllib.request
+
+    body = json.dumps({"model": XL_MODEL, "seed": 11, "private": True,
+                       "messages": [{"role": "system", "content": system},
+                                    {"role": "user", "content": user}]}).encode()
+    req = urllib.request.Request(XL_TEXT_URL, data=body,
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        txt = e.read().decode("utf-8", "replace")[:300]
+        log.warning("ai http %s :: %s", e.code, txt)
+        if e.code in (402, 429) or "FREE_LIMIT" in txt:
+            raise RuntimeError("limit")
+        raise RuntimeError("http %s" % e.code)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError("net %s" % e)
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("bad reply")
+    content = (content or "").strip()
+    if not content:
+        raise RuntimeError("empty reply")
+    return content
+
+
+def _ai_err(e):
+    return AI_WAIT if str(e) == "limit" else AI_ERR
+
+
+def kb_ai_menu():
+    return InlineKeyboardMarkup([
+        [_btn("🎬 سكريبت شورتس", "ai:script"), _btn("📝 لخّص مستند", "ai:sum")],
+        [_btn("📄 خطاب رسمي", "ai:letter"), _btn("📊 اسأل الشيت", "ai:sheet")],
+        [_btn("📢 إدارة القناة", "ai:channel")],
+        [_btn("💬 كلمني في أي حاجة", "ai:chat")],
+        [_btn("⬅️ رجوع", "menu:main")],
+    ])
+
+
+def kb_ai_again(kind):
+    return InlineKeyboardMarkup([
+        [_btn("🔄 جرّب تاني", "ai:retry:" + kind),
+         _btn("🤖 أدوات الذكاء", "menu:ai")],
+    ])
+
+
+async def send_long(msg, text, kb=None):
+    """Telegram caps a message at 4096; split on line breaks."""
+    text = (text or "").strip()
+    if not text:
+        text = "(رد فاضي)"
+    chunks, cur = [], ""
+    for line in text.splitlines():
+        if len(cur) + len(line) + 1 > 3500:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = (cur + "\n" + line) if cur else line
+    if cur:
+        chunks.append(cur)
+    for i, chunk in enumerate(chunks):
+        await msg.reply_text(chunk, reply_markup=kb if i == len(chunks) - 1 else None)
+
+
+# ---- 1. shorts script -----------------------------------------------------
+SCRIPT_SYS = (
+    "أنت كاتب محتوى مصري شاطر لليوتيوب شورتس والتيك توك. بتكتب بالمصري العامي البسيط. "
+    "لما يوصلك فكرة، اكتب الرد بالشكل ده بالظبط ومفيش أي كلام برّاه:\n"
+    "🎯 الهوك (٣ ثواني): جملة واحدة توقف السكرول\n"
+    "🎬 السكريبت (٤٠ ثانية): من ٦ لـ٨ جمل قصيرة، كل جملة قبلها التوقيت (0-3، 3-8 ...)\n"
+    "📝 الوصف: سطرين للفيديو\n"
+    "🏷️ هاشتاجات: ٨ هاشتاجات مناسبة")
+
+
+async def do_script(update, ctx, idea):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    ctx.user_data["ai_last"] = ("script", idea)
+    status = await msg.reply_text("بكتب السكريبت... ✍️")
+    try:
+        out = await asyncio.to_thread(ai_ask, SCRIPT_SYS, "الفكرة: " + idea)
+    except RuntimeError as e:  # noqa: BLE001
+        await edit_status(status, _ai_err(e))
+        await msg.reply_text("مش مشكلة، الفكرة محفوظة. جرّب تاني:", reply_markup=kb_ai_again("script"))
+        return
+    await edit_status(status, "السكريبت جاهز ✅")
+    await send_long(msg, out, kb_ai_again("script"))
+
+
+# ---- 2. summarise a document ---------------------------------------------
+SUMMARY_SYS = (
+    "أنت بتلخص مستندات بالعربي المصري البسيط. لخّص بالشكل ده:\n"
+    "📌 الفكرة في سطرين\n"
+    "✅ أهم النقاط: من ٥ لـ٧ نقط\n"
+    "🔢 أرقام وتواريخ ومبالغ مهمة (لو موجودة)\n"
+    "⚠️ أي حاجة ناقصة أو مش واضحة في المستند\n"
+    "مهم: متألفش أي معلومة مش في النص. لو النص قليل قول إن المستند قصير.")
+
+
+def _fitz():
+    try:
+        import pymupdf as fitz
+    except ImportError:  # older pymupdf
+        import fitz
+    return fitz
+
+
+def pdf_text(path, limit=AI_MAX_CHARS):
+    fitz = _fitz()
+
+    doc = fitz.open(path)
+    parts, total = [], 0
+    for page in doc:
+        t = page.get_text() or ""
+        parts.append(t)
+        total += len(t)
+        if total >= limit:
+            break
+    doc.close()
+    return "\n".join(parts).strip()[:limit]
+
+
+def pdf_page_pngs(path, outdir, max_pages=4):
+    fitz = _fitz()
+
+    os.makedirs(outdir, exist_ok=True)
+    doc = fitz.open(path)
+    out = []
+    for i in range(min(max_pages, doc.page_count)):
+        pix = doc[i].get_pixmap(matrix=fitz.Matrix(2, 2))
+        p = os.path.join(outdir, "spdf_%d_%d.png" % (int(time.time()), i))
+        pix.save(p)
+        out.append(p)
+    doc.close()
+    return out
+
+
+async def do_summary(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    pile = ctx.user_data.get("scan") or []
+    pdfs = ctx.user_data.get("pdfpile") or []
+    if not pile and not pdfs:
+        await msg.reply_text(
+            "ابعتلي الأول المستند: PDF أو صور الورق (صورة صورة)، وبعدين اضغط «📝 لخّص مستند».")
+        return
+    status = await msg.reply_text("بجمع النص من المستند... 📄")
+    text = ""
+    if pdfs:
+        path = pdfs[-1]
+        try:
+            text = await asyncio.to_thread(pdf_text, path)
+        except Exception as e:  # noqa: BLE001
+            log.warning("pdf text failed: %s", e)
+            text = ""
+        if len(text) < 200:
+            try:
+                pages = await asyncio.to_thread(pdf_page_pngs, path,
+                                                _scan_dir(update.effective_user.id))
+                tessdata = await asyncio.to_thread(_ensure_tessdata)
+                got = []
+                async with JOB_LOCK:
+                    for i, p in enumerate(pages, 1):
+                        await edit_status(status, "الـ PDF صور، بقراه بالـ OCR... صفحة %d من %d 🔤"
+                                          % (i, len(pages)))
+                        try:
+                            got.append(await asyncio.to_thread(scan_ocr, p, tessdata))
+                        except Exception:  # noqa: BLE001
+                            got.append("")
+                text = "\n".join(got).strip()
+            except Exception as e:  # noqa: BLE001
+                log.warning("pdf ocr failed: %s", e)
+    elif pile:
+        tessdata = await asyncio.to_thread(_ensure_tessdata)
+        got = []
+        async with JOB_LOCK:
+            for i, page in enumerate(pile, 1):
+                await edit_status(status, "بقرا الصور... صفحة %d من %d 🔤" % (i, len(pile)))
+                try:
+                    got.append(await asyncio.to_thread(scan_ocr, page, tessdata))
+                except Exception:  # noqa: BLE001
+                    got.append("")
+        text = "\n".join(got).strip()
+    if len(text) < 40:
+        await edit_status(status, "مش قادر أطلّع كلام من المستند ده. جرّب PDF فيه نص، أو صور أوضح.")
+        return
+    text = text[:AI_MAX_CHARS]
+    await edit_status(status, "بلخص... 🧠")
+    try:
+        out = await asyncio.to_thread(ai_ask, SUMMARY_SYS,
+                                      "النص ده من مستند، لخصه:\n\n" + text)
+    except RuntimeError as e:  # noqa: BLE001
+        await edit_status(status, _ai_err(e))
+        return
+    await edit_status(status, "الملخص جاهز ✅")
+    await send_long(msg, out)
+
+
+# ---- 3. official Arabic letters ------------------------------------------
+LETTER_SYS = (
+    "أنت كاتب خطابات رسمية مصري. بتكتب خطاب رسمي بالفصحى المبسّطة بأسلوب مصري محترم. "
+    "الشكل: التاريخ (سيبه [التاريخ] لو مش معروف)، السيد/ الجهة، التحية، الموضوع، "
+    "متن من ٢ لـ٤ فقرات قصيرة، طلب واضح، الختام، الاسم والتوقيع. "
+    "اسم صاحب الخطاب: " + AI_USER_NAME + ". "
+    "قاعدة مهمة: متخترعش أي رقم أو تاريخ أو معلومة مش موجودة في طلبه — سيب مكانها [ ].")
+
+
+async def do_letter(update, ctx, request_text):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    ctx.user_data["ai_last"] = ("letter", request_text)
+    status = await msg.reply_text("بكتب الخطاب... 📄")
+    try:
+        out = await asyncio.to_thread(ai_ask, LETTER_SYS, "المطلوب: " + request_text)
+    except RuntimeError as e:  # noqa: BLE001
+        await edit_status(status, _ai_err(e))
+        await msg.reply_text("الطلب محفوظ. جرّب تاني:", reply_markup=kb_ai_again("letter"))
+        return
+    await edit_status(status, "الخطاب جاهز ✅")
+    await send_long(msg, out, kb_ai_again("letter"))
+
+
+# ---- 4. ask the spreadsheet ----------------------------------------------
+SHEET_SYS = (
+    "أنت محلل بيانات. هيوصلك محتوى شيت إكسل في صفوف، وبعدين قسم «أرقام محسوبة» فيه "
+    "المجاميع والمتوسطات وأي حاصل ضرب محسوب، وبعدين سؤال بالعربي. "
+    "قاعدة صارمة: استخدم الأرقام المحسوبة زي ما هي حرفيًا. ممنوع تجمع أو تضرب في دماغك — "
+    "الآلة هي اللي حسبت. لو الرقم اللي محتاجه مش موجود في «أرقام محسوبة»، قول إنه محتاج حساب "
+    "مش متاح بدل ما تخمّن. "
+    "جاوب بالعربي المصري في سطرين أو تلاتة، واكتب الرقم اللي استخدمته. "
+    "لو الإجابة مش في البيانات قول «البيانات دي مفيهاش الإجابة» واشرح إيه الناقص.")
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if abs(f - round(f)) < 1e-9:
+        return "{:,}".format(int(round(f)))
+    return "{:,.2f}".format(f)
+
+
+def sheet_stats(path, max_rows=250, max_cols=12):
+    """Deterministic numbers: the model must not do arithmetic in its head."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path, data_only=True)
+    lines = []
+    for ws in wb.worksheets[:2]:
+        rows = list(ws.iter_rows(min_row=1, max_row=min(max_rows, ws.max_row),
+                                 max_col=min(max_cols, ws.max_column), values_only=True))
+        if not rows:
+            continue
+        headers = [str(c or "").strip() or ("عمود %d" % (i + 1)) for i, c in enumerate(rows[0])]
+        data = rows[1:]
+        nums = {}
+        for ci in range(len(headers)):
+            vals = []
+            for r in data:
+                v = r[ci] if ci < len(r) else None
+                if isinstance(v, bool):
+                    continue
+                if isinstance(v, (int, float)):
+                    vals.append(float(v))
+                elif isinstance(v, str):
+                    try:
+                        vals.append(float(v.replace(",", "").strip()))
+                    except ValueError:
+                        pass
+            if vals:
+                nums[ci] = vals
+        lines.append("== شيت «%s»: %d صف بيانات، %d عمود" % (ws.title, len(data), len(headers)))
+        lines.append("الأعمدة: " + " | ".join(headers))
+        for ci, vals in nums.items():
+            lines.append("عمود «%s»: المجموع=%s، المتوسط=%s، الأقل=%s، الأكبر=%s، عدد القيم=%d"
+                         % (headers[ci], _num(sum(vals)), _num(sum(vals) / len(vals)),
+                            _num(min(vals)), _num(max(vals)), len(vals)))
+        cols = sorted(nums)
+        if len(cols) == 2:
+            c1, c2 = cols
+            pairs, tot = [], 0.0
+            for r in data:
+                a = r[c1] if c1 < len(r) else None
+                b = r[c2] if c2 < len(r) else None
+                if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                    prod = float(a) * float(b)
+                    pairs.append((r[0] if r else "", prod))
+                    tot += prod
+            if pairs:
+                lines.append("حاصل ضرب «%s × %s» لكل صف: %s"
+                             % (headers[c1], headers[c2],
+                                "، ".join("%s=%s" % (str(p[0])[:18], _num(p[1]))
+                                          for p in pairs[:40])))
+                lines.append("مجموع حاصل الضرب لكل الصفوف = %s" % _num(tot))
+        for ci in nums:
+            text_col = next((i for i in range(len(headers)) if i not in nums), None)
+            if text_col is None:
+                continue
+            groups = {}
+            for r in data:
+                key = r[text_col] if text_col < len(r) else None
+                val = r[ci] if ci < len(r) else None
+                if key is None or not isinstance(val, (int, float)):
+                    continue
+                groups.setdefault(str(key), 0.0)
+                groups[str(key)] += float(val)
+            if groups and len(groups) <= 12:
+                lines.append("تجميع عمود «%s» على «%s»: %s"
+                             % (headers[ci], headers[text_col],
+                                "، ".join("%s=%s" % (k, _num(v))
+                                          for k, v in sorted(groups.items(), key=lambda x: -x[1]))))
+    return "\n".join(lines)
+
+
+def sheet_dump(path, max_rows=250, max_cols=12):
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path, data_only=True)
+    lines = []
+    for ws in wb.worksheets[:2]:
+        lines.append("== الشيت: %s (%d صف × %d عمود)" % (ws.title, ws.max_row, ws.max_column))
+        for row in ws.iter_rows(min_row=1, max_row=min(max_rows, ws.max_row),
+                                max_col=min(max_cols, ws.max_column), values_only=True):
+            lines.append(" | ".join("" if c is None else str(c)[:40] for c in row))
+    return "\n".join(lines)
+
+
+async def do_sheet_question(update, ctx, question):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    path = ctx.user_data.get("xlsx")
+    if not path or not os.path.exists(path):
+        await msg.reply_text("ابعتلي ملف الإكسل الأول (xlsx)، وبعدين اسألني عنه.")
+        return
+    ctx.user_data["ai_last"] = ("sheet", question)
+    status = await msg.reply_text("بقرا الشيت وبحسب... 📊")
+    try:
+        dump = await asyncio.to_thread(sheet_dump, path)
+        stats = await asyncio.to_thread(sheet_stats, path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("sheet dump failed: %s", e)
+        await edit_status(status, "مش قادر أقرا الشيت ده. جرّب تحفظه xlsx تاني.")
+        return
+    if len(dump) > AI_MAX_CHARS // 2:
+        dump = dump[:AI_MAX_CHARS // 2] + "\n... (باقي الصفوف مقصوصة)"
+    try:
+        out = await asyncio.to_thread(
+            ai_ask, SHEET_SYS,
+            "بيانات الشيت:\n" + dump + "\n\nأرقام محسوبة (استخدمها حرفيًا):\n" + stats
+            + "\n\nالسؤال: " + question)
+    except RuntimeError as e:  # noqa: BLE001
+        await edit_status(status, _ai_err(e))
+        await msg.reply_text("السؤال محفوظ. جرّب تاني:", reply_markup=kb_ai_again("sheet"))
+        return
+    await edit_status(status, "تمام ✅")
+    await send_long(msg, out, kb_ai_again("sheet"))
+
+
+# ---- 5. general Arabic chat ----------------------------------------------
+CHAT_SYS = (
+    "أنت مساعد مصري ودود، بترد بالمصري العامي البسيط والمختصر. "
+    "لو السؤال تقني اشرح ببساطة وبمثال. لو مش متأكد قول مش متأكد، ومتألفش معلومات.")
+
+
+async def do_chat(update, ctx, text):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    hist = ctx.user_data.setdefault("chat_hist", [])
+    hist.append(("user", text))
+    lines = []
+    for role, val in hist[-8:]:
+        lines.append(("أنا: " if role == "user" else "أنت: ") + val)
+    status = await msg.reply_text("بفكر... 💬")
+    try:
+        out = await asyncio.to_thread(ai_ask, CHAT_SYS, "\n".join(lines))
+    except RuntimeError as e:  # noqa: BLE001
+        hist.pop()
+        await edit_status(status, _ai_err(e))
+        return
+    hist.append(("assistant", out))
+    del hist[:-10]
+    await edit_status(status, out[:3500] if len(out) > 3500 else out)
+    if len(out) > 3500:
+        await send_long(msg, out[3500:])
+
+
+# ---- 6. channel pack: one message ready to film ---------------------------
+CHANNEL_SYS = (
+    "أنت مدير محتوى لقناة عربية اسمها «ذكاء في جيبك» بتنشر نصايح أدوات الذكاء الاصطناعي "
+    "على يوتيوب شورتس وتيك توك وريلز فيسبوك. المتابع مصري بيتفرج على الموبايل. "
+    "صاحب القناة بيمشي الفيديو بموبايله وبيكلم قدام الكاميرا، ومش بيقدر يكتب كلام على الفيديو. "
+    "لما يوصلك موضوع، رجّع رسالة واحدة بالشكل ده بالظبط، بالعربي المصري ما عدا برومت الصورة:\n"
+    "🎬 العنوان: عنوان قصير\n"
+    "🎯 الهوك (٣ ثواني): جملة واحدة توقف السكرول\n"
+    "🗣️ السكريبت (٤٠ ثانية): من ٨ لـ١٠ جمل قصيرة بالمصري، كل جملة سطر لوحدها، من غير توقيتات\n"
+    "🖼️ برومت الصورة (إنجليزي): سطر واحد لبرومت في Flow، عمودي 9:16، من غير أي نص على الصورة\n"
+    "📝 الكابشن: سطرين\n"
+    "🏷️ هاشتاجات: ١٠ هاشتاجات للشورتس والتيك توك والفيسبوك\n"
+    "قواعد: أدوات مجانية بس، تصوير بالموبايل، عمودي، مفيش كلام على الشاشة. "
+    "مفيش أي كلام برّه الشكل ده.")
+
+
+async def do_channel(update, ctx, idea):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    ctx.user_data["ai_last"] = ("channel", idea)
+    status = await msg.reply_text("بجهّز باكدج الحلقة... 📢")
+    try:
+        out = await asyncio.to_thread(ai_ask, CHANNEL_SYS, "الموضوع: " + idea)
+    except RuntimeError as e:  # noqa: BLE001
+        await edit_status(status, _ai_err(e))
+        await msg.reply_text("الموضوع محفوظ. جرّب تاني:", reply_markup=kb_ai_again("channel"))
+        return
+    await edit_status(status, "جاهز ✅ ابعته لنفسك على واتساب")
+    await send_long(msg, out, kb_ai_again("channel"))
+
+
+async def do_ai_retry(update, ctx, kind):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    last = ctx.user_data.get("ai_last") or ("", "")
+    if last[0] != kind or not last[1]:
+        await msg.reply_text("مفيش حاجة أعيدها. اختار من الأدوات:", reply_markup=kb_ai_menu())
+        return
+    if kind == "script":
+        await do_script(update, ctx, last[1])
+    elif kind == "letter":
+        await do_letter(update, ctx, last[1])
+    elif kind == "sheet":
+        await do_sheet_question(update, ctx, last[1])
+    elif kind == "channel":
+        await do_channel(update, ctx, last[1])
+    else:
+        await msg.reply_text("اختار من الأدوات:", reply_markup=kb_ai_menu())
+
+
+# --------------------------------------------------------------------------
 # tool handlers
 # --------------------------------------------------------------------------
 def _pile(ctx):
@@ -3980,6 +4429,43 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await on_tool(update, ctx, data)
         return
 
+    if data.startswith("ai:"):
+        act = data.split(":")[1]
+        if act == "script":
+            ctx.user_data["await"] = "script"
+            await msg.reply_text("اكتبلي فكرة الفيديو في سطر، وأنا أكتب السكريبت والهوك والوصف والهاشتاجات.")
+            return
+        if act == "sum":
+            await do_summary(update, ctx)
+            return
+        if act == "letter":
+            ctx.user_data["await"] = "letter"
+            await msg.reply_text(
+                "اكتبلي نوع الخطاب والتفاصيل في سطر واحد. مثال:\n"
+                "«طلب إجازة ٣ أيام من ١٠ ديسمبر بسبب ظروف عائلية»\n"
+                "أو «مذكرة للمدير عن تأخير تسليم تقرير المخزون»")
+            return
+        if act == "sheet":
+            ctx.user_data["await"] = "sheetq"
+            await msg.reply_text("اكتب سؤالك عن الشيت. مثال: «إجمالي المبيعات كام؟» أو «مين أكبر عميل؟»")
+            return
+        if act == "channel":
+            ctx.user_data["await"] = "channel"
+            await msg.reply_text(
+                "اكتبلي موضوع الحلقة في سطر. مثال: «أدوات AI مجانية بتحوّل صورك لفيديو»\n"
+                "وأنا أرجّعلك رسالة واحدة فيها: العنوان، الهوك، السكريبت، برومت الصورة، الكابشن، والهاشتاجات.")
+            return
+        if act == "chat":
+            ctx.user_data["await"] = "chat"
+            await msg.reply_text("اتفضل، اسألني أي حاجة 💬")
+            return
+        if act == "retry":
+            parts = data.split(":")
+            await do_ai_retry(update, ctx, parts[2] if len(parts) > 2 else "")
+            return
+        await msg.reply_text("الزرار ده مش متاح.", reply_markup=kb_ai_menu())
+        return
+
     if data.startswith("vid:"):
         what = data.split(":")[1]
         if what == "go":
@@ -4298,6 +4784,31 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if awaiting == "merge" and m:
         await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
+        return
+
+    if awaiting == "script":
+        ctx.user_data["await"] = None
+        await do_script(update, ctx, text)
+        return
+
+    if awaiting == "letter":
+        ctx.user_data["await"] = None
+        await do_letter(update, ctx, text)
+        return
+
+    if awaiting == "sheetq":
+        ctx.user_data["await"] = None
+        await do_sheet_question(update, ctx, text)
+        return
+
+    if awaiting == "channel":
+        ctx.user_data["await"] = None
+        await do_channel(update, ctx, text)
+        return
+
+    if awaiting == "chat":
+        ctx.user_data["await"] = None
+        await do_chat(update, ctx, text)
         return
 
     if awaiting == "vidcap":
