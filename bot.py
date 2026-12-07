@@ -4167,10 +4167,20 @@ DEEN_WORDS = re.compile(
 DEEN_ONLY = re.compile(r"^\s*(?:https?://|t\.me/)", re.I)
 
 
+AR_TATWEEL = "\u0640"
+AR_MARKS = re.compile(r"[\u0617-\u061A\u064B-\u0652\u0670\u06D6-\u06ED]")
+
+
+def _norm_ar(t):
+    return AR_MARKS.sub("", (t or "").replace(AR_TATWEEL, ""))
+
+
 def classify_group_text(text):
     """offer / deen / None - plain code, no model."""
-    t = text or ""
-    has_price = bool(re.search(r"\d+\s*%|٪|جنيه|ج\.م|EGP|coupon|promo|كود|خصم|تخفيض|عرض", t, re.I))
+    t = _norm_ar(text or "")
+    has_price = bool(re.search(
+        r"\d+\s*%|٪|جنيه|ج\.م|EGP|\d+\s*ج(?![ا-ي])|خصم|تخفيض|كوبون|كود|coupon|"
+        r"promo|discount|code:|\boffer\b|\bdeal\b|سعر|بدلا من|بدل من", t, re.I))
     if has_price:
         return "offer"
     if DEEN_WORDS.search(t) and len(t) > 25:
@@ -4303,7 +4313,7 @@ def deal_digest(hours=24, kind="offer"):
         return ""
     total = sum(len(v) for v in per_group.values())
     if kind == "deen":
-        lines = ["🕌 منشورات دينية آخر ٢٤ ساعة — %d منشور من %d جروب" % (total, len(per_group)), ""]
+        lines = ["🕌 منشورات دينية آخر ٢٤ ساعة — %d منشور من %d مصدر" % (total, len(per_group)), ""]
     else:
         lines = ["🛒 عروض آخر ٢٤ ساعة — %d عرض من %d مصدر" % (total, len(per_group)), ""]
     for title, items in sorted(per_group.items(), key=lambda kv: -len(kv[1])):
@@ -4621,7 +4631,26 @@ async def do_prayer(update, ctx):
 # public channels: read the t.me/s/<name> web preview (bots cannot join them)
 # --------------------------------------------------------------------------
 CHAN_FILE = os.path.join(DEAL_DIR, "channels.json")
-CHAN_MAX = 15
+CHAN_MAX = 30
+SEED_CHANNELS = [
+    ("OffersEgyptofficial", "عروض لا تفوت 🇪🇬"),
+    ("Mostafasharaawy", "Mostafa Sharawy 👨🏻‍💻"),
+    ("MeemMagazine", "مجلة ميم.. مِرآتنا"),
+    ("PromoCodeOnlain", "عروض وخصومات🔥"),
+    ("dealsegypt", "عروض مصر 🇪🇬"),
+    ("Mego_Reviews", "𝙈𝙚𝙜𝙤 𝙍𝙚𝙫𝙞𝙚𝙬𝙨 - عروض ميجو"),
+    ("Deals_Trackers", "ملك الخصومات - Deals King"),
+    ("almazahi", "المزاحي لتجارة العدد"),
+    ("goldprice10000", "اسعار الذهب لحظيا بمصر 🇪🇬"),
+    ("Waffarly", "عروض وفرلي -WAFFARLY"),
+    ("gadilioperfume", "Gadilio perfume 🔥"),
+    ("EgyDiscounts", "Just Discounts"),
+    ("cityofdiscounts", "مدينة الخصومات"),
+    ("Sal7lyEgypt", "عروض صلحلي | Sal7ly"),
+    ("aswatmnnour", "أصوات من نور"),
+    ("AhlAlQura1", "ياعم صل على النبى ❤️"),
+    ("El_minshawy", "جَامِعْ تُرَاثِ المِنْشَاوِيْ 📻"),
+]
 CHAN_REFRESH_SECS = 300
 TG_UA = ("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
          "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36")
@@ -4634,12 +4663,27 @@ CHAN_NOISE_RE = re.compile(r"(تابعنا على|قناتنا على|للانض
 
 
 def _chan_load():
+    """Saved list + any built-in channel he has not removed. Never drops his own."""
+    data = None
     try:
         with open(CHAN_FILE, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {"channels": []}
+            got = json.load(fh)
+        if isinstance(got, dict):
+            data = got
     except Exception:  # noqa: BLE001
-        return {"channels": []}
+        data = None
+    if data is None:
+        data = {"channels": [], "removed": []}
+    chans = [c for c in (data.get("channels") or []) if isinstance(c, dict) and c.get("name")]
+    removed = {str(r).lower() for r in (data.get("removed") or [])}
+    have = {c["name"].lower() for c in chans}
+    for n, t in SEED_CHANNELS:
+        if n.lower() in have or n.lower() in removed:
+            continue
+        chans.append({"name": n, "title": t, "added": 0, "last": 0})
+        have.add(n.lower())
+    data["channels"] = chans
+    return data
 
 
 def _chan_save(data):
@@ -4766,10 +4810,11 @@ def chan_store_posts(name, title, posts):
     for post in posts:
         if post["id"] in seen:
             continue
-        if classify_group_text(post["text"]) != "offer":
+        kind = classify_group_text(post["text"])
+        if kind not in ("offer", "deen"):
             continue
         rows.append({"t": post["t"], "chat": name, "title": title or name,
-                     "from": "channel", "kind": "offer", "pid": post["id"],
+                     "from": "channel", "kind": kind, "pid": post["id"],
                      "text": post["text"][:1500]})
     if rows:
         try:
@@ -4785,21 +4830,29 @@ def chan_store_posts(name, title, posts):
 
 def chan_refresh(force=False):
     """Fetch every saved channel at most once per CHAN_REFRESH_SECS."""
+    from concurrent.futures import ThreadPoolExecutor
+
     data = _chan_load()
     now = time.time()
+    todo = [ch for ch in data.get("channels", [])
+            if force or now - float(ch.get("last") or 0) >= CHAN_REFRESH_SECS]
     added, errors = 0, []
-    for ch in data.get("channels", []):
-        if not force and now - float(ch.get("last") or 0) < CHAN_REFRESH_SECS:
-            continue
-        posts, status, title = tg_channel_fetch(ch["name"])
-        ch["last"] = now
-        if status == "ok":
-            if title and title != ch.get("title"):
-                ch["title"] = title
-            added += chan_store_posts(ch["name"], ch.get("title") or ch["name"], posts)
-        else:
-            errors.append((ch["name"], status))
-    _chan_save(data)
+    if todo:
+        def work(ch):
+            posts, status, title = tg_channel_fetch(ch["name"])
+            return ch, posts, status, title
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(work, todo))
+        for ch, posts, status, title in results:
+            ch["last"] = now
+            if status == "ok":
+                if title and title != ch.get("title"):
+                    ch["title"] = title
+                added += chan_store_posts(ch["name"], ch.get("title") or ch["name"], posts)
+            else:
+                errors.append((ch["name"], status))
+        _chan_save(data)
     return added, errors
 
 
@@ -4831,6 +4884,9 @@ def chan_remove(raw):
     data["channels"] = [c for c in data.get("channels", []) if c["name"].lower() != name.lower()]
     if len(data["channels"]) == before:
         return False
+    gone = [r for r in (data.get("removed") or []) if str(r).lower() != name.lower()]
+    gone.append(name)  # so the built-in list does not bring it back
+    data["removed"] = gone
     _chan_save(data)
     try:
         os.remove(os.path.join(DEAL_DIR, "ch_" + re.sub(r"[^A-Za-z0-9_]", "", name) + ".jsonl"))
@@ -4847,8 +4903,10 @@ def chan_list_text():
                 "ابعتلي لينك القناة بالشكل ده: «ضيف قناة https://t.me/OffersEgyptofficial»")
     lines = ["📡 قنواتك (%d من %d):" % (len(chans), CHAN_MAX)]
     for c in chans:
-        when = time.strftime("%d/%m %H:%M", time.localtime(float(c.get("last") or 0)))
-        lines.append("• %s — %s — آخر تحديث %s" % (c.get("title") or c["name"], c["name"], when))
+        last = float(c.get("last") or 0)
+        when = (time.strftime("%d/%m %H:%M", time.localtime(last))
+                if last else "لسه ما اتقريتش")
+        lines.append("• %s — %s — %s" % (c.get("title") or c["name"], c["name"], when))
     lines.append("")
     lines.append("تشيل واحدة: «شيل قناة الاسم».")
     return "\n".join(lines)
