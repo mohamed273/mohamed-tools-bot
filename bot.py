@@ -918,8 +918,11 @@ async def do_link_download(update, ctx, want):
 # document scanning (photos -> clean page, PDF, text)
 # --------------------------------------------------------------------------
 SCAN_MAX_PAGES = 12
-OCR_WIDTH = 1000
+OCR_WIDTH = 1600
 TESS_URL = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/%s.traineddata"
+# tessdata_best ara measured far better than fast on photographed Arabic
+TESS_BEST = "https://github.com/tesseract-ocr/tessdata_best/raw/main/%s.traineddata"
+TESS_MIN = {"ara": 3000000, "eng": 100000}
 AR_HINTS = ("من", "في", "على", "الى", "إلى", "ال", "محمد", "شركة", "التاريخ", "رقم", "اسم", "جنيه")
 AR_RE = re.compile(r"[\u0600-\u06FF]")
 LATIN_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.,:/%()-]*")
@@ -1057,9 +1060,10 @@ def _ensure_tessdata():
 
     for lang in ("ara", "eng"):
         dst = os.path.join(base, lang + ".traineddata")
-        if os.path.exists(dst) and os.path.getsize(dst) > 100000:
+        floor = TESS_MIN.get(lang, 100000)
+        if os.path.exists(dst) and os.path.getsize(dst) >= floor:
             continue
-        url = TESS_URL % lang
+        url = (TESS_BEST if lang == "ara" else TESS_URL) % lang
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=60) as resp, open(dst + ".part", "wb") as fh:
@@ -1098,9 +1102,9 @@ def scan_ocr(path, tessdata):
         if img.width > OCR_WIDTH:
             img = img.resize((OCR_WIDTH, int(img.height * OCR_WIDTH / img.width)), Image.LANCZOS)
         try:
-            raw = pytesseract.image_to_string(img, lang="ara+eng", config="--psm 3")
+            raw = pytesseract.image_to_string(img, lang="ara+eng", config="--oem 1 --psm 3")
         except Exception:  # noqa: BLE001
-            raw = pytesseract.image_to_string(img, lang="eng", config="--psm 3")
+            raw = pytesseract.image_to_string(img, lang="eng", config="--oem 1 --psm 3")
     finally:
         if env_prefix is not None:
             os.environ["TESSDATA_PREFIX"] = env_prefix
