@@ -1,0 +1,129 @@
+"""What a failed download says: one stable code, one Arabic sentence, one block to forward.
+
+The table below is the single source of truth. A code always means the same
+kind of failure, the first matching row wins, and anything unmapped gets the
+generic code rather than an invented one.
+
+Nothing here may carry a secret: redact() strips query strings, cookie headers
+and token-looking values before a block is shown or copied.
+"""
+import re
+
+GENERIC = "F-99"
+
+# code, kind, patterns (lower case, first match wins)
+TABLE = (
+    ("F-01", "unavailable", ("private video", "is private", "has been removed", "been deleted",
+                             "no longer available", "video unavailable", "does not exist",
+                             "unavailable")),
+    ("F-02", "copyright", ("copyright",)),
+    ("F-03", "geo", ("not available in your country", "available in your country",
+                     "in your country", "geo-restricted", "geo restricted")),
+    ("F-04", "age", ("age-restricted", "age restricted", "confirm your age")),
+    ("F-05", "members-only", ("members-only", "members only", "join this channel")),
+    ("F-06", "drm", ("drm", "widevine", "playready", "fairplay", "encrypted media")),
+    ("F-07", "rate-limited", ("429", "too many requests", "rate limit", "throttl", "try again later")),
+    ("F-08", "sign-in", ("sign in to confirm", "not a bot", "login required", "requires authentication",
+                         "account authentication", "use --cookies", "cookies-from-browser",
+                         "registered users", "sign in")),
+    ("F-09", "site-refused", ("403", "forbidden", "blocked", "unexpected response")),
+    ("F-10", "no-link", ("unsupported url", "unable to extract", "cannot parse data", "no video",
+                         "requested format is not available", "no formats", "no downloadable")),
+    ("F-11", "network", ("timed out", "timeout", "connection", "dns", "network", "unreachable",
+                         "reset by peer", "eof occurred", "ssl", "certificate")),
+    ("F-12", "too-big", ("max-filesize", "larger than max", "file is bigger", "too large")),
+    ("F-13", "tool-missing", ("could not start", "no module named", "ffmpeg", "ffprobe",
+                              "not installed")),
+)
+
+SENTENCES = {
+    "F-01": "الفيديو مش موجود خلاص (خاص أو محذوف). لو معاك نسخة على تليفونك ابعتهالي وأنا أظبطها.",
+    "F-02": "الموقع شايل الفيديو بسبب حقوق نشر. جرّب مصدر تاني.",
+    "F-03": "الفيديو ممنوع في بلد السيرفر. نزّله على تليفونك وابعتهولي الملف.",
+    "F-04": "الفيديو محتاج تأكيد سن. نزّله من تليفونك وابعتهولي الملف.",
+    "F-05": "المحتوى ده للمشتركين في القناة بس. نزّله من حسابك وابعتهولي الملف.",
+    "F-06": "الفيديو محمي بحقوق رقمية (DRM) ومش بينزل أصلاً. لو معاك نسخة ابعتهالي.",
+    "F-07": "الموقع رافض الطلبات الكتير دلوقتي. استنى شوية وجرّب تاني.",
+    "F-08": "الموقع بيطلب تسجيل دخول، والسيرفر مش هيعرف يعملها. نزّله من تليفونك وابعتهولي الملف.",
+    "F-09": "الموقع بيحجب السيرفرات المجانية. جرّب لينك تاني، أو نزّله على تليفونك وابعتهولي الملف.",
+    "F-10": "مالقيتش لينك تحميل مباشر للينك ده. نزّله على تليفونك وابعتهولي الملف وأنا أظبطه.",
+    "F-11": "النت أو الموقع قطع في النص. جرّب تاني بعد شوية.",
+    "F-12": "الملف أكبر من الحد المسموح على السيرفر. جرّب جودة أقل أو ملف أصغر.",
+    "F-13": "أداة التنزيل مش متاحة على السيرفر دلوقتي. جرّب تاني بعد شوية.",
+    GENERIC: "حصل خطأ مش معروف عندي. دوس «📋 انسخ التفاصيل» وابعتلي النص ده وأنا أشوفه.",
+}
+
+KINDS = {code: kind for code, kind, _ in TABLE}
+KINDS[GENERIC] = "unknown"
+
+_URL_QUERY = re.compile(r"(https?://[^\s?#]+)\?[^\s]*", re.I)
+_TOKEN_PARAM = re.compile(r"(?i)\b(token|sig|signature|key|auth|authorization|expires|hdnts|hdntl|"
+                          r"policy|session|sid|jwt)=[^&\s\"']+")
+_LONG_SECRET = re.compile(r"\b[A-Za-z0-9_\-]{40,}\b")
+_COOKIE_HEADER = re.compile(r"(?i)\bcookie\s*:\s*[^\n]*")
+_COOKIE_FLAG = re.compile(r"--cookies\s+\S+")
+_COOKIE_FILE = re.compile(r"\S*cookies\.txt")
+_IDS = re.compile(r"(?i)\b(chat_id|user_id|from_id|message_id)=\S+")
+_BEARER = re.compile(r"(?i)\bbearer\s+\S+")
+
+
+def redact(text):
+    """Strip anything that must not leave the bot: queries, cookies, tokens, ids."""
+    t = str(text or "")
+    t = _COOKIE_HEADER.sub("cookie: [hidden]", t)
+    t = _BEARER.sub("Bearer [hidden]", t)
+    t = _COOKIE_FLAG.sub("--cookies [hidden]", t)
+    t = _COOKIE_FILE.sub("[hidden]", t)
+    t = _IDS.sub(lambda m: m.group(1) + "=[hidden]", t)
+    t = _URL_QUERY.sub(r"\1?[hidden]", t)
+    t = _TOKEN_PARAM.sub(lambda m: m.group(1) + "=[hidden]", t)
+    t = _LONG_SECRET.sub("[hidden]", t)
+    return t
+
+
+def classify(raw, state="error"):
+    """The code for this failure. Never invents one: unmapped text gets the generic code."""
+    if state == "timeout":
+        return "F-11"
+    low = str(raw or "").lower()
+    if not low:
+        return GENERIC
+    for code, _kind, patterns in TABLE:
+        for p in patterns:
+            if p in low:
+                return code
+    return GENERIC
+
+
+def sentence(code):
+    return SENTENCES.get(code) or SENTENCES[GENERIC]
+
+
+def explain(raw, state="error"):
+    """(code, Arabic sentence) for this failure."""
+    code = classify(raw, state)
+    return code, sentence(code)
+
+
+def _error_line(raw):
+    """The tool's own line, trimmed: the part a programmer would want first."""
+    text = str(raw or "")
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("ERROR:") or "Error:" in s or "error" in s.lower():
+            return s[:300]
+    tail = [s.strip() for s in text.splitlines() if s.strip()]
+    return (tail[-1] if tail else "")[:300]
+
+
+def detail_block(code, raw="", host="", build="", tool="", kind=""):
+    """A plain-text block he can forward. No secrets, no chat id, no formatting."""
+    lines = [
+        "كود العطل: %s" % code,
+        "النوع: %s" % (kind or KINDS.get(code) or "unknown"),
+        "الموقع: %s" % (host or "غير معروف"),
+        "الأداة: %s" % (tool or "yt-dlp"),
+        "الإصدار: %s" % (build or "غير معروف"),
+        "الخطأ: %s" % (redact(_error_line(raw)) or "مفيش نص خطأ"),
+    ]
+    return "\n".join(lines)

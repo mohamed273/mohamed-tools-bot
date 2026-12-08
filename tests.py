@@ -1674,25 +1674,64 @@ def t_boot_registers():
     return "%d handler(s) registered, every callback resolves" % len(handlers)
 
 
-def t_ydl_reason_buckets():
-    """Each kind of link failure gets its own Arabic next step, not one catch-all."""
+def t_failure_codes():
+    """Every kind of failure gets its own fixed code, and nothing else invents one."""
+    F = B.failures
     cases = [
-        ("ERROR: [youtube] abc: Private video. Sign in if you've been granted access",
-         "error", "مش متاح من عند الموقع"),
-        ("ERROR: Unable to extract player response; the video is private", "error",
-         "مش متاح من عند الموقع"),
-        ("ERROR: HTTP Error 429: Too Many Requests", "error", "استنى شوية"),
-        ("ERROR: This video is DRM protected (widevine)", "error", "DRM"),
-        ("ERROR: Sign in to confirm you're not a bot", "error", "تسجيل دخول"),
-        ("ERROR: Unsupported URL: https://example.com/x", "error", "مش مدعوم"),
-        ("ERROR: [generic] no video found", "error", "جرّب لينك تاني"),
+        ("ERROR: [youtube] x: Private video", "F-01"),
+        ("ERROR: [youtube] x: This video is unavailable", "F-01"),
+        ("ERROR: Video blocked on copyright grounds", "F-02"),
+        ("ERROR: The uploader has not made this video available in your country", "F-03"),
+        ("ERROR: Sign in to confirm your age. This video may be inappropriate", "F-04"),
+        ("ERROR: Join this channel to get access", "F-05"),
+        ("ERROR: This video is DRM protected (widevine)", "F-06"),
+        ("ERROR: HTTP Error 429: Too Many Requests", "F-07"),
+        ("ERROR: Sign in to confirm you're not a bot", "F-08"),
+        ("ERROR: HTTP Error 403: Forbidden", "F-09"),
+        ("ERROR: Unsupported URL: https://example.com/x", "F-10"),
+        ("ERROR: unable to extract player response", "F-10"),
+        ("ERROR: connection reset by peer", "F-11"),
+        ("ERROR: File is larger than max-filesize", "F-12"),
+        ("ERROR: ffmpeg is not installed", "F-13"),
+        ("ERROR: something nobody has seen before", "F-99"),
+        ("", "F-99"),
     ]
-    for raw, state, want in cases:
-        got = B.ydl_reason(raw, state, "يوتيوب")
-        assert want in got, "for %r expected %r, got %r" % (raw[:40], want, got[:80])
-        assert len(got) > 20, "message too short: %r" % got
-    assert "وقت طويل" in B.ydl_reason("", "timeout", "الموقع")
-    return "%d failure kinds, each with its own next step" % (len(cases) + 1)
+    seen = {}
+    for raw, want in cases:
+        code, text = F.explain(raw, "error")
+        assert code == want, "for %r expected %s, got %s" % (raw[:44], want, code)
+        assert text and len(text) > 20, "empty sentence for %s" % code
+        seen.setdefault(code, set()).add(text)
+    for code, texts in seen.items():
+        assert len(texts) == 1, "code %s means two different things" % code
+    assert F.explain("", "timeout")[0] == "F-11"
+    return "%d failure kinds, %d codes, one sentence each" % (len(cases) + 1, len(seen))
+
+
+def t_failure_redaction():
+    """The block he forwards carries the code and the error, never a secret."""
+    F = B.failures
+    raw = ("ERROR: [generic] unable to download: HTTP Error 403 for "
+           "https://cdn.example.com/v.mp4?token=SECRET123&sig=abc&expires=99 "
+           "Cookie: session=abcdef1234567890; auth=zzz --cookies /data/cookies.txt "
+           "Authorization: Bearer abcdefabcdefabcdefabcdefabcdef")
+    block = F.detail_block("F-09", raw, "cdn.example.com", "a7a2e3b", "yt-dlp 2026.01.01")
+    assert "F-09" in block and "cdn.example.com" in block and "a7a2e3b" in block, block
+    for secret in ("SECRET123", "sig=abc", "abcdef1234567890", "zzz", "Bearer",
+                   "cookies.txt", "expires=99"):
+        assert secret not in block, "leaked %r into the block: %s" % (secret, block)
+    assert "?[hidden]" in block or "[hidden]" in block
+    red = F.redact(raw)
+    assert "SECRET123" not in red and "cookies.txt" not in red and "abcdef1234567890" not in red
+    # a short, ordinary error line survives whole
+    plain = F.detail_block("F-01", "ERROR: [youtube] abc: Private video", "youtube.com", "b1", "yt-dlp")
+    assert "Private video" in plain, plain
+    # the button exists and points at the one handler
+    markup = B.kb_fail()
+    data = markup.inline_keyboard[0][0].callback_data
+    assert data == "fd:1", data
+    assert B.build_id(), "no build id"
+    return "code + host + build kept, query and cookies stripped, button wired"
 
 
 class _Resp:
@@ -1782,7 +1821,8 @@ def main():
 
     check("boot: cold start builds and registers", t_boot_registers)
     check("backup: makes and restores", t_backup_roundtrip)
-    check("link: each failure has its own next step", t_ydl_reason_buckets)
+    check("link: each failure has its own code", t_failure_codes)
+    check("link: the details block keeps no secret", t_failure_redaction)
     check("download: probe and plan", t_dlseg_decisions)
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)

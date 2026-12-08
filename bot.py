@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import site_registry as SITES      # one small file per site, in sites/
 from imgkit import _pil, img_compress, make_collage  # noqa: E402
+import failures  # noqa: E402
 
 from fmt import (ar as _ar, human as _human, num as _num, fmt_num as _fmt_num,
                  rate as _fmt, esc as _esc, cut as _cut)   # one home each
@@ -747,61 +748,9 @@ def ck_page_done(res):
     return CK_PAGE % body
 
 
-def ydl_reason(raw, state, site=""):
-    """One Arabic sentence a person can act on. Never the raw exception text.
-
-    Order matters: a final answer from the site (private, removed, geo, age,
-    members-only) is checked before the "we could not read the page" buckets,
-    so a video that is simply gone is not reported as "the site changed".
-    Idea taken from the Download Craft review; the wording is ours.
-    """
-    low = (raw or "").lower()
-    where = site or "الموقع"
-    if state == "timeout":
-        return "الموقع خد وقت طويل ومردّش."
-    if "sign in to confirm" in low or "not a bot" in low:
-        return ("%s رافض السيرفر ده لأنه بيطلب تسجيل دخول. الحل: نزّل الفيديو على تليفونك "
-                "وابعتهولي ملف، وأنا هعمل عليه كل حاجة." % where)
-    # the site's own final answer: no retry will change it
-    if ("private video" in low or "is private" in low or "has been removed" in low
-            or "been deleted" in low or "no longer available" in low
-            or "video unavailable" in low or "copyright" in low
-            or "not available in your country" in low or "geo-restricted" in low
-            or "geo restricted" in low or "age-restricted" in low
-            or "age restricted" in low or "members-only" in low or "members only" in low):
-        return ("الفيديو ده مش متاح من عند الموقع نفسه (خاص، أو محذوف، أو ممنوع في بلد السيرفر، "
-                "أو للمشتركين بس). لو معاك نسخة على تليفونك ابعتهالي وأنا أشتغل عليها.")
-    if "drm" in low or "widevine" in low or "playready" in low or "fairplay" in low \
-            or "encrypted media" in low:
-        return ("الفيديو محمي بحقوق رقمية (DRM)، يعني مش بينزل أصلاً. "
-                "لو معاك نسخة على تليفونك ابعتهالي وأنا أقصّها وأحوّلها زي أي فيديو.")
-    if ("429" in low or "too many requests" in low or "rate limit" in low
-            or "throttl" in low or "try again later" in low):
-        return ("%s رافض الطلبات الكتير دلوقتي. استنى شوية وجرّب تاني، أو ابعت اللينك بعدين." % where)
-    if "unexpected response" in low or "403" in low or "forbidden" in low or "blocked" in low:
-        return ("%s بيحجب السيرفرات المجانية. جرّب لينك تاني، أو نزّله على تليفونك "
-                "وابعتهولي الملف." % where)
-    if "account authentication is required" in low or "registered users" in low \
-            or "use --cookies" in low or "cookies-from-browser" in low \
-            or "login required" in low or "authentication" in low:
-        return ("%s بيدي المحتوى للمسجلين بس، فمش هينفع من غير تسجيل دخول من السيرفر. "
-                "نزّله على تليفونك وابعتهولي الملف وأنا أشتغل عليه عادي." % where)
-    if "unsupported url" in low:
-        return ("الموقع ده مش مدعوم للتنزيل المباشر 🙏 نزّله من تليفونك وابعتهولي الملف، "
-                "وأنا أقصّه وأضغطه وأحوّله زي أي فيديو.\nاللي شغال باللينك على طول: %s." % LINK_OK)
-    if "unable to extract" in low or "cannot parse data" in low or "unable to download webpage" in low:
-        return ("%s غيّر صفحته والأداة محتاجة تحديث عشان تقراها. "
-                "نزّله على تليفونك وابعتهولي الملف." % where)
-    if "private" in low or "unavailable" in low or "removed" in low or "not available" in low:
-        return "الفيديو مش متاح (خاص، محذوف، أو ممنوع في المنطقة)."
-    if "requested format is not available" in low:
-        return "مفيش صيغة مناسبة للفيديو ده."
-    if "max-filesize" in low or "larger than max" in low:
-        return "الملف أكبر من الحد المسموح على السيرفر."
-    if "could not start" in low or "no module named" in low:
-        return "أداة التنزيل مش متاحة على السيرفر دلوقتي."
-    return ("%s مش راضي يديني الفيديو. جرّب لينك تاني، أو نزّله على تليفونك وابعتهولي الملف."
-            % where)
+def ydl_reason(raw, state="error", site=""):
+    """One Arabic sentence a person can act on. The code table lives in failures.py."""
+    return failures.explain(raw, state)[1]
 
 
 def _first_error(raw):
@@ -1188,6 +1137,68 @@ async def retry_pass(url, site):
     return None, ""
 
 
+_FAIL_BLOCKS = {}          # user id -> the plain-text block of his last failure
+_BUILD = {"id": None}
+
+
+def build_id():
+    """Which code is running: the host's commit, the git one, or the file's own time."""
+    if _BUILD["id"] is None:
+        v = (os.environ.get("GIT_COMMIT") or os.environ.get("SOURCE_VERSION") or "").strip()
+        if not v:
+            try:
+                v = subprocess.run(
+                    ["git", "rev-parse", "--short", "HEAD"],
+                    cwd=os.path.dirname(os.path.abspath(__file__)),
+                    capture_output=True, text=True, timeout=5).stdout.strip()
+            except Exception:  # noqa: BLE001
+                v = ""
+        if not v:
+            try:
+                v = "build " + time.strftime("%Y-%m-%d %H:%M",
+                                             time.localtime(os.path.getmtime(os.path.abspath(__file__))))
+            except Exception:  # noqa: BLE001
+                v = "غير معروف"
+        _BUILD["id"] = v
+    return _BUILD["id"]
+
+
+def kb_fail():
+    """The one button every failure carries: the details, as text he can forward."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📋 انسخ التفاصيل", callback_data="fd:1")]])
+
+
+async def on_fail_details(update, ctx):
+    """Hand back the last failure's block as plain text, never as an image."""
+    q = update.callback_query
+    try:
+        await q.answer()
+    except Exception:  # noqa: BLE001
+        pass
+    uid = update.effective_user.id if update.effective_user else 0
+    block = _FAIL_BLOCKS.get(uid) or ""
+    if not block:
+        await q.message.reply_text("مفيش تفاصيل محفوظة. جرّب اللينك تاني وأنا هطلعها.", parse_mode=None)
+        return
+    await q.message.reply_text(block, parse_mode=None)
+
+
+async def link_failed(update, status, url, raw):
+    """A failed download, in one message: the code, the reason, and a block to forward."""
+    host = _host_of(url)
+    code = failures.classify(raw if isinstance(raw, str) else "", "error")
+    text = failures.sentence(code)
+    try:
+        _FAIL_BLOCKS[update.effective_user.id] = failures.detail_block(
+            code, raw, host, build_id(), "yt-dlp " + (ydl_version() or ""))
+    except Exception as e:  # noqa: BLE001
+        log.warning("failure block failed: %s", str(e)[:120])
+    line = "❌ %s · %s" % (code, text)
+    if ck_site_key(url):
+        line += "\nولو عندك جلسة محفوظة: «⚙️ الإعدادات» ← «🔑 دخول المواقع»."
+    await edit_status(status, line, markup=kb_fail())
+
+
 def _fail_line(url):
     """The one line he sees when every route failed. Always ends with a next step."""
     line = ("مش عارف أنزّل اللينك ده من السيرفر 🙏\n"
@@ -1445,7 +1456,7 @@ async def handle_link(update, ctx, url):
             log.warning("tiktok resolver failed for %s :: %s", url, str(e)[:300])
             info, err = None, "مش قادر أوصل لتيك توك دلوقتي. جرّب تاني بعد شوية."
         if not info:
-            await edit_status(status, "مش قادر أفتح اللينك ده.\n" + (err or ""))
+            await link_failed(update, status, url, err or "")
             return
         info = {"url": url, "direct": info["direct"], "title": info["title"],
                 "dur": info["dur"], "site": info["site"], "size": info.get("size") or 0,
@@ -1477,7 +1488,7 @@ async def handle_link(update, ctx, url):
                     await asyncio.to_thread(_last_link_set, update.effective_user.id, key, url)
                 except Exception:  # noqa: BLE001
                     pass
-            await edit_status(status, _fail_line(url))
+            await link_failed(update, status, url, raw)
             return
 
     ctx.user_data["link"] = info
@@ -8124,6 +8135,7 @@ def build_app(token=None):
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("voice", cmd_voice))
+    app.add_handler(CallbackQueryHandler(on_fail_details, pattern=r"^fd:"))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
