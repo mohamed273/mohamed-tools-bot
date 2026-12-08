@@ -927,6 +927,79 @@ def t_cache_visible_and_clearable():
     return "stats line + a confirm-guarded clear button"
 
 
+def _hot(**kw):
+    base = {"ram_mb": 240.0, "ram_pct": 0.94, "work_mb": 100.0, "disk_pct": 0.1,
+            "free_mb": 900.0, "ram_limit": B.RAM_LIMIT_MB, "disk_limit": B.DISK_LIMIT_MB}
+    base.update(kw)
+    return base
+
+
+def t_res_usage_numbers():
+    """The numbers exist, are sane, and reach the stats screen."""
+    u = B.res_usage()
+    for key in ("ram_mb", "ram_pct", "work_mb", "disk_pct", "free_mb", "ram_limit", "disk_limit"):
+        assert key in u, key
+    assert u["ram_mb"] > 0, u
+    assert u["ram_limit"] == B.RAM_LIMIT_MB and u["disk_limit"] == B.DISK_LIMIT_MB
+    assert 0 <= u["ram_pct"] < 100, u
+    assert u["work_mb"] >= 0, u
+    text = B.ops_text()
+    assert "الذاكرة" in text and "مساحة البوت" in text, text[-200:]
+    return "ram %d MB of %d, bot folder %d MB" % (u["ram_mb"], u["ram_limit"], u["work_mb"])
+
+
+def t_res_warns_once():
+    """One warning per crossing, re-armed only after usage drops well below the line."""
+    orig = B.RES_STATE
+    B.RES_STATE = os.path.join(B.WORK, "tests", "res_state.json")
+    try:
+        out, st = B.res_warnings(_hot(), {})
+        assert [k for k, _t in out] == ["ram"], out
+        out2, st2 = B.res_warnings(_hot(), st)
+        assert out2 == [], "the same crossing warned twice"
+        out3, st3 = B.res_warnings(_hot(ram_mb=60.0, ram_pct=0.25), st2)
+        assert out3 == [] and st3["ram_warned"] is False, (out3, st3)
+        out4, _st4 = B.res_warnings(_hot(), st3)
+        assert [k for k, _t in out4] == ["ram"], "a second crossing was swallowed"
+        out5, _st5 = B.res_warnings(_hot(ram_pct=0.2, work_mb=2900.0, disk_pct=0.97), {})
+        assert [k for k, _t in out5] == ["disk"], out5
+    finally:
+        B.RES_STATE = orig
+    return "one per crossing, re-armed after it drops"
+
+
+def t_res_message_has_next_step():
+    """A crossing actually reaches him, with what to do about it."""
+    class _Bot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id=None, text=None, **kw):
+            self.sent.append((chat_id, text))
+
+    class _App:
+        def __init__(self):
+            self.bot = _Bot()
+
+    orig_state, orig_owner = B.RES_STATE, B._owner_uid
+    B.RES_STATE = os.path.join(B.WORK, "tests", "res_state2.json")
+    B._owner_uid = lambda: UID
+    try:
+        app = _App()
+        got = asyncio.run(B.res_check(app, usage=_hot(ram_pct=0.2, work_mb=2900.0, disk_pct=0.97)))
+        assert got == ["disk"], got
+        assert app.bot.sent, "no message went out"
+        chat_id, text = app.bot.sent[0]
+        assert chat_id == UID and "ملفاتي" in text, (chat_id, text[:80])
+        app2 = _App()
+        assert asyncio.run(B.res_check(app2, usage=_hot(ram_pct=0.2, work_mb=2900.0,
+                                                       disk_pct=0.97))) == [], "it warned twice"
+        assert not app2.bot.sent
+    finally:
+        B.RES_STATE, B._owner_uid = orig_state, orig_owner
+    return "one message, with the files screen as the next step"
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1415,6 +1488,9 @@ def main():
     check("cache: one entry per link", t_cache_keyed_by_url)
     check("cache: ttl, cap, clear", t_cache_ttl_and_cap)
     check("cache: shown and clearable", t_cache_visible_and_clearable)
+    check("resources: numbers in stats", t_res_usage_numbers)
+    check("resources: warn once", t_res_warns_once)
+    check("resources: message + next step", t_res_message_has_next_step)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)

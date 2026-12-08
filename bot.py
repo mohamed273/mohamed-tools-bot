@@ -6421,6 +6421,147 @@ def storage_line():
     return "💾 التخزين: %s — %s" % (where, tail)
 
 
+# --------------------------------------------------------------------------
+# resources: memory and the /data budget, so a free host never dies on him quietly
+# --------------------------------------------------------------------------
+RES_STATE = os.path.join(WORK, "res_state.json")
+RAM_LIMIT_MB = int(os.environ.get("RAM_LIMIT_MB", "256"))
+DISK_LIMIT_MB = int(os.environ.get("DISK_LIMIT_MB", "3000"))
+RAM_WARN = 0.80                     # warn at 80% of the plan's memory
+DISK_WARN = 0.85                    # warn at 85% of the /data budget
+RES_EVERY = int(os.environ.get("RES_CHECK_SECONDS", "300"))
+_work_mb_cache = {"t": 0.0, "mb": 0.0}
+
+
+def _rss_mb():
+    """This process's memory right now, in MB."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _tree_mb(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total / (1024.0 * 1024.0)
+
+
+def work_mb(max_age=120):
+    """How much the bot's own folder holds. Cached: walking it on every screen is wasteful."""
+    now = time.time()
+    if now - _work_mb_cache["t"] < max_age:
+        return _work_mb_cache["mb"]
+    mb = _tree_mb(WORK)
+    _work_mb_cache.update({"t": now, "mb": mb})
+    return mb
+
+
+def res_usage():
+    """The numbers the stats screen and the warnings both read."""
+    ram = _rss_mb()
+    used = work_mb()
+    info = storage_info()
+    return {"ram_mb": ram, "ram_pct": ram / max(1.0, RAM_LIMIT_MB),
+            "work_mb": used, "disk_pct": used / max(1.0, DISK_LIMIT_MB),
+            "free_mb": info["free"] / (1024.0 * 1024.0),
+            "ram_limit": RAM_LIMIT_MB, "disk_limit": DISK_LIMIT_MB}
+
+
+def res_state_load():
+    try:
+        with open(RES_STATE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def res_state_save(state):
+    try:
+        tmp = RES_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False)
+        os.replace(tmp, RES_STATE)
+    except Exception as e:  # noqa: BLE001
+        log.warning("resource state save failed: %s", e)
+
+
+def res_warnings(usage=None, state=None):
+    """Which warnings are due now, and the state to save.
+
+    One warning per crossing: the flag is set when it fires and only cleared after
+    usage falls well below the line again, so a busy hour cannot turn into spam.
+    """
+    u = usage or res_usage()
+    st = dict(state if state is not None else res_state_load())
+    out = []
+    if u["ram_pct"] >= RAM_WARN and not st.get("ram_warned"):
+        st["ram_warned"] = True
+        out.append(("ram",
+                    "⚠️ ذاكرة السيرفر قربت تخلص: %s من %s.\n"
+                    "لو فيه تنزيل شغال سيبه يخلص، وابعد عن الفيديوهات الطويلة شوية — "
+                    "الباقة المجانية ٢٥٦ ميجا بس."
+                    % (_ar(round(u["ram_mb"])), _ar(u["ram_limit"]))))
+    elif u["ram_pct"] < RAM_WARN - 0.1:
+        st["ram_warned"] = False
+    if u["disk_pct"] >= DISK_WARN and not st.get("disk_warned"):
+        st["disk_warned"] = True
+        out.append(("disk",
+                    "⚠️ مساحة البوت قربت تخلص: %s من %s.\n"
+                    "افتح 🗂️ ملفاتي وامسح التنزيلات والأرشيف اللي مش محتاجه، "
+                    "أو اعمل نسخة احتياطية من ⚙️ الإعدادات وبعدها امسح."
+                    % (_human(u["work_mb"] * 1024 * 1024),
+                       _human(u["disk_limit"] * 1024 * 1024))))
+    elif u["disk_pct"] < DISK_WARN - 0.1:
+        st["disk_warned"] = False
+    return out, st
+
+
+async def res_check(app, usage=None):
+    """One look at memory and disk; message him only when a line is crossed."""
+    out, state = res_warnings(usage)
+    if not out:
+        res_state_save(state)
+        return []
+    res_state_save(state)
+    uid = _owner_uid()
+    for key, text in out:
+        ops_log("resource:%s" % key, False, 0, "warned")
+        if not uid:
+            continue
+        try:
+            await app.bot.send_message(chat_id=uid, text=text,
+                                       reply_markup=kb_fm_home(uid))
+        except Exception as e:  # noqa: BLE001
+            log.warning("resource warning failed: %s", str(e)[:120])
+    return [k for k, _t in out]
+
+
+async def res_loop(app):
+    await asyncio.sleep(45)
+    while True:
+        try:
+            await res_check(app)
+        except Exception as e:  # noqa: BLE001
+            log.warning("resource check: %s", e)
+        await asyncio.sleep(RES_EVERY)
+
+
 def _backup_keep(rel):
     """What goes into a backup: his data, never a session file or a media file."""
     parts = rel.replace("\\", "/").split("/")
@@ -6650,6 +6791,12 @@ def ops_text(days=7):
               % _ar(ydl_version() or "مش معروف"))
     cache = memo_stats()
     engine += "\n🧠 كاش اللينكات: %s لينك · %s" % (_ar(cache["count"]), _human(cache["bytes"]))
+    res = res_usage()
+    engine += ("\n💾 الذاكرة: %s من %s · مساحة البوت: %s من %s (فاضي %s)"
+               % (_ar(round(res["ram_mb"])), _human(res["ram_limit"] * 1024 * 1024),
+                  _human(res["work_mb"] * 1024 * 1024),
+                  _human(res["disk_limit"] * 1024 * 1024),
+                  _human(res["free_mb"] * 1024 * 1024)))
     lines = ["📊 إحصائيات آخر %s يوم" % _ar(days), ""]
     if not per:
         lines.append("مفيش عمليات مسجلة لسه. أي تنزيل أو تعديل بيسجل نفسه هنا.")
@@ -10002,6 +10149,10 @@ async def post_init(app: Application):
             app.bot_data["backup_task"] = asyncio.create_task(backup_loop(app))
         except Exception as e:  # noqa: BLE001
             log.warning("backup loop start failed: %s", e)
+    try:
+        app.bot_data["res_task"] = asyncio.create_task(res_loop(app))
+    except Exception as e:  # noqa: BLE001
+        log.warning("resource loop start failed: %s", e)
     try:
         await sweep_stale_downloads(app)
     except Exception as e:  # noqa: BLE001
