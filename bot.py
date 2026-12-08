@@ -1713,79 +1713,90 @@ async def resolve_media(url, site, status=None):
             return pack(None, media, True, **kept), memo["how"], tried, raw
         log.info("remembered way failed for %s, full cascade", host)
 
-    # 1) three lanes at once: yt-dlp, the page itself, gallery-dl. Fastest useful one wins.
+    # 1) three lanes at once. The first one that produces usable media wins and the others are
+    #    cancelled on the spot — a lane that has not answered yet is not worth waiting for.
     async def lane_ydl():
-        t0 = time.time()
-        return await probe(url), time.time() - t0
+        info = await probe(url)
+        if not info:
+            return None
+        _memo_write(host, {"how": "ytdlp", "media": url, "title": info.get("title") or "",
+                           "dur": float(info.get("duration") or 0)})
+        return pack(info, url), "ytdlp"
 
     async def lane_page():
-        t0 = time.time()
         try:
             got = await asyncio.to_thread(page_routes, url,
                                           min(deadline, time.time() + PAGE_BUDGET))
         except Exception as e:  # noqa: BLE001
             log.info("page routes failed %s :: %s", url[:80], str(e)[:150])
-            got = {"title": "", "dur": 0, "routes": []}
-        return got, time.time() - t0
+            return None
+        for route, media in got["routes"]:
+            if time.time() > deadline:
+                return None
+            info = await probe(media)
+            if info:
+                _memo_write(host, {"how": route, "media": media, "title": got["title"],
+                                   "dur": got["dur"]})
+                return pack(info, media, title=got["title"], dur=got["dur"]), route
+            if _plain_ok(media) and _media_ok(media, min_bytes=50000):
+                _memo_write(host, {"how": route + "+direct", "media": media,
+                                   "title": got["title"], "dur": got["dur"]})
+                return (pack(None, media, True, title=got["title"], dur=got["dur"]),
+                        route + "+direct")
+        return None
 
-    t_ydl = asyncio.create_task(lane_ydl())
-    t_page = asyncio.create_task(lane_page())
-    t_gal = asyncio.create_task(gallery_resolve(url))
-
-    info, secs = await t_ydl
-    tried.append(("yt-dlp", secs))
-    if info:
-        for t in (t_page, t_gal):
-            t.cancel()
-        _memo_write(host, {"how": "ytdlp", "media": url,
-                           "title": info.get("title") or "",
-                           "dur": float(info.get("duration") or 0)})
-        return pack(info, url), "ytdlp", tried, raw
-
-
-    # 2) what the page said about itself
-    found, secs = await t_page
-    tried.append(("الصفحة", secs))
-    for route, media in found["routes"]:
-        if time.time() > deadline:
-            break
-        t0 = time.time()
-        info = await probe(media)
-        tried.append((TRIED_AR.get(route, route), time.time() - t0))
-        if info:
-            _memo_write(host, {"how": route, "media": media, "title": found["title"],
-                               "dur": found["dur"]})
-            return pack(info, media, title=found["title"], dur=found["dur"]), route, tried, raw
-        if _plain_ok(media) and _media_ok(media, min_bytes=50000):
-            _memo_write(host, {"how": route + "+direct", "media": media,
-                               "title": found["title"], "dur": found["dur"]})
-            return (pack(None, media, True, title=found["title"], dur=found["dur"]),
-                    route + "+direct", tried, raw)
-
-    # 3) gallery-dl: image posts and galleries yt-dlp has no extractor for
-    try:
-        gal, secs = await asyncio.wait_for(t_gal, 2.5)
-    except Exception:  # noqa: BLE001
-        t_gal.cancel()
-        gal, secs = [], 2.5
-    tried.append(("gallery-dl", secs))
-    if gal:
+    async def lane_gallery():
+        window = max(3.0, min(10.0, deadline - time.time()))
+        gal, _secs = await gallery_resolve(url, timeout=window)
+        if not gal:
+            return None
         images = [u for u in gal if _is_image(u)]
         videos = [u for u in gal if not _is_image(u)
                   and not u.lower().split("?")[0].endswith(".m3u8")]
-        title = found["title"] or ""
         if images and not videos:
-            log.info("gallery-dl gave %d files for %s", len(images), url[:80])
-            return ({"url": images[0], "title": title, "dur": 0, "site": site,
-                     "fmts": [], "gallery": images}, "gallery", tried, raw)
+            return ({"url": images[0], "title": "", "dur": 0, "site": site,
+                     "fmts": [], "gallery": images}, "gallery")
         media = (videos or gal)[0]
-        t0 = time.time()
         info = await probe(media)
-        tried.append(("gallery-dl", time.time() - t0))
         if info:
-            return pack(info, media, title=title), "gallery", tried, raw
+            return pack(info, media), "gallery"
         if _plain_ok(media) and _media_ok(media, min_bytes=50000):
-            return pack(None, media, True, title=title), "gallery+direct", tried, raw
+            return pack(None, media, True), "gallery+direct"
+        return None
+
+    lanes = {asyncio.create_task(lane_ydl()): "yt-dlp",
+             asyncio.create_task(lane_page()): "الصفحة",
+             asyncio.create_task(lane_gallery()): "gallery-dl"}
+    started = {t: time.time() for t in lanes}
+    try:
+        while lanes:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            done, _pending = await asyncio.wait(list(lanes), timeout=left,
+                                                return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            for t in done:
+                name = lanes.pop(t)
+                tried.append((name, time.time() - started[t]))
+                try:
+                    got = t.result()
+                except asyncio.CancelledError:
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    log.info("lane %s failed on %s :: %s", name, url[:70], str(e)[:120])
+                    continue
+                if got:
+                    for other in lanes:
+                        other.cancel()
+                    link, how = got
+                    log.info("lane %s won for %s in %.2fs (cancelled %d other lane(s))",
+                             how, host, time.time() - started[t], len(lanes))
+                    return link, how, tried, raw
+    finally:
+        for t in lanes:
+            t.cancel()
     return None, "", tried, raw
 
 
