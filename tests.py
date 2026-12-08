@@ -648,6 +648,20 @@ def t_job_cancel_isolated():
 
 
 # ---------------------------------------------------------------- storage + backup
+def t_ops_log():
+    """The operations log records what ran, how it went, and shows it in Settings."""
+    B.ops_log("test:ok", True, 1.5, "x")
+    B.ops_log("test:fail", False, 0.5, "boom")
+    per, rows = B.ops_stats()
+    assert per.get("test:ok", {}).get("ok", 0) >= 1, "success not recorded: %s" % per.get("test:ok")
+    assert per.get("test:fail", {}).get("fail", 0) >= 1, "failure not recorded: %s" % per.get("test:fail")
+    text = B.ops_text()
+    assert "إحصائيات" in text and "test:ok" in text, "stats text: %r" % text[:120]
+    labels = [b.text for row in B.kb_set(UID).inline_keyboard for b in row]
+    assert any("إحصائيات" in x for x in labels), "no stats button: %s" % labels
+    return "%d kinds, %d rows logged" % (len(per), len(rows))
+
+
 def t_storage_route():
     """The bot states where his data lives and whether that place survives a redeploy."""
     info = B.storage_info()
@@ -963,6 +977,7 @@ def main():
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)
+    check("ops: log + stats", t_ops_log)
     check("storage: route stated", t_storage_route)
     check("storage: backup roundtrip", t_backup_roundtrip)
     check("storage: backup refuses traversal", t_backup_refuses_traversal)

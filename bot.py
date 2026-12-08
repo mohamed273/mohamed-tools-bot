@@ -2310,6 +2310,9 @@ async def do_link_download(update, ctx, want, jid=None):
             JOB_LOCK.release()
         if job.get("state") != "cancelled":
             job["state"] = "done"
+        ops_log("download:%s" % ((job.get("link") or {}).get("site") or "link"),
+                ok=job.get("state") == "done", secs=time.time() - job.get("created", time.time()),
+                note=(job.get("link") or {}).get("title", "")[:60])
         job["task"] = None
 
 
@@ -6411,6 +6414,7 @@ async def do_backup(update, ctx):
             os.remove(path)
         except OSError:
             pass
+    ops_log("backup", True, 0, "%d files" % n)
     await edit_status(status, "خلص ✅ النسخة في الشات فوق.")
 
 
@@ -6486,6 +6490,81 @@ async def backup_loop(app):
                     except OSError:
                         pass
         await asyncio.sleep(BACKUP_EVERY)
+
+
+# --------------------------------------------------------------------------
+# operations log and stats: what the bot did, when, and how it went
+# --------------------------------------------------------------------------
+OPS_FILE = os.path.join(WORK, "ops.jsonl")
+OPS_KEEP = 2000
+
+
+def ops_log(kind, ok=True, secs=0.0, note=""):
+    """One line per finished job. Never raises: the bot must not fail over its own diary."""
+    try:
+        rec = {"t": int(time.time()), "k": str(kind)[:40], "ok": bool(ok),
+               "s": round(float(secs or 0), 2), "n": str(note or "")[:120]}
+        with open(OPS_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if os.path.getsize(OPS_FILE) > 400 * 1024:
+            with open(OPS_FILE, encoding="utf-8") as fh:
+                keep = fh.readlines()[-OPS_KEEP:]
+            with open(OPS_FILE, "w", encoding="utf-8") as fh:
+                fh.writelines(keep)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def ops_read(limit=400):
+    out = []
+    try:
+        with open(OPS_FILE, encoding="utf-8") as fh:
+            for line in fh.readlines()[-limit:]:
+                try:
+                    out.append(json.loads(line))
+                except Exception:  # noqa: BLE001
+                    continue
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def ops_stats(days=7):
+    """Counts per kind for the window, plus the raw rows."""
+    since = time.time() - days * 86400
+    rows = [r for r in ops_read() if r.get("t", 0) >= since]
+    per = {}
+    for r in rows:
+        d = per.setdefault(str(r.get("k") or "?"), {"ok": 0, "fail": 0, "secs": 0.0})
+        d["ok" if r.get("ok") else "fail"] += 1
+        d["secs"] += float(r.get("s") or 0)
+    return per, rows
+
+
+def ops_text(days=7):
+    per, rows = ops_stats(days)
+    lines = ["📊 إحصائيات آخر %s يوم" % _ar(days), ""]
+    if not per:
+        lines.append("مفيش عمليات مسجلة لسه. أي تنزيل أو تعديل بيسجل نفسه هنا.")
+        return "\n".join(lines)
+    total = sum(v["ok"] + v["fail"] for v in per.values())
+    fails = sum(v["fail"] for v in per.values())
+    lines.append("إجمالي العمليات: %s — نجحت %s، فشلت %s"
+                 % (_ar(total), _ar(total - fails), _ar(fails)))
+    lines.append("")
+    for k in sorted(per, key=lambda x: -(per[x]["ok"] + per[x]["fail"]))[:10]:
+        v = per[k]
+        avg = v["secs"] / max(1, v["ok"] + v["fail"])
+        lines.append("• %s: %s نجحت / %s فشلت · متوسط %s ث"
+                     % (k, _ar(v["ok"]), _ar(v["fail"]), _ar(round(avg, 1))))
+    if rows:
+        lines += ["", "آخر العمليات:"]
+        for r in rows[-5:]:
+            when = time.strftime("%H:%M", time.localtime(r.get("t", 0)))
+            lines.append("  %s · %s · %s%s" % (
+                when, r.get("k"), "✅" if r.get("ok") else "❌",
+                (" · " + str(r.get("n"))[:40]) if r.get("n") else ""))
+    return "\n".join(lines)
 
 
 ST_DIR = os.path.join(WORK, "settings")
@@ -6666,6 +6745,7 @@ def kb_set(uid):
         [_btn("📄 الصفحات: %s" % _ar(d.get("page") or 8), "set:page"),
          _btn("▶️ يوتيوب", "yt:home")],
         [_btn("🗑️ إدارة البيانات", "set:data"), _btn("📦 نسخة احتياطية", "set:backup")],
+        [_btn("📊 إحصائيات وسجل", "set:stats")],
         [_btn("↩️ رجوع", "menu:main")],
     ])
 
@@ -6999,6 +7079,9 @@ async def on_setting(update, ctx, data):
     if act == "data":
         await _show_data(update, ctx)
         return
+    if act == "stats":
+        await msg.reply_text(ops_text(), reply_markup=kb_set(uid))
+        return
     if act == "backup":
         await do_backup(update, ctx)
         return
@@ -7025,6 +7108,7 @@ async def on_setting(update, ctx, data):
                 os.remove(path)
             except OSError:
                 pass
+        ops_log("restore", True, 0, "%d files" % n)
         await _show_settings(update, ctx, "📥 رجّعت %s ملف من النسخة." % _ar(n))
         return
     if act == "ck":
@@ -9153,6 +9237,7 @@ async def run_op(update, ctx, op, **kw):
 
     await ctx.bot.send_chat_action(msg.chat_id, ChatAction.UPLOAD_DOCUMENT)
     status = await msg.reply_text("بشتغل... ⏳ (ممكن ياخد دقيقة)")
+    t0 = time.time()
 
     if op == "mp4":
         out = os.path.join(outdir, f"out_{stamp}.mp4")
@@ -9236,6 +9321,7 @@ async def run_op(update, ctx, op, **kw):
         return
     await edit_status(status, f"خلص في {int(took)} ثانية ✅")
     await send_result(update, out, caption, as_voice=as_voice)
+    ops_log("op:%s" % op, True, time.time() - t0)
     if op == "compress":
         await msg.reply_text(f"الأصلي {mb(os.path.getsize(inp))} ← الجديد {mb(os.path.getsize(out))}")
 
