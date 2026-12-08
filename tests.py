@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bot as B  # noqa: E402
 import net as N  # noqa: E402
+import oplog as OL  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -1014,6 +1015,17 @@ def t_display_name():
     return "title kept, separators stripped, empty and dots fall back"
 
 
+def t_ops_single_home():
+    """The ops log lives in one place now, and bot.py still exposes the same objects."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    layer = open(os.path.join(HERE, "oplog.py"), encoding="utf-8").read()
+    assert "def ops_log(" not in src, "bot.py still defines the ops log"
+    assert "def ops_log(" in layer, "oplog.py is missing the log"
+    assert B.ops_log is OL.ops_log and B.ops_stats is OL.ops_stats, "a copy, not the same object"
+    assert OL.OPS_FILE.endswith("ops.jsonl") and os.path.isabs(OL.OPS_FILE), OL.OPS_FILE
+    return "one writer, same objects"
+
+
 def t_playlist_cap_offline():
     """The count is his, cycles through the allowed set, and a playlist probe stays bounded."""
     assert B.pl_max(UID) == 5, B.pl_max(UID)
@@ -1604,6 +1616,7 @@ def main():
     check("resources: message + next step", t_res_message_has_next_step)
     check("helpers: one parser, one escaper", t_helpers_single_and_same)
     check("media: file named after the video", t_display_name)
+    check("ops: one home for the log", t_ops_single_home)
     check("playlist: cap + bounded probe", t_playlist_cap_offline)
     check("playlist: real set resolves", t_playlist_resolve)
     check("http: one way out", t_http_layer_single)
