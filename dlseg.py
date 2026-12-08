@@ -9,6 +9,7 @@ the rest of the media pipeline in bot.py.
 """
 import os
 import re
+import threading
 import urllib.parse
 
 # One stream is the default: the split is only turned on after it is measured
@@ -70,11 +71,12 @@ def _header(headers, name):
     return str(value or "")
 
 
-def net_fetch(url, headers=None, method=None, timeout=20):
+def net_fetch(url, headers=None, method=None, timeout=20, limit=None):
     """The real fetcher: net owns the guard, the caps and the errors."""
-    from net import http_fetch
+    from net import URL_MAX_BYTES, http_fetch
 
-    return http_fetch(url, timeout=timeout, headers=headers, method=method)
+    return http_fetch(url, timeout=timeout, headers=headers, method=method,
+                      limit=limit or URL_MAX_BYTES)
 
 
 def probe(url, fetch=None, timeout=20):
@@ -182,3 +184,73 @@ def file_name_for(url):
     name = os.path.basename(path) or "download"
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80]
     return name or "download"
+
+
+def download_parts(url, path, target, conns, state=None, fetch=None, chunk=64 * 1024):
+    """Fetch the file in parts into one preallocated file.
+
+    Returns True only when every part reported 206 and the file is exactly the
+    size the server promised. Any failure returns False and leaves the caller to
+    delete the partial and take the single-stream path, which is always correct:
+    parts are never stitched together across a short read.
+    """
+    fetch = fetch or net_fetch
+    state = state if state is not None else {"got": 0, "total": target.size}
+    spans = parts_for(target.size, conns)
+    if not spans or not covers(target.size, spans):
+        return False
+    try:
+        with open(path, "wb") as fh:
+            fh.truncate(target.size)
+    except OSError:
+        return False
+    problems = []
+    lock = threading.Lock()
+
+    def worker(start, end):
+        want = end - start + 1
+        got = 0
+        try:
+            resp = fetch(url, {"Range": "bytes=%d-%d" % (start, end)}, "GET", 60,
+                         limit=want + 1)
+        except Exception as e:  # noqa: BLE001
+            problems.append("%d-%d: %s" % (start, end, str(e)[:80]))
+            return
+        try:
+            status = int(getattr(resp, "status", 0) or 0)
+            if status != 206:
+                problems.append("%d-%d: status %s" % (start, end, status))
+                return
+            with open(path, "r+b") as fh:
+                fh.seek(start)
+                while got < want:
+                    data = resp.read(min(chunk, want - got))
+                    if not data:
+                        break
+                    fh.write(data)
+                    got += len(data)
+                    with lock:
+                        state["got"] = state.get("got", 0) + len(data)
+        except Exception as e:  # noqa: BLE001
+            problems.append("%d-%d: %s" % (start, end, str(e)[:80]))
+        finally:
+            closer = getattr(resp, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001
+                    pass
+        if got != want:
+            problems.append("%d-%d: %d of %d bytes" % (start, end, got, want))
+
+    threads = [threading.Thread(target=worker, args=span, daemon=True) for span in spans]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    if problems:
+        return False
+    try:
+        return os.path.getsize(path) == target.size
+    except OSError:
+        return False

@@ -1805,6 +1805,71 @@ def t_dlseg_decisions():
     return "probe + plan: every path decided, parts tile the file exactly"
 
 
+class _SliceResp:
+    """A response that hands back one byte range of a payload, like a real 206."""
+
+    def __init__(self, payload, start, end, status=206):
+        self.status = status
+        self._data = payload[start:end + 1]
+        self._at = 0
+        self.closed = False
+
+    def read(self, n=None):
+        n = len(self._data) if n is None else n
+        out = self._data[self._at:self._at + n]
+        self._at += len(out)
+        return out
+
+    def close(self):
+        self.closed = True
+
+
+def t_dlseg_parts():
+    """Parts land byte for byte, and any doubt falls back instead of stitching."""
+    import re as _re
+
+    import dlseg as DS
+
+    payload = bytes(range(256)) * 1200          # 307200 bytes
+    size = len(payload)
+    path = os.path.join(TMP, "parts.bin")
+    target = DS.Target("https://x/f.bin", size=size, ranges_ok=True, etag='"v1"')
+    asked = []
+
+    def fetch(url, headers=None, method=None, timeout=20, limit=None):
+        rng = (headers or {}).get("Range", "")
+        m = _re.match(r"bytes=(\d+)-(\d+)", rng)
+        assert m, rng
+        start, end = int(m.group(1)), int(m.group(2))
+        asked.append((start, end))
+        return _SliceResp(payload, start, end)
+
+    state = {"got": 0, "total": size}
+    ok = DS.download_parts("https://x/f.bin", path, target, 3, state, fetch=fetch)
+    assert ok, "parts download reported failure"
+    with open(path, "rb") as fh:
+        got = fh.read()
+    assert got == payload, "file does not match the payload"
+    assert state["got"] == size, state
+    assert len(asked) == 3 and DS.covers(size, asked), asked
+
+    def plain200(url, headers=None, method=None, timeout=20, limit=None):
+        return _SliceResp(payload, 0, size - 1, status=200)
+
+    assert DS.download_parts("https://x/f.bin", path, target, 3,
+                             {"got": 0, "total": size}, fetch=plain200) is False
+
+    def short(url, headers=None, method=None, timeout=20, limit=None):
+        rng = (headers or {}).get("Range", "")
+        m = _re.match(r"bytes=(\d+)-(\d+)", rng)
+        start, end = int(m.group(1)), int(m.group(2))
+        return _SliceResp(payload[:max(0, end - start - 10)], 0, end - start)
+
+    assert DS.download_parts("https://x/f.bin", path, target, 3,
+                             {"got": 0, "total": size}, fetch=short) is False
+    return "3 parts byte-identical, a 200 and a short read both refused"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -1824,6 +1889,7 @@ def main():
     check("link: each failure has its own code", t_failure_codes)
     check("link: the details block keeps no secret", t_failure_redaction)
     check("download: probe and plan", t_dlseg_decisions)
+    check("download: parts land byte for byte", t_dlseg_parts)
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)

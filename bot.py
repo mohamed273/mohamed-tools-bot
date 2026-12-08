@@ -34,6 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import site_registry as SITES      # one small file per site, in sites/
 from imgkit import _pil, img_compress, make_collage  # noqa: E402
 import failures  # noqa: E402
+import dlseg  # noqa: E402
 
 from fmt import (ar as _ar, human as _human, num as _num, fmt_num as _fmt_num,
                  rate as _fmt, esc as _esc, cut as _cut)   # one home each
@@ -813,14 +814,38 @@ async def _watch_progress(state, status):
 
 
 async def download_direct(url, path, status):
-    """Stream a resolved media URL to disk, updating the message as it goes."""
+    """Stream a resolved media URL to disk, updating the message as it goes.
+
+    With SEG_CONNS above 1 and a server that advertises byte ranges, the file is
+    fetched in parts. Anything unexpected - a part that fails, a 200 where a 206
+    was promised, a short file - deletes the partial and falls back to one
+    stream, so a part download can never leave him a half file.
+    """
     why = url_problem(url)
     if why:
         raise ValueError(why)
     state = {"got": 0, "total": 0}
     watcher = asyncio.create_task(_watch_progress(state, status))
     try:
-        await asyncio.wait_for(asyncio.to_thread(_download_to, url, path, state), timeout=DL_TIMEOUT)
+        target = await asyncio.to_thread(dlseg.probe, url)
+        plan = dlseg.plan(target)
+        if plan.mode == "parts":
+            log.info("direct download in %d parts (%s): %s", plan.conns, plan.reason, url[:90])
+            state["total"] = target.size
+            ok = await asyncio.wait_for(
+                asyncio.to_thread(dlseg.download_parts, url, path, target, plan.conns, state),
+                timeout=DL_TIMEOUT)
+            if not ok:
+                log.warning("part download failed, one stream instead: %s", url[:90])
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                state["got"] = 0
+                state["total"] = 0
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            await asyncio.wait_for(asyncio.to_thread(_download_to, url, path, state),
+                                   timeout=DL_TIMEOUT)
     except asyncio.TimeoutError:
         raise TimeoutError("download took too long")
     finally:
