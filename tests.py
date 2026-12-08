@@ -25,6 +25,7 @@ import oplog as OL  # noqa: E402
 import settings_store as SS  # noqa: E402
 import ffargs as FF  # noqa: E402
 import storage as ST  # noqa: E402
+import keyboards as KB  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -1029,6 +1030,21 @@ def t_ops_single_home():
     return "one writer, same objects"
 
 
+def t_keyboards_single_home():
+    """The static keyboards live in one module, the state-bound ones stayed with their state."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    layer = open(os.path.join(HERE, "keyboards.py"), encoding="utf-8").read()
+    for name in ("kb_main", "kb_video", "kb_playlist", "_btn"):
+        assert ("def %s(" % name) not in src, "%s is still defined in bot.py" % name
+        assert ("def %s(" % name) in layer, "%s is missing from keyboards.py" % name
+    for name in ("kb_quals", "kb_fm_home", "kb_yt", "kb_set"):
+        assert ("def %s(" % name) in src, "%s should have stayed with its state" % name
+    assert B.kb_main is KB.kb_main and B._btn is KB._btn, "a copy, not the same object"
+    kb = B.kb_main()
+    assert kb.inline_keyboard, "the main menu built no buttons"
+    return "%d builders moved, %d stayed" % (len([n for n in dir(KB) if n.startswith("kb_")]), 5)
+
+
 def t_storage_single_home():
     """Paths and backup live in one module now, and the numbers still come out."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
@@ -1621,6 +1637,7 @@ def main():
     check("settings: one store for the files", t_settings_single_home)
     check("media: one home for ffmpeg recipes", t_ffargs_single_home)
     check("storage: one home for paths and backup", t_storage_single_home)
+    check("ui: one home for the keyboards", t_keyboards_single_home)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)
     check("qr: generate", t_qr)
