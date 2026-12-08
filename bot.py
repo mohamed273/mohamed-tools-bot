@@ -32,6 +32,7 @@ except Exception:  # noqa: BLE001
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import site_registry as SITES      # one small file per site, in sites/
+from imgkit import _pil, img_compress, make_collage  # noqa: E402
 
 from fmt import (ar as _ar, human as _human, num as _num, fmt_num as _fmt_num,
                  rate as _fmt, esc as _esc, cut as _cut)   # one home each
@@ -2318,41 +2319,6 @@ async def show_menu(update, ctx, which):
 # --------------------------------------------------------------------------
 FONT_URL = ("https://github.com/google/fonts/raw/main/ofl/notonaskharabic/"
             "NotoNaskhArabic%5Bwght%5D.ttf")
-
-
-def _pil():
-    if Image is None:
-        raise RuntimeError("Pillow is not installed")
-    return Image
-
-
-def img_compress(path, out, max_side=1600, quality=72):
-    Image = _pil()
-    img = Image.open(path).convert("RGB")
-    w, h = img.size
-    if max(w, h) > max_side:
-        scale = max_side / float(max(w, h))
-        img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
-    img.save(out, "JPEG", quality=quality, optimize=True)
-    return out
-
-
-def make_collage(paths, out, cell=760):
-    Image = _pil()
-    import math
-
-    n = len(paths)
-    cols = int(math.ceil(math.sqrt(n)))
-    rows = int(math.ceil(n / float(cols)))
-    canvas = Image.new("RGB", (cols * cell, rows * cell), (255, 255, 255))
-    for i, p in enumerate(paths):
-        img = Image.open(p).convert("RGB")
-        img.thumbnail((cell, cell), Image.LANCZOS)
-        x = (i % cols) * cell + (cell - img.width) // 2
-        y = (i // cols) * cell + (cell - img.height) // 2
-        canvas.paste(img, (x, y))
-    canvas.save(out, "JPEG", quality=88)
-    return out
 
 
 def _ensure_font():
