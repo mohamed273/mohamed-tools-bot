@@ -682,9 +682,11 @@ def _ydl_cookies():
 # --------------------------------------------------------------------------
 CK_FILE = os.path.join(WORK, "cookies.txt")
 CK_MAX = 2 * 1024 * 1024
-CK_SITES = {"reddit": ("reddit.com", "ريديت"), "facebook": ("facebook.com", "فيسبوك")}
+CK_SITES = {"reddit": ("reddit.com", "ريديت"), "facebook": ("facebook.com", "فيسبوك"),
+            "youtube": ("youtube.com", "يوتيوب")}
 CK_TEST = {"reddit": "https://www.reddit.com/r/videos/comments/6rrwyj/that_small_heart_attack/",
-           "facebook": "https://www.facebook.com/radiokicksfm/videos/3676516585958356/"}
+           "facebook": "https://www.facebook.com/radiokicksfm/videos/3676516585958356/",
+           "youtube": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}
 LASTLINK = os.path.join(WORK, "lastlink.json")
 _SEC = {}
 _SEC_LOCK = threading.Lock()
@@ -910,6 +912,8 @@ def _last_link_set(uid, site_key, url):
 
 def ck_site_key(url):
     host = _host_of(url)
+    if "youtu.be" in host or "youtube.com" in host:
+        return "youtube"
     for key, (dom, _n) in CK_SITES.items():
         if dom in host:
             return key
@@ -1448,7 +1452,9 @@ def page_media(url):
 # link cascade: try everything, remember per host what worked, never hang
 # --------------------------------------------------------------------------
 LINK_MEMO = os.path.join(WORK, "link_memo.json")
-CASCADE_BUDGET = 150
+CASCADE_BUDGET = 28
+RESOLVE_HARD = 30          # the whole resolve can never run longer than this
+RETRY_BUDGET = 12          # the one extra attempt before we answer
 TRIED_AR = {"ytdlp": "الأداة", "bbc": "واجهة بي بي سي", "pattern": "وسوم الصفحة",
             "iframe": "الإطار", "generic": "البحث في الصفحة", "direct": "تحميل مباشر"}
 
@@ -1530,6 +1536,115 @@ async def gallery_resolve(url, timeout=45):
     return urls[:GALLERY_MAX], time.time() - t0
 
 
+async def _probe_generic(url):
+    """yt-dlp's generic extractor: a different path from the site extractor that just failed."""
+    try:
+        rc, out, killed = await run_ydl(
+            ["-J", "--skip-download", "--force-generic-extractor", url], YDL_PROBE_TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        log.info("generic probe failed %s :: %s", url[:70], str(e)[:120])
+        return None
+    if killed:
+        return None
+    for line in reversed((out or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
+async def retry_pass(url, site):
+    """The one extra attempt before we tell him it did not work: other tools, other paths."""
+    deadline = time.time() + RETRY_BUDGET
+
+    async def generic():
+        info = await _probe_generic(url)
+        if not info:
+            return None
+        return ({"url": url, "title": info.get("title") or "",
+                 "dur": float(info.get("duration") or 0), "site": site,
+                 "size": int(info.get("filesize") or info.get("filesize_approx") or 0),
+                 "fmts": _slim_formats(info)}, "generic")
+
+    async def wide():
+        page = await asyncio.to_thread(_get_text, url, 15)
+        if not page:
+            return None
+        for u in _media_candidates(page, url)[:6]:
+            if time.time() > deadline:
+                return None
+            if _plain_ok(u) and _media_ok(u):
+                return ({"url": u, "direct": u, "title": "", "dur": 0, "site": site,
+                         "fmts": []}, "wide")
+        return None
+
+    tasks = [asyncio.create_task(generic()), asyncio.create_task(wide())]
+    try:
+        while tasks:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            done, _pending = await asyncio.wait(tasks, timeout=left,
+                                                return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            for t in done:
+                tasks.remove(t)
+                try:
+                    got = t.result()
+                except Exception:  # noqa: BLE001
+                    got = None
+                if got:
+                    for p in tasks:
+                        p.cancel()
+                    return got
+    finally:
+        for t in tasks:
+            t.cancel()
+    # last: gallery-dl with a longer window than the main cascade gives it
+    try:
+        urls, _secs = await gallery_resolve(url, timeout=10)
+    except Exception:  # noqa: BLE001
+        urls = []
+    images = [u for u in urls if _is_image(u)]
+    videos = [u for u in urls if not _is_image(u)]
+    if images and not videos:
+        return ({"url": images[0], "title": "", "dur": 0, "site": site, "fmts": [],
+                 "gallery": images}, "gallery")
+    if urls:
+        u = (videos or urls)[0]
+        if _plain_ok(u) and _media_ok(u):
+            return ({"url": u, "direct": u, "title": "", "dur": 0, "site": site,
+                     "fmts": []}, "gallery")
+    return None, ""
+
+
+def _fail_line(url):
+    """The one line he sees when every route failed. Always ends with a next step."""
+    line = ("مش عارف أنزّل اللينك ده من السيرفر 🙏\n"
+            "نزّله من تليفونك وابعتهولي الملف وأنا أظبطه وأبعتهولك.")
+    if ck_site_key(url):
+        line += "\nولو عندك جلسة محفوظة: «⚙️ الإعدادات» ← «🔑 دخول المواقع»."
+    return line
+
+
+async def _progress(status, t0):
+    """Keep the status line moving so he can see it is working, not hung."""
+    steps = ("بفتح اللينك... 🔗", "بجرّب طريقة تانية... 🔄", "لسه بحاول... ⏳")
+    i = 0
+    try:
+        while True:
+            await asyncio.sleep(5)
+            el = int(time.time() - t0)
+            i = min(i + 1, len(steps) - 1)
+            await edit_status(status, "%s (%s ث)" % (steps[i], _ar(el)))
+    except asyncio.CancelledError:
+        raise
+
+
 async def resolve_media(url, site, status=None):
     """The unattended cascade. Returns (link_dict, how, tried, raw_output)."""
     host = _host_of(url)
@@ -1604,8 +1719,6 @@ async def resolve_media(url, site, status=None):
                            "dur": float(info.get("duration") or 0)})
         return pack(info, url), "ytdlp", tried, raw
 
-    if status is not None:
-        await edit_status(status, "بجرّب طريقة تانية... 🔄")
 
     # 2) what the page said about itself
     found, secs = await t_page
@@ -1728,27 +1841,33 @@ async def handle_link(update, ctx, url):
                 "dur": info["dur"], "site": info["site"], "size": info.get("size") or 0,
                 "fmts": []}
     else:
-        info, how, tried, raw = await resolve_media(url, site, status)
+        t0 = time.time()
+        tick = asyncio.create_task(_progress(status, t0))
+        try:
+            info, how, tried, raw = await asyncio.wait_for(
+                resolve_media(url, site, status), RESOLVE_HARD)
+        except asyncio.TimeoutError:
+            log.warning("link resolve hit the %ss ceiling on %s", RESOLVE_HARD, url)
+            info, how, tried, raw = None, "", [], "timeout"
+        finally:
+            tick.cancel()
         if not info:
             log.warning("link cascade failed %s :: tried=%s :: %s", url,
                         ",".join(n for n, _ in tried), (raw or "")[-400:])
-            reason = ydl_reason(raw, "error", site)
-            if tried:
-                seen, fastest = set(), []
-                for n, t in sorted(tried, key=lambda x: x[1]):
-                    if n in seen:
-                        continue
-                    seen.add(n)
-                    fastest.append("%s %.1f ث" % (n, t))
-                reason += "\nجرّبت: %s." % "، ".join(fastest[:3])
-            ck_key = ck_site_key(url)
-            if ck_key:
+            try:
+                info, how = await asyncio.wait_for(retry_pass(url, site), RETRY_BUDGET + 5)
+            except asyncio.TimeoutError:
+                info, how = None, ""
+            if info:
+                log.info("link rescued on the extra attempt: %s", url)
+        if not info:
+            key = ck_site_key(url)
+            if key:
                 try:
-                    await asyncio.to_thread(_last_link_set, update.effective_user.id, ck_key, url)
+                    await asyncio.to_thread(_last_link_set, update.effective_user.id, key, url)
                 except Exception:  # noqa: BLE001
                     pass
-                reason += "\n\nلو عندك جلسة محفوظة: «⚙️ الإعدادات» ← «🔑 دخول المواقع» ← «✅ اختبر»."
-            await edit_status(status, "مش قادر أفتح اللينك ده.\n" + reason)
+            await edit_status(status, _fail_line(url))
             return
 
     ctx.user_data["link"] = info
@@ -6008,18 +6127,18 @@ def ck_text(uid):
             time.strftime("%d/%m %H:%M", time.localtime(st["when"])))
     else:
         state = "❌ مفيش جلسة محفوظة"
-    r = "✅" if st["sites"].get("reddit") else "❌"
-    f = "✅" if st["sites"].get("facebook") else "❌"
+    marks = " · ".join("%s: %s" % (name, "✅" if st["sites"].get(key) else "❌")
+                       for key, (_dom, name) in CK_SITES.items())
     return "\n".join([
         "🔑 دخول المواقع", "",
-        "ريديت وفيسبوك بيدّوا المحتوى للمسجلين بس. لو دخّلت جلسة حسابك مرة واحدة، "
+        "يوتيوب وريديت وفيسبوك بيسألوا السيرفر مين بيحمّل. لو دخّلت جلسة حسابك مرة واحدة، "
         "التنزيل منهم هيشتغل من هنا عادي، والملف بيفضل بعد الريستارت والريدبلوي.", "",
         state,
-        "ريديت: %s · فيسبوك: %s" % (r, f), "",
+        marks, "",
         "الخطوات (من التليفون):",
         "١. نزّل Firefox وضيف إضافة Get cookies.txt LOCALLY.",
-        "٢. سجّل دخول على reddit.com و facebook.com في نفس المتصفح.",
-        "٣. من الإضافة اعمل Export للموقعين، وطلع ملف cookies.txt.",
+        "٢. سجّل دخول على المواقع اللي محتاجها في نفس المتصفح.",
+        "٣. من الإضافة اعمل Export، وطلع ملف cookies.txt.",
         "٤. دوس «🔗 لينك التحميل» تحت والصق المحتوى، أو ابعت الملف هنا كملف.",
         "بعدها دوس «✅ اختبر».",
     ])
@@ -6055,10 +6174,11 @@ async def ck_selftest(update, ctx):
         await msg.reply_text("مفيش جلسة محفوظة لسه. دوس «🔗 لينك التحميل» الأول، "
                              "أو ابعت ملف cookies.txt هنا.", reply_markup=kb_ck())
         return
-    status = await msg.reply_text("بختبر الجلسة على ريديت وفيسبوك... ⏳ (ممكن تاخد نص دقيقة)")
+    names = " و".join(n for _d, n in CK_SITES.values())
+    status = await msg.reply_text("بختبر الجلسة على %s... ⏳ (ممكن تاخد نص دقيقة)" % names)
     last = await asyncio.to_thread(_last_link, uid)
     out = []
-    for key in ("reddit", "facebook"):
+    for key in CK_SITES:
         url = last.get(key) or CK_TEST[key]
         name = CK_SITES[key][1]
         t0 = time.time()
