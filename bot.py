@@ -602,9 +602,20 @@ def _ydl_env():
     env["PYTHONUNBUFFERED"] = "1"
     if _yt_js_on():
         env["PATH"] = os.path.dirname(_deno_path()) + os.pathsep + env.get("PATH", "")
-    if _ydl_state.get("how") == "updated" and os.path.isdir(PYLIBS):
-        env["PYTHONPATH"] = PYLIBS + (
-            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    # HOME now points at WORK, which hides a per-user install (pip --user, a venv
+    # without --system-site-packages): keep the interpreter's own site dirs on the
+    # path, so `python -m gallery_dl` and `-m yt_dlp` can still be found.
+    keep = [PYLIBS] if _ydl_state.get("how") == "updated" else []
+    try:
+        import site as _site
+
+        keep.append(_site.getusersitepackages())
+    except Exception:  # noqa: BLE001
+        pass
+    for path in keep:
+        if path and os.path.isdir(path) and path not in (env.get("PYTHONPATH") or ""):
+            env["PYTHONPATH"] = path + (
+                os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return env
 
 
