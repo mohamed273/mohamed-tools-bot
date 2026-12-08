@@ -7,6 +7,7 @@ A tiny HTTP server on $PORT exists only for the Render health check / uptime pin
 """
 import asyncio
 import glob
+import html as html_lib
 import json
 import logging
 import os
@@ -1096,6 +1097,64 @@ def _offer_text(title, site, dur, size):
     return "\n".join(bits)
 
 
+BBC_API = ("https://open.live.bbc.co.uk/mediaselector/6/select/version/2.0/"
+           "mediaset/pc/vpid/%s/format/json")
+MEDIA_PATS = (
+    r'"(?:contentUrl|videoUrl|mediaUrl|playlistUrl)":"(https?://[^"]+?\.(?:mp4|m3u8)[^"]*)"',
+    r'<meta[^>]+property="og:video(?::url|:secure_url)?"[^>]+content="([^"]+)"',
+    r'<meta[^>]+name="twitter:player:stream"[^>]+content="([^"]+)"',
+)
+
+
+def _bbc_media(vpid):
+    """BBC's own media selector: the playlist behind a /watch/ or /av-embeds/ page."""
+    try:
+        data = _http_json(BBC_API % vpid, timeout=20)
+    except Exception as e:  # noqa: BLE001
+        log.warning("bbc mediaselector failed: %s", e)
+        return ""
+    best = None
+    for m in data.get("media") or []:
+        if (m.get("kind") or "") != "video":
+            continue
+        for c in m.get("connection") or []:
+            href = c.get("href") or ""
+            if href.startswith("https://"):
+                score = int(m.get("bitrate") or 0)
+                if best is None or score > best[0]:
+                    best = (score, href)
+    return best[1] if best else ""
+
+
+def page_media(url):
+    """Last resort for ordinary pages: read the html and find the video behind it."""
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                               "Accept-Language": "ar,en;q=0.8"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        page = resp.read(2000000).decode("utf-8", "replace")
+    title = ""
+    m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
+    if m:
+        title = html_lib.unescape(m.group(1)).strip()[:120]
+    dur = 0
+    m = re.search(r'"duration"\s*:\s*"?PT(?:(\d+)M)?(?:(\d+)S)?"?', page)
+    if m:
+        dur = int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
+    m = re.search(r'"versionId":"(p[0-9a-z]{6,})"', page)
+    if m:
+        href = _bbc_media(m.group(1))
+        if href:
+            return {"media": href, "title": title, "dur": dur}
+    for pat in MEDIA_PATS:
+        for mm in re.finditer(pat, page):
+            href = html_lib.unescape(mm.group(1))
+            if href.startswith("http"):
+                return {"media": href, "title": title, "dur": dur}
+    return None
+
+
 async def handle_link(update, ctx, url):
     msg = update.effective_message
     site = site_name(url)
@@ -1122,6 +1181,21 @@ async def handle_link(update, ctx, url):
     info, state, raw = await ydl_probe(url)
     if state != "ok":
         log.warning("link probe failed %s :: %s", url, (raw or "")[-500:])
+        fb = None
+        try:
+            fb = await asyncio.to_thread(page_media, url)
+        except Exception as e:  # noqa: BLE001
+            log.warning("page media fallback failed for %s :: %s", url, str(e)[:200])
+        if fb and fb.get("media"):
+            log.info("page fallback ok site=%s media=%s", site, fb["media"][:120])
+            ctx.user_data["link"] = {"url": fb["media"], "title": fb.get("title") or "",
+                                     "dur": float(fb.get("dur") or 0), "site": site}
+            text = _offer_text(fb.get("title") or "", site, float(fb.get("dur") or 0), 0)
+            try:
+                await status.edit_text(text, reply_markup=kb_link())
+            except Exception:  # noqa: BLE001
+                await msg.reply_text(text, reply_markup=kb_link())
+            return
         reason = ydl_reason(raw, state, site)
         ck_key = ck_site_key(url)
         if ck_key:
