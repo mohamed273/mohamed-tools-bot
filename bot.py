@@ -6695,12 +6695,54 @@ def _price_line(it):
     return " · ".join(bits)
 
 
+def _esc(t):
+    return html_lib.escape(str(t or ""), quote=False)
+
+
+def _cut(text, n):
+    """Shorten on a word boundary so a line never ends mid-word."""
+    text = (text or "").strip()
+    if len(text) <= n:
+        return text
+    cut = text[:n]
+    if " " in cut[int(n * 0.6):]:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip(" ،-·") + "…"
+
+
+def _deal_block(n, it):
+    """One offer, two lines: money facts first, then the short title and the source."""
+    price, old = it.get("price"), it.get("old") or 0
+    title_txt = (it.get("title") or "").strip()
+    code = it.get("code") or ""
+    money = []
+    if price:
+        money.append("%s ج" % _fmt_num(price))
+    if old and old > (price or 0):
+        money.append("بدل %s" % _fmt_num(old))
+    if it.get("disc"):
+        money.append("خصم %d%%" % it["disc"])
+    if code and code not in title_txt:        # never say the code twice
+        money.append("كود " + code)
+    num = _ar(n) + "."
+    src = _esc(_cut((it.get("src") or ""), 20))
+    title = _esc(_cut(title_txt, 60 if src else 78))
+    url = it.get("url") or ""
+    link = '<a href="%s">%s</a>' % (html_lib.escape(url, quote=True), title) if url else title
+    if money:
+        first = _esc(num + " " + " · ".join(money))
+        if title:
+            return [first, link + (" · " + src if src else "")]
+        return [first, src] if src else [first]
+    return [_esc(num + " ") + link + (" · " + src if src else "")]
+
+
 def deal_page(hours=24, kind="offer", page=0, size=None):
-    """One screen of the digest: header, numbered items, page size from settings."""
+    """One screen of the digest: a short header, then 3-5 offers with a blank line each."""
     items = deal_items(hours, kind)
     if not items:
         return "", 0, 0
-    size = max(4, int(size or 8))
+    size = max(3, min(5, int(size or 4)))
     total_found = len(items)
     srcs = len({i.get("src") for i in items})
     items = items[:size * 8]
@@ -6708,26 +6750,24 @@ def deal_page(hours=24, kind="offer", page=0, size=None):
     page = max(0, min(int(page or 0), pages - 1))
     chunk = items[page * size:(page + 1) * size]
     if kind == "deen":
-        head = "🕌 %s منشور من %s مصدر" % (_ar(total_found), _ar(srcs))
+        head = "🕌 %s منشور · %s مصدر" % (_ar(total_found), _ar(srcs))
     else:
-        head = "🛒 %s عرض من %s مصدر" % (_ar(total_found), _ar(srcs))
-    if total_found > len(items):
-        head += " (بوريك أحدث %s)" % _ar(len(items))
+        head = "🛒 %s عرض · %s مصدر" % (_ar(total_found), _ar(srcs))
+    sub = []
     if pages > 1:
-        head += " · صفحة %s من %s" % (_ar(page + 1), _ar(pages))
-    lines = [head, ""]
+        sub.append("صفحة %s من %s" % (_ar(page + 1), _ar(pages)))
+    if total_found > len(items):
+        sub.append("بوريك أحدث %s" % _ar(len(items)))
+    if sub:
+        head += "\n" + " · ".join(sub)
+    blocks = []
     for n, it in enumerate(chunk, start=page * size + 1):
         if kind == "deen":
-            lines.append("• %s — %s" % (it["title"], (it.get("src") or "")[:26]))
-            continue
-        lines.append("%s. %s" % (_ar(n), it["title"]))
-        pl = _price_line(it)
-        if pl:
-            lines.append(pl)
-        if it.get("url"):
-            lines.append(it["url"])
-        lines.append("")
-    return "\n".join(lines).strip(), pages, page
+            blocks.append("• %s — %s" % (_esc(_cut(it["title"], 95)),
+                                          _esc(_cut(it.get("src") or "", 26))))
+        else:
+            blocks.append("\n".join(_deal_block(n, it)))
+    return head + "\n\n" + "\n\n".join(blocks), pages, page
 
 
 def deal_digest(hours=24, kind="offer", size=None):
@@ -6745,9 +6785,9 @@ def kb_digest(kind="offer", page=0, pages=1):
     rows = []
     nav = []
     if page > 0:
-        nav.append(_btn("⬅️ اللي قبل", "deals:pg:%s:%d" % (kind, page - 1)))
+        nav.append(_btn("⬅️ صفحة %s" % _ar(page), "deals:pg:%s:%d" % (kind, page - 1)))
     if page + 1 < pages:
-        nav.append(_btn("المزيد ➡️", "deals:pg:%s:%d" % (kind, page + 1)))
+        nav.append(_btn("صفحة %s ➡️" % _ar(page + 2), "deals:pg:%s:%d" % (kind, page + 1)))
     if nav:
         rows.append(nav)
     base = kb_deals() if kind == "offer" else kb_deen()
@@ -7045,11 +7085,11 @@ async def show_digest(update, ctx, kind="offer", page=0):
     kb = kb_digest(kind, page, pages)
     if update.callback_query is not None:
         try:
-            await msg.edit_text(text, reply_markup=kb)
+            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
             return
         except Exception as e:  # noqa: BLE001
             log.warning("digest edit failed: %s", e)
-    await msg.reply_text(text, reply_markup=kb)
+    await msg.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 
 async def do_deals(update, ctx):
@@ -7194,10 +7234,16 @@ async def deals_tick(app):
     if not offers and not deen:
         return
     digest = "\n\n".join(x for x in (offers, deen) if x)
+    if len(digest) > 3900:                       # cut between offers, never inside a tag
+        digest = digest[:3900].rsplit("\n\n", 1)[0]
     try:
-        await app.bot.send_message(st["owner"], digest[:4000])
+        await app.bot.send_message(st["owner"], digest, parse_mode="HTML")
     except Exception as e:  # noqa: BLE001
-        log.warning("deal digest send failed: %s", e)
+        log.warning("deal digest html send failed, plain retry: %s", str(e)[:160])
+        try:
+            await app.bot.send_message(st["owner"], re.sub(r"<[^>]+>", "", digest))
+        except Exception as e2:  # noqa: BLE001
+            log.warning("deal digest send failed: %s", e2)
 
 
 async def deals_loop(app):
