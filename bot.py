@@ -1182,8 +1182,8 @@ def _first_error(raw):
 def _http_json(url, timeout=25):
     import urllib.request
 
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with http_fetch(url, timeout=timeout,
+                    headers={"Accept": "application/json"}, limit=8 * 1024 * 1024) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
@@ -1446,7 +1446,7 @@ def _peer_problem(resp):
     return BLOCK_MSG if _ip_blocked(peer) else ""
 
 
-def open_url(url, timeout=20, headers=None, method=None):
+def open_url(url, timeout=20, headers=None, method=None, data=None):
     """Open a user-supplied URL: scheme and address checked, redirects re-checked one by one."""
     hdrs = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
     hdrs.update(headers or {})
@@ -1455,7 +1455,7 @@ def open_url(url, timeout=20, headers=None, method=None):
         why = url_problem(url)
         if why:
             raise ValueError(why)
-        req = urllib.request.Request(url, headers=hdrs, method=method)
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
             resp = _OPENER.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -1472,12 +1472,66 @@ def open_url(url, timeout=20, headers=None, method=None):
         return resp
 
 
+class HttpResponse:
+    """What http_fetch hands back: a response whose reads can never exceed the cap."""
+
+    def __init__(self, resp, limit, url):
+        self._resp = resp
+        self._left = int(limit)
+        self.url = url
+        self.headers = resp.headers
+        self.status = getattr(resp, "status", None) or getattr(resp, "code", None)
+
+    def read(self, n=None):
+        want = self._left if n is None else min(int(n), self._left)
+        data = self._resp.read(max(0, want))
+        self._left -= len(data)
+        return data
+
+    def close(self):
+        try:
+            self._resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def http_fetch(target, timeout=20, headers=None, method=None, limit=URL_MAX_BYTES):
+    """The one way out of the bot. Every outbound fetch goes through here.
+
+    Owns the URL guard (scheme, private and link-local addresses, every redirect
+    hop), the per-attempt timeout, the size cap on reads, the headers, and the
+    errors: a blocked address raises ValueError with the Arabic reason, so the
+    caller can tell him what happened instead of guessing. A Request object is
+    accepted, so a call site keeps whatever headers it already builds.
+    """
+    data = None
+    if isinstance(target, urllib.request.Request):
+        url = target.full_url
+        hdrs = dict(target.header_items())
+        data = target.data                      # a POST keeps its body
+        method = target.get_method() or method
+    else:
+        url = str(target)
+        hdrs = {}
+    hdrs.update(headers or {})
+    resp = open_url(url, timeout=timeout, headers=hdrs, method=method, data=data)
+    return HttpResponse(resp, limit, url)
+
+
 def _get_text(url, referer="", timeout=20, limit=2000000):
     """Fetch a page as text, through the URL guard (scheme, address, every redirect hop)."""
     headers = {"Referer": referer} if referer else {}
+    cap = min(int(limit), URL_MAX_BYTES)          # no page may exceed the global ceiling
     try:
-        with open_url(url, timeout=timeout, headers=headers) as resp:
-            return resp.read(min(limit, URL_MAX_BYTES)).decode("utf-8", "replace")
+        with http_fetch(url, timeout=timeout, headers=headers, limit=cap) as resp:
+            return resp.read(cap).decode("utf-8", "replace")
     except ValueError:
         raise                           # blocked address: the caller must tell the user
     except Exception as e:  # noqa: BLE001
@@ -2688,7 +2742,7 @@ def _ensure_tessdata():
         url = (TESS_BEST if lang == "ara" else TESS_URL) % lang
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=60) as resp, open(dst + ".part", "wb") as fh:
+            with http_fetch(req, timeout=60) as resp, open(dst + ".part", "wb") as fh:
                 shutil.copyfileobj(resp, fh)
             os.replace(dst + ".part", dst)
             log.info("fetched %s traineddata (%s bytes)", lang, os.path.getsize(dst))
@@ -3128,7 +3182,7 @@ def _ensure_font():
     import urllib.request
 
     req = urllib.request.Request(FONT_URL, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as resp, open(p + ".part", "wb") as fh:
+    with http_fetch(req, timeout=60) as resp, open(p + ".part", "wb") as fh:
         shutil.copyfileobj(resp, fh)
     os.replace(p + ".part", p)
     log.info("font ready %s bytes", os.path.getsize(p))
@@ -3350,11 +3404,11 @@ def gen_image_flux(prompt, out, width=1024, height=1024):
         FLUX_BASE, data=body,
         headers={"Content-Type": "application/json", "User-Agent": UA},
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with http_fetch(req, timeout=60) as resp:
         event_id = json.loads(resp.read().decode()).get("event_id")
     if not event_id:
         raise RuntimeError("no event id")
-    with urllib.request.urlopen(FLUX_BASE + "/" + event_id, timeout=120) as resp:
+    with http_fetch(FLUX_BASE + "/" + event_id, timeout=120) as resp:
         raw = resp.read().decode("utf-8", "replace")
     if "event: error" in raw:
         raise RuntimeError("flux error")
@@ -3372,7 +3426,7 @@ def gen_image_flux(prompt, out, width=1024, height=1024):
         raise RuntimeError("no image url")
     raw_img = os.path.join(os.path.dirname(out), "flux_%d.webp" % int(time.time()))
     dl = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(dl, timeout=90) as resp, open(raw_img, "wb") as fh:
+    with http_fetch(dl, timeout=90) as resp, open(raw_img, "wb") as fh:
         shutil.copyfileobj(resp, fh)
     Image = _pil()
     with Image.open(raw_img) as im:
@@ -3393,7 +3447,7 @@ def gen_image_sana(prompt, out, width=1024, height=1024):
     url = POLL_URL % (urllib.parse.quote(prompt), int(width), int(height))
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=100) as resp, open(out, "wb") as fh:
+        with http_fetch(req, timeout=100) as resp, open(out, "wb") as fh:
             shutil.copyfileobj(resp, fh)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")[:400]
@@ -4365,7 +4419,7 @@ def xl_model_ops(instruction, headers, sample):
     req = urllib.request.Request(XL_TEXT_URL, data=body,
                                  headers={"Content-Type": "application/json", "User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with http_fetch(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         txt = e.read().decode("utf-8", "replace")[:300]
@@ -4980,7 +5034,7 @@ def _hf_upload(host, prefix, path):
         "https://%s%s/upload" % (host, prefix), data=body,
         headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary,
                  "User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=90) as resp:
+    with http_fetch(req, timeout=90) as resp:
         data = json.loads(resp.read().decode("utf-8", "replace"))
     if isinstance(data, list) and data:
         return data[0]
@@ -4992,11 +5046,11 @@ def _hf_call(host, prefix, api, payload, timeout=120):
         "https://%s%s/call/%s" % (host, prefix, api),
         data=json.dumps({"data": payload}).encode(),
         headers={"Content-Type": "application/json", "User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with http_fetch(req, timeout=60) as resp:
         event_id = json.loads(resp.read().decode()).get("event_id")
     if not event_id:
         raise RuntimeError("no event id")
-    with urllib.request.urlopen("https://%s%s/call/%s/%s" % (host, prefix, api, event_id),
+    with http_fetch("https://%s%s/call/%s/%s" % (host, prefix, api, event_id),
                                 timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", "replace")
     if "event: error" in raw:
@@ -5038,7 +5092,7 @@ def prompt_from_caption(caption):
     req = urllib.request.Request(XL_TEXT_URL, data=body,
                                  headers={"Content-Type": "application/json", "User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=70) as resp:
+        with http_fetch(req, timeout=70) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         content = data["choices"][0]["message"]["content"].strip()
         if content.startswith("```"):
@@ -5324,7 +5378,7 @@ def ai_ask(system, user, timeout=70):
                                  headers={"Content-Type": "application/json",
                                           "User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with http_fetch(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         txt = e.read().decode("utf-8", "replace")[:300]
@@ -5741,7 +5795,7 @@ def hf_token_ok():
                                  headers={"Authorization": "Bearer " + HF_TOKEN,
                                           "User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=25) as r:
+        with http_fetch(req, timeout=25) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
         return bool(data.get("name") or data.get("id"))
     except urllib.error.HTTPError as e:
@@ -5765,7 +5819,7 @@ def hf_video(prompt, out, seconds=2.0, height=704, width=512, timeout=420):
     req = urllib.request.Request(HF_T2V_BASE + "/gradio_api/call/" + HF_T2V_FN,
                                  data=json.dumps({"data": data}).encode(), headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with http_fetch(req, timeout=60) as r:
             event_id = json.loads(r.read().decode())["event_id"]
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")[:300]
@@ -5780,7 +5834,7 @@ def hf_video(prompt, out, seconds=2.0, height=704, width=512, timeout=420):
 
     url = None
     try:
-        with urllib.request.urlopen(HF_T2V_BASE + "/gradio_api/call/%s/%s"
+        with http_fetch(HF_T2V_BASE + "/gradio_api/call/%s/%s"
                                     % (HF_T2V_FN, event_id), timeout=timeout) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
@@ -5807,7 +5861,7 @@ def hf_video(prompt, out, seconds=2.0, height=704, width=512, timeout=420):
     if not url:
         raise RuntimeError("no video")
     try:
-        with urllib.request.urlopen(url, timeout=180) as r:
+        with http_fetch(url, timeout=180) as r:
             blob = r.read()
     except Exception as e:  # noqa: BLE001
         raise RuntimeError("download %s" % e)

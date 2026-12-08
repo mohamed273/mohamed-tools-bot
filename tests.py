@@ -1019,6 +1019,45 @@ def t_helpers_single_and_same():
     return "one _num, one _esc, sheet stats clean"
 
 
+def t_http_layer_single():
+    """One way out: no raw urlopen left, the guard applies, and reads stay under the cap."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    assert "urllib.request.urlopen(" not in src, "a call site still bypasses the HTTP layer"
+    assert "def http_fetch(" in src, "the HTTP layer is missing"
+    try:
+        B.http_fetch("http://127.0.0.1:9/x", timeout=2)
+    except ValueError as exc:
+        assert str(exc).strip(), "blocked without a reason"
+    else:
+        raise AssertionError("a loopback address went through the layer")
+
+    import http.server
+
+    blob = b"y" * 5000
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = B.PRIVATE_NETS
+    try:
+        B.PRIVATE_NETS = _loopback_allowed()
+        with B.http_fetch("http://127.0.0.1:%d/x" % port, timeout=10, limit=100) as resp:
+            got = resp.read()
+        assert len(got) == 100, "cap let %d bytes through" % len(got)
+    finally:
+        B.PRIVATE_NETS = saved
+        srv.shutdown()
+    return "no raw urlopen, guard applies, reads capped"
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1511,6 +1550,7 @@ def main():
     check("resources: warn once", t_res_warns_once)
     check("resources: message + next step", t_res_message_has_next_step)
     check("helpers: one parser, one escaper", t_helpers_single_and_same)
+    check("http: one way out", t_http_layer_single)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)

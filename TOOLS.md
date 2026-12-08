@@ -1,12 +1,12 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-08 18:12.
+اتولّد من `python3 tests.py --online` في 2026-12-08 18:14.
 
-## شغال (67)
+## شغال (68)
 
 | الأداة | الدليل |
 | --- | --- |
-| jobs: quality button binding | lnk:2cbc03:q720, legacy kept (0.0s) |
+| jobs: quality button binding | lnk:a7e36e:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
 | ops: log + stats | 25 kinds, 400 rows logged (0.2s) |
@@ -17,11 +17,11 @@
 | tools: media ops | 9/9 media tools (0.3s) |
 | tools: image ops | collage 33468 B, compress 13813 B (0.0s) |
 | tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.1s) |
-| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.4s) |
-| tools: tts | 25776 B, 4.3s arabic speech (0.8s) |
+| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.3s) |
+| tools: tts | 25776 B, 4.3s arabic speech (0.7s) |
 | tools: translate | 'صباح الخير يا صديقي' (0.0s) |
 | tools: ai text | 2 + 2 = 4. (0.2s) |
-| tools: ai image | (768, 768), 48237 B (8.4s) |
+| tools: ai image | (768, 768), 48237 B (0.7s) |
 | menu suite (selftest) | OK (0.3s) |
 | sheets: create + list | 1 workbook(s) (0.0s) |
 | sheets: save + reopen | 3 data rows back from disk (0.0s) |
@@ -44,9 +44,9 @@
 | guard: public sites still allowed | public http/https still allowed (0.0s) |
 | guard: link message | اللينك ده بيوصّل لعنوان جوّه السيرفر نفسه، ومش هينفع أفتحه م (0.0s) |
 | guard: download lane | download lane refused before writing (0.0s) |
-| guard: redirect hop | redirect to 169.254.169.254 refused (0.0s) |
+| guard: redirect hop | redirect to 169.254.169.254 refused (0.5s) |
 | guard: response size cap | 3145728 bytes, capped at 3145728 (0.5s) |
-| guard: normal page fetch | bbc arabic: 594428 chars (0.0s) |
+| guard: normal page fetch | bbc arabic: 594430 chars (0.0s) |
 | files: one list of what he keeps | 6 files, kinds ['archive', 'dl', 'sheet'] (0.0s) |
 | files: rename + delete | renamed, refused empty + duplicate, deleted once (0.0s) |
 | files: delete a sheet | sheet folder removed (0.0s) |
@@ -59,20 +59,21 @@
 | sites: registry files valid | 15 sites, 6 host cases (0.0s) |
 | sites: bad file skipped | five bad files refused, a good one accepted (0.0s) |
 | sites: lanes + flags honoured | archive: ytdlp only; site flags reach yt-dlp (0.0s) |
-| sites: new site through registry | أرشيف الإنترنت via ytdlp (lanes tried: ['محفوظ']) (0.5s) |
+| sites: new site through registry | أرشيف الإنترنت via ytdlp (lanes tried: ['محفوظ']) (0.6s) |
 | deen: section fully removed | routes, buttons and the classifier kind are gone; offers still classif (0.0s) |
 | sites: samples match the registry | 9 samples, all in the registry (0.0s) |
-| sites: samples still resolve | 8 samples resolved, cookies-only ones skipped (15.7s) |
+| sites: samples still resolve | 8 samples resolved, cookies-only ones skipped (16.5s) |
 | cache: one entry per link | one entry per link, old host rows dropped (0.0s) |
 | cache: ttl, cap, clear | ttl drops old rows, cap keeps 200, clear empties it (0.0s) |
 | cache: shown and clearable | stats line + a confirm-guarded clear button (0.0s) |
-| resources: numbers in stats | ram 172 MB of 256, bot folder 16 MB (0.0s) |
+| resources: numbers in stats | ram 169 MB of 256, bot folder 16 MB (0.0s) |
 | resources: warn once | one per crossing, re-armed after it drops (0.0s) |
 | resources: message + next step | one message, with the files screen as the next step (0.0s) |
 | helpers: one parser, one escaper | one _num, one _esc, sheet stats clean (0.0s) |
+| http: one way out | no raw urlopen, guard applies, reads capped (0.5s) |
 | lane: yt-dlp | title: Video by instagram (2.0s) |
-| lane: page | 1 route(s) (0.2s) |
-| lane: gallery-dl | 10 image(s) in 0.4s (0.4s) |
+| lane: page | 1 route(s) (0.3s) |
+| lane: gallery-dl | 10 image(s) in 0.5s (0.5s) |
 
 ## مش متجرب (8)
 
