@@ -1,0 +1,13 @@
+{
+  "id": "archive",
+  "name": "أرشيف الإنترنت",
+  "hosts": [
+    "archive.org"
+  ],
+  "lanes": [
+    "ytdlp"
+  ],
+  "cookies": "no",
+  "note": "أفلام ومقاطع مفتوحة، بتنزل من الأداة على طول",
+  "verified": "2026-12-08"
+}

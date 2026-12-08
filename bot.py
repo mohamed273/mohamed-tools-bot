@@ -31,6 +31,8 @@ except Exception:  # noqa: BLE001
     Image = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import site_registry as SITES      # one small file per site, in sites/
+
 # --------------------------------------------------------------------------
 # boot diagnostics: printed before any third-party import can fail
 # --------------------------------------------------------------------------
@@ -584,6 +586,13 @@ LINK_OK = ("يوتيوب، إنستجرام، بينترست، إكس (تويت�
 
 
 def site_name(url):
+    """The Arabic name for a link's site: sites/<id>.json first, then the old table."""
+    try:
+        known = SITES.name_for(url)
+        if known:
+            return known
+    except Exception as e:  # noqa: BLE001
+        log.warning("site registry lookup failed: %s", str(e)[:120])
     host = ""
     try:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
@@ -1099,12 +1108,17 @@ def _is_youtube(url):
 
 
 def _ydl_site_args(url):
-    """Per-site flags this host needs. YouTube's default client wants a JS runtime we do not ship."""
+    """Per-site flags this host needs: whatever sites/<id>.json says, plus YouTube's client."""
+    try:
+        args = SITES.ydl_args_for(url)
+    except Exception as e:  # noqa: BLE001
+        log.warning("site registry args failed: %s", str(e)[:120])
+        args = []
     if _is_youtube(url):
         if _yt_js_on():
-            return ["--extractor-args", "youtube:player_client=default,android"]
-        return ["--extractor-args", "youtube:player_client=android"]
-    return []
+            return args + ["--extractor-args", "youtube:player_client=default,android"]
+        return args + ["--extractor-args", "youtube:player_client=android"]
+    return args
 
 
 def _ydl_format(url, want, q=""):
@@ -1914,9 +1928,20 @@ async def resolve_media(url, site, status=None):
             return pack(None, media, True), "gallery+direct"
         return None
 
-    lanes = {asyncio.create_task(lane_ydl()): "yt-dlp",
-             asyncio.create_task(lane_page()): "الصفحة",
-             asyncio.create_task(lane_gallery()): "gallery-dl"}
+    try:
+        wanted = SITES.lanes_for(url)
+    except Exception as e:  # noqa: BLE001
+        log.warning("site registry lanes failed: %s", str(e)[:120])
+        wanted = None
+    lanes = {}
+    if not wanted or "ytdlp" in wanted:
+        lanes[asyncio.create_task(lane_ydl())] = "yt-dlp"
+    if not wanted or "page" in wanted:
+        lanes[asyncio.create_task(lane_page())] = "الصفحة"
+    if not wanted or "gallery" in wanted:
+        lanes[asyncio.create_task(lane_gallery())] = "gallery-dl"
+    if not lanes:                      # a site file that lists nothing usable: do not stall
+        lanes[asyncio.create_task(lane_ydl())] = "yt-dlp"
     started = {t: time.time() for t in lanes}
     try:
         while lanes:

@@ -1,0 +1,14 @@
+{
+  "id": "youtube",
+  "name": "يوتيوب",
+  "hosts": [
+    "youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com"
+  ],
+  "ydl_args": [],
+  "cookies": "required",
+  "note": "الفيديوهات المقفولة بتحتاج جلسة يوتيوب من 🔑 دخول المواقع",
+  "verified": "2026-12-08"
+}

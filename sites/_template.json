@@ -1,0 +1,16 @@
+{
+  "_comment": "انسخ الملف ده باسم الموقع، واملا الحقول. أي ملف بيبدأ بـ _ بيتجاهل.",
+  "id": "example",
+  "name": "اسم الموقع بالعربي",
+  "hosts": [
+    "example.com",
+    "www.example.com"
+  ],
+  "lanes": [
+    "ytdlp"
+  ],
+  "ydl_args": [],
+  "cookies": "optional",
+  "note": "سطر بيظهر لمحمد لو الموقع محتاج حاجة",
+  "verified": "2026-12-08"
+}

@@ -1,0 +1,12 @@
+{
+  "id": "x",
+  "name": "إكس (تويتر)",
+  "hosts": [
+    "x.com",
+    "twitter.com",
+    "t.co"
+  ],
+  "cookies": "optional",
+  "note": "الفيديو بيجي من الأداة",
+  "verified": "2026-12-08"
+}

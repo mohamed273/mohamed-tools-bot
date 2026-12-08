@@ -1,0 +1,11 @@
+{
+  "id": "dailymotion",
+  "name": "ديلي موشن",
+  "hosts": [
+    "dailymotion.com",
+    "dai.ly"
+  ],
+  "cookies": "optional",
+  "note": "مقاس النهاردة: شغال",
+  "verified": "2026-12-08"
+}

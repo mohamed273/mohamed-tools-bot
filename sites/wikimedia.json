@@ -1,0 +1,12 @@
+{
+  "id": "wikimedia",
+  "name": "ويكيميديا",
+  "hosts": [
+    "commons.wikimedia.org",
+    "upload.wikimedia.org",
+    "wikipedia.org"
+  ],
+  "cookies": "no",
+  "note": "الصور والملفات الحرة",
+  "verified": "2026-12-08"
+}

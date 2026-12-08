@@ -1,0 +1,12 @@
+{
+  "id": "pinterest",
+  "name": "بينترست",
+  "hosts": [
+    "pinterest.com",
+    "pin.it",
+    "pinterest.co.uk"
+  ],
+  "cookies": "optional",
+  "note": "الصور والفيديوهات بتنزل",
+  "verified": "2026-12-08"
+}

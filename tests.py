@@ -743,6 +743,78 @@ def t_engine_update_job():
     return "tests run before the push, pin rolled back on a red step"
 
 
+def t_registry_sites_valid():
+    """Every site file loads, is named in Arabic, and answers for its own hosts."""
+    sites = B.SITES.all_sites()
+    assert len(sites) >= 13, "only %d site files loaded" % len(sites)
+    assert not B.SITES.errors(), B.SITES.errors()
+    for sid, entry in sites.items():
+        assert entry["id"] == sid
+        assert entry["hosts"], "%s has no hosts" % sid
+        assert any("\u0600" <= ch <= "\u06ff" for ch in entry["name"]), \
+            "%s has no Arabic name: %r" % (sid, entry["name"])
+    cases = {
+        "https://www.youtube.com/watch?v=abc": "يوتيوب",
+        "https://youtu.be/abc": "يوتيوب",
+        "https://m.youtube.com/watch?v=abc": "يوتيوب",
+        "https://www.instagram.com/reel/x/": "إنستجرام",
+        "https://archive.org/details/BigBuckBunny_124": "أرشيف الإنترنت",
+        "https://bsky.app/profile/x/post/y": "بلوسكاي",
+    }
+    for url, want in cases.items():
+        got = B.site_name(url)
+        assert got == want, "%s -> %r, wanted %r" % (url, got, want)
+    assert B.SITES.find("https://example.com/x") is None, "a stranger host matched a site"
+    return "%d sites, %d host cases" % (len(sites), len(cases))
+
+
+def t_registry_bad_file_is_skipped():
+    """A broken site file is refused with a reason instead of taking the downloader down."""
+    assert B.SITES.validate({"id": "x", "name": "اسم", "hosts": []}), "empty hosts accepted"
+    assert B.SITES.validate({"name": "اسم", "hosts": ["a.com"]}), "missing id accepted"
+    assert B.SITES.validate({"id": "x", "hosts": ["a.com"]}), "missing name accepted"
+    assert B.SITES.validate({"id": "x", "name": "اسم", "hosts": ["a.com"],
+                             "lanes": ["magic"]}), "unknown lane accepted"
+    assert B.SITES.validate({"id": "x", "name": "اسم", "hosts": ["a.com"],
+                             "cookies": "maybe"}), "bad cookies value accepted"
+    assert not B.SITES.validate({"id": "x", "name": "اسم", "hosts": ["a.com"],
+                                 "lanes": ["ytdlp"], "cookies": "no"}), "a good file was refused"
+    return "five bad files refused, a good one accepted"
+
+
+def t_registry_lanes_and_args():
+    """A site's declared lanes and flags are what the engine actually uses."""
+    assert B.SITES.lanes_for("https://archive.org/details/x") == ["ytdlp"]
+    assert B.SITES.lanes_for("https://www.youtube.com/watch?v=x") is None, \
+        "youtube should keep the default lanes"
+    orig = B.SITES.ydl_args_for
+    B.SITES.ydl_args_for = lambda url: ["--x-test"]
+    try:
+        assert B._ydl_site_args("https://example.com/a") == ["--x-test"]
+        yt = B._ydl_site_args("https://youtu.be/a")
+        assert "--x-test" in yt and any("player_client=" in a for a in yt), yt
+    finally:
+        B.SITES.ydl_args_for = orig
+    return "archive: ytdlp only; site flags reach yt-dlp"
+
+
+def t_registry_new_site_online():
+    """The new site added through the registry resolves, and only its lane runs."""
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    url = "https://archive.org/details/BigBuckBunny_124"
+    assert B.site_name(url) == "أرشيف الإنترنت", B.site_name(url)
+
+    async def go():
+        return await asyncio.wait_for(B.resolve_media(url, B.site_name(url), None), 45)
+
+    info, how, tried, _raw = asyncio.run(go())
+    assert info and info.get("url"), "no media for %s" % url
+    names = [n for n, _s in tried]
+    assert "الصفحة" not in names and "gallery-dl" not in names, names
+    return "%s via %s (lanes tried: %s)" % (B.site_name(url), how, names)
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1225,6 +1297,10 @@ def main():
     check("engine: pinned, no self-update", t_engine_pinned)
     check("engine: boot leaves it alone", t_engine_boot_untouched)
     check("engine: update job tests first", t_engine_update_job)
+    check("sites: registry files valid", t_registry_sites_valid)
+    check("sites: bad file skipped", t_registry_bad_file_is_skipped)
+    check("sites: lanes + flags honoured", t_registry_lanes_and_args)
+    check("sites: new site through registry", t_registry_new_site_online)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)

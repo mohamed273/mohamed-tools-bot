@@ -1,0 +1,11 @@
+{
+  "id": "tiktok",
+  "name": "تيك توك",
+  "hosts": [
+    "tiktok.com",
+    "vm.tiktok.com"
+  ],
+  "cookies": "optional",
+  "note": "بيشتغل من غير حساب في الغالب",
+  "verified": "2026-12-08"
+}

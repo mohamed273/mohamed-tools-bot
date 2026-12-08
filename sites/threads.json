@@ -1,0 +1,11 @@
+{
+  "id": "threads",
+  "name": "ثريدز",
+  "hosts": [
+    "threads.net",
+    "threads.com"
+  ],
+  "cookies": "optional",
+  "note": "مش مضمون دايمًا، بيعتمد على البوست",
+  "verified": "2026-12-08"
+}

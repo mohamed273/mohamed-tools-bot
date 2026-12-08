@@ -1,0 +1,12 @@
+{
+  "id": "facebook",
+  "name": "فيسبوك",
+  "hosts": [
+    "facebook.com",
+    "m.facebook.com",
+    "fb.watch"
+  ],
+  "cookies": "optional",
+  "note": "الفيديوهات الخاصة بتحتاج جلسة فيسبوك",
+  "verified": "2026-12-08"
+}

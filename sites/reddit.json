@@ -1,0 +1,12 @@
+{
+  "id": "reddit",
+  "name": "ريديت",
+  "hosts": [
+    "reddit.com",
+    "redd.it",
+    "v.redd.it"
+  ],
+  "cookies": "optional",
+  "note": "ريديت بيسأل على الجلسة أكتر من غيره",
+  "verified": "2026-12-08"
+}

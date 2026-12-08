@@ -1,0 +1,10 @@
+{
+  "id": "snapchat",
+  "name": "سناب شات",
+  "hosts": [
+    "snapchat.com"
+  ],
+  "cookies": "optional",
+  "note": "اللينكات العامة بس",
+  "verified": "2026-12-08"
+}

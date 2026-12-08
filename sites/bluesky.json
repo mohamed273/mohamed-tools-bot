@@ -1,0 +1,10 @@
+{
+  "id": "bluesky",
+  "name": "بلوسكاي",
+  "hosts": [
+    "bsky.app"
+  ],
+  "cookies": "optional",
+  "note": "مقاس النهاردة: شغال",
+  "verified": "2026-12-08"
+}

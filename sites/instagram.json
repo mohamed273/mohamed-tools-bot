@@ -1,0 +1,11 @@
+{
+  "id": "instagram",
+  "name": "إنستجرام",
+  "hosts": [
+    "instagram.com",
+    "instagr.am"
+  ],
+  "cookies": "optional",
+  "note": "الريلز والصور بتنزل من الأداة على طول",
+  "verified": "2026-12-08"
+}

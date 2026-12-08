@@ -1,0 +1,11 @@
+{
+  "id": "soundcloud",
+  "name": "ساوند كلاود",
+  "hosts": [
+    "soundcloud.com",
+    "m.soundcloud.com"
+  ],
+  "cookies": "optional",
+  "note": "الصوت بينزل MP3",
+  "verified": "2026-12-08"
+}
