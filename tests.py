@@ -22,6 +22,7 @@ sys.path.insert(0, HERE)
 import bot as B  # noqa: E402
 import net as N  # noqa: E402
 import oplog as OL  # noqa: E402
+import settings_store as SS  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -1026,6 +1027,17 @@ def t_ops_single_home():
     return "one writer, same objects"
 
 
+def t_settings_single_home():
+    """Settings storage lives in one module now, and bot.py exposes the same objects."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    layer = open(os.path.join(HERE, "settings_store.py"), encoding="utf-8").read()
+    assert "def st_load(" not in src, "bot.py still owns the settings loader"
+    assert "def st_load(" in layer, "settings_store.py is missing it"
+    assert B.st_load is SS.st_load and B.st_save is SS.st_save, "a copy, not the same object"
+    assert SS.ST_DIR.endswith("settings") and os.path.isabs(SS.ST_DIR), SS.ST_DIR
+    return "one store, same objects"
+
+
 def t_playlist_cap_offline():
     """The count is his, cycles through the allowed set, and a playlist probe stays bounded."""
     assert B.pl_max(UID) == 5, B.pl_max(UID)
@@ -1578,6 +1590,7 @@ def main():
     check("offers: price watch", t_watch)
     check("settings: persistence", t_settings_persist)
     check("settings: youtube panel", t_youtube_panel)
+    check("settings: one store for the files", t_settings_single_home)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)
     check("qr: generate", t_qr)
