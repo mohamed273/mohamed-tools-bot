@@ -504,6 +504,149 @@ def t_ssrf_normal_page():
     return "bbc arabic: %d chars" % len(page)
 
 
+# ---------------------------------------------------------------- download jobs
+class _JMsg:
+    def __init__(self):
+        self.sent, self.edits = [], []
+
+    async def reply_text(self, t, reply_markup=None, **k):
+        self.sent.append(t)
+        return self
+
+    async def edit_text(self, t, reply_markup=None, **k):
+        self.edits.append(t)
+        return self
+
+    async def reply_video(self, *a, **k):
+        self.sent.append("[video]")
+        return self
+
+    async def reply_audio(self, *a, **k):
+        self.sent.append("[audio]")
+        return self
+
+    async def answer(self, *a, **k):
+        return True
+
+
+class _JUpd:
+    def __init__(self):
+        self.callback_query = None
+        self.effective_message = _JMsg()
+        self.message = None
+        self.effective_user = type("U", (), {"id": UID, "full_name": "tests"})()
+        self.effective_chat = type("C", (), {"id": UID, "type": "private", "title": None})()
+
+
+class _JCtx:
+    def __init__(self):
+        self.user_data = {}
+        self.chat_data = {}
+        self.bot = None
+
+
+def _link(n):
+    return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
+            "dur": 1, "fmts": []}
+
+
+def t_job_quality_binding():
+    """A quality button carries its own download id, so a newer link cannot hijack it."""
+    quals = [{"k": "q720", "t": "720p", "size": 1000000}, {"k": "q480", "t": "480p"}]
+    jid = B.job_new(UID, _link(1), "v")
+    bound = [b.callback_data for row in B.kb_quals(quals, jid).inline_keyboard for b in row]
+    assert all(d.startswith("lnk:%s:" % jid) for d in bound), bound
+    legacy = [b.callback_data for row in B.kb_quals(quals).inline_keyboard for b in row]
+    assert legacy == ["lnk:q720", "lnk:q480"], legacy   # old cards in his chat still work
+    return "%s, legacy kept" % bound[0]
+
+
+def t_jobs_capped_and_queued():
+    """Three downloads at once: own link each, never more than JOB_SLOTS running, third queued."""
+    running = {"now": 0, "max": 0}
+    started = []
+    orig = B._download_and_send
+
+    async def fake(update, ctx, job, status, outdir, stamp):
+        running["now"] += 1
+        running["max"] = max(running["max"], running["now"])
+        started.append((job["id"], job["link"]["url"], outdir))
+        try:
+            await asyncio.sleep(0.5)
+            await status.edit_text("خلص ✅")
+        finally:
+            running["now"] -= 1
+
+    async def go():
+        ups, tasks, jids = [], [], []
+        for i in range(3):
+            up = _JUpd()
+            jid = B.job_new(UID, _link(i), "v")
+            ups.append(up)
+            jids.append(jid)
+            tasks.append(asyncio.create_task(B.do_link_download(up, _JCtx(), "v", jid=jid)))
+        await asyncio.gather(*tasks)
+        return ups, jids
+
+    B._download_and_send = fake
+    try:
+        ups, jids = asyncio.run(go())
+    finally:
+        B._download_and_send = orig
+    assert running["max"] == B.JOB_SLOTS, "ran %d at once, cap is %d" % (running["max"], B.JOB_SLOTS)
+    assert len(started) == 3, "only %d downloads ran" % len(started)
+    urls = sorted(u for _, u, _ in started)
+    assert urls == ["https://example.com/0", "https://example.com/1", "https://example.com/2"], urls
+    dirs = {d for _, _, d in started}
+    assert len(dirs) == 3, "downloads shared a folder: %s" % dirs
+    assert all(os.path.isdir(d) for d in dirs), "job folder missing"
+    queued = [u for u in ups if any("الطابور" in e for e in u.effective_message.edits)]
+    assert queued, "the waiting download never showed its place in the queue"
+    pos = [e for u in queued for e in u.effective_message.edits if "الطابور" in e][0]
+    return "max %d at once, 3 own folders, queue card: %s" % (running["max"], pos[:28])
+
+
+def t_job_cancel_isolated():
+    """A cancel stops only its own download; the one next to it still finishes."""
+    result = {}
+    orig = B._download_and_send
+
+    async def fake(update, ctx, job, status, outdir, stamp):
+        try:
+            await asyncio.sleep(1.0)
+            result[job["id"]] = "done"
+            await status.edit_text("خلص ✅")
+        except asyncio.CancelledError:
+            result[job["id"]] = "cancelled"
+            raise
+
+    async def go():
+        up1, up2 = _JUpd(), _JUpd()
+        j1 = B.job_new(UID, _link(7), "v")
+        j2 = B.job_new(UID, _link(8), "v")
+        t1 = asyncio.create_task(B.do_link_download(up1, _JCtx(), "v", jid=j1))
+        t2 = asyncio.create_task(B.do_link_download(up2, _JCtx(), "v", jid=j2))
+        await asyncio.sleep(0.25)
+        ok = await B.job_cancel(j1)
+        await asyncio.gather(t1, t2, return_exceptions=True)
+        return ok, j1, j2, up1, up2
+
+    B._download_and_send = fake
+    try:
+        ok, j1, j2, up1, up2 = asyncio.run(go())
+    finally:
+        B._download_and_send = orig
+    assert ok, "job_cancel refused a live download"
+    assert result.get(j1) == "cancelled", "the cancelled download reported %r" % result.get(j1)
+    assert result.get(j2) == "done", "the other download was hit too: %r" % result.get(j2)
+    card1 = " ".join(up1.effective_message.edits)
+    card2 = " ".join(up2.effective_message.edits)
+    assert "اتلغى" in card1, "no cancel card: %r" % card1[:80]
+    assert "خلص" in card2 and "اتلغى" not in card2, "the other card was overwritten: %r" % card2[:80]
+    assert B.job_get(j1)["cancelled"] and not B.job_get(j2)["cancelled"]
+    return "cancel stayed on its own download; neighbour finished"
+
+
 # ---------------------------------------------------------------- menu suite
 def t_selftest():
     rc = subprocess.run([sys.executable, os.path.join(HERE, "selftest.py")],
@@ -527,6 +670,9 @@ def main():
            "png": fixture_image(os.path.join(TMP, "invoice.png")),
            "mp4": fixture_mp4(os.path.join(TMP, "clip.mp4"))}
 
+    check("jobs: quality button binding", t_job_quality_binding)
+    check("jobs: capped + queued", t_jobs_capped_and_queued)
+    check("jobs: cancel isolation", t_job_cancel_isolated)
     check("menu suite (selftest)", t_selftest)
     check("sheets: create + list", t_wb_create)
     check("sheets: save + reopen", t_wb_save_and_open)

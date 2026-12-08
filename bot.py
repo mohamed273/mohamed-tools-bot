@@ -134,7 +134,10 @@ JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "600"))
 VIDEO_MAX_SEC = 300                # refuse long re-encodes on a low-CPU box
 
 VOICES = {"f": "ar-EG-SalmaNeural", "m": "ar-EG-ShakirNeural"}
-JOB_LOCK = asyncio.Semaphore(1)
+JOB_SLOTS = max(1, int(os.environ.get("JOB_SLOTS", "2") or 2))
+JOB_LOCK = asyncio.Semaphore(JOB_SLOTS)
+DL_JOBS = {}          # download id -> that download's own state, so two never mix
+DL_QUEUE = []         # download ids waiting for a slot, first come first served
 
 
 def _resolve_bin(name, env_key):
@@ -335,12 +338,17 @@ def kb_link():
     ])
 
 
-def kb_quals(quals):
-    """One screen, at most eight buttons: the real qualities plus smallest and MP3."""
+def kb_quals(quals, jid=None):
+    """One screen, at most eight buttons: the real qualities plus smallest and MP3.
+
+    With a download id the choice is bound to *that* link, so a second link can
+    never change what an older menu downloads.
+    """
     rows, row = [], []
     for q in quals[:8]:
         label = q["t"] + (" · " + mb(q["size"]) if q.get("size") else "")
-        row.append(InlineKeyboardButton(label, callback_data="lnk:" + q["k"]))
+        data = ("lnk:%s:%s" % (jid, q["k"])) if jid else ("lnk:" + q["k"])
+        row.append(InlineKeyboardButton(label, callback_data=data))
         if len(row) == 2:
             rows.append(row)
             row = []
@@ -483,9 +491,12 @@ HELP_TEXT = (
 )
 
 
-async def edit_status(msg, text):
+async def edit_status(msg, text, markup=None):
     try:
-        await msg.edit_text(text)
+        if markup is None:
+            await msg.edit_text(text)
+        else:
+            await msg.edit_text(text, reply_markup=markup)
     except Exception:
         pass
 
@@ -2061,6 +2072,7 @@ async def handle_link(update, ctx, url):
             return
 
     ctx.user_data["link"] = info
+    jid = job_new(update.effective_user.id, info)
     if info.get("gallery"):
         log.info("link gallery site=%s how=%s files=%d", site, how, len(info["gallery"]))
         await send_gallery(update, ctx, info, status)
@@ -2078,11 +2090,11 @@ async def handle_link(update, ctx, url):
         audio_only = bool(fmts) and not any(f.get("v") for f in fmts)
         want = "a" if (not heights and audio_only) else "v"
         log.info("link single quality site=%s how=%s -> downloading as %s", site, how, want)
-        await do_link_download(update, ctx, want)
+        await do_link_download(update, ctx, want, jid=jid)
         return
 
     text = _offer_text(title, site, dur, info.get("size") or 0, ask="اختار الجودة:")
-    kb = kb_quals(quals)
+    kb = kb_quals(quals, jid)
     try:
         await status.edit_text(text, reply_markup=kb)
     except Exception:  # noqa: BLE001
@@ -2148,88 +2160,205 @@ async def _grab(link, want, outdir, stamp, status):
     return path, None
 
 
-async def do_link_download(update, ctx, want):
+# --------------------------------------------------------------------------
+# downloads: one state object per download, a capped number running at once,
+# the rest queued with their place on screen, and a cancel that only cancels
+# the download it belongs to
+# --------------------------------------------------------------------------
+def job_new(uid, link, want="v"):
+    """A download keeps its own link, its own folder and its own card from here on."""
+    jid = uuid.uuid4().hex[:6]
+    now = time.time()
+    DL_JOBS[jid] = {"id": jid, "uid": uid, "link": link, "want": want,
+                    "created": now, "state": "new", "task": None, "status": None,
+                    "cancelled": False}
+    for old, job in list(DL_JOBS.items()):        # never grow without a bound
+        if now - job.get("created", now) > 3 * 3600 and old not in DL_QUEUE:
+            DL_JOBS.pop(old, None)
+            shutil.rmtree(os.path.join(WORK, str(job.get("uid")), old), ignore_errors=True)
+    return jid
+
+
+def job_get(jid):
+    return DL_JOBS.get((jid or "").strip())
+
+
+def kb_job(jid):
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("✖️ إلغاء التنزيل", callback_data="job:x:" + jid)]])
+
+
+def kb_job_retry(jid):
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔁 حاول تاني", callback_data="job:again:" + jid)]])
+
+
+async def job_slot(jid, status):
+    """Take one of the JOB_SLOTS slots; while waiting, show the user their place."""
+    job = DL_JOBS.get(jid) or {}
+    if job.get("cancelled"):
+        return False
+    if not JOB_LOCK.locked():
+        await JOB_LOCK.acquire()
+        return not job.get("cancelled")
+    if jid not in DL_QUEUE:
+        DL_QUEUE.append(jid)
+    try:
+        while True:
+            if job.get("cancelled"):
+                return False
+            pos = DL_QUEUE.index(jid) + 1 if jid in DL_QUEUE else 1
+            wait_txt = ("في الطابور... جايلك الدور ⏳" if pos == 1
+                        else "في الطابور... مكانك %s ⏳" % _ar(pos))
+            await edit_status(status, wait_txt, markup=kb_job(jid))
+            if pos == 1 and not JOB_LOCK.locked():
+                await JOB_LOCK.acquire()
+                return not job.get("cancelled")
+            await asyncio.sleep(0.5)
+    finally:
+        if jid in DL_QUEUE:
+            DL_QUEUE.remove(jid)
+
+
+async def job_cancel(jid):
+    """Cancel exactly one download: drop it from the queue, kill its job, keep the rest."""
+    job = DL_JOBS.get(jid)
+    if not job:
+        return False
+    job["cancelled"] = True
+    if jid in DL_QUEUE:
+        DL_QUEUE.remove(jid)
+    task = job.get("task")
+    if task and not task.done():
+        task.cancel()
+    return True
+
+
+async def do_link_download(update, ctx, want, jid=None):
+    """One download: its own link, its own folder, its own card, its own cancel."""
     msg = update.callback_query.message if update.callback_query else update.effective_message
-    link = ctx.user_data.get("link")
+    job = job_get(jid)
+    link = (job or {}).get("link") or ctx.user_data.get("link")
     if not link:
         await msg.reply_text("ابعتلي اللينك تاني.")
         return
+    if job is None:
+        jid = job_new(update.effective_user.id, link, want)
+        job = DL_JOBS[jid]
+    job["want"] = want
+    job["cancelled"] = False
+    job["state"] = "queued"
+    outdir = os.path.join(WORK, str(update.effective_user.id), jid)
+    os.makedirs(outdir, exist_ok=True)
+    stamp = int(time.time())
+    status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)",
+                                  reply_markup=kb_job(jid))
+    job["status"] = status
+    job["task"] = asyncio.current_task()
+    got_slot = False
+    try:
+        got_slot = await job_slot(jid, status)
+        if not got_slot:
+            await _job_card_done(status, jid, "اتلغى ✖️ — ابعت اللينك تاني وقت ما تحب.")
+            return
+        job["state"] = "running"
+        await edit_status(status, "بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)", markup=kb_job(jid))
+        await _download_and_send(update, ctx, job, status, outdir, stamp)
+    except asyncio.CancelledError:
+        job["state"] = "cancelled"
+        await _job_card_done(status, jid, "اتلغى ✖️ — ابعت اللينك تاني وقت ما تحب.")
+        raise
+    finally:
+        if got_slot:
+            JOB_LOCK.release()
+        if job.get("state") != "cancelled":
+            job["state"] = "done"
+        job["task"] = None
+
+
+async def _download_and_send(update, ctx, job, status, outdir, stamp):
+    """Grab, fit under 50 MB, upload. Holds a job slot for its whole run."""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    link = job["link"]
+    want = job["want"]
     dur = float(link.get("dur") or 0)
     title = (link.get("title") or "").strip()
     site = link.get("site") or ""
-    outdir = os.path.join(WORK, str(update.effective_user.id))
-    os.makedirs(outdir, exist_ok=True)
-    stamp = int(time.time())
-    status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)")
+    path, err = await _grab(link, want, outdir, stamp, status)
+    if not path:
+        await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
+        return
 
-    async with JOB_LOCK:
-        path, err = await _grab(link, want, outdir, stamp, status)
-        if not path:
-            await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
-            return
-
-        info = await probe(path)
-        size = os.path.getsize(path)
-        if want != "a" and not (info.get("width") or info.get("height")):
-            log.info("downloaded file has no video stream, sending it as audio")
-            want = "a"
-        if want != "a" and size > MAX_OUT:
-            if dur and dur > 240:
-                await edit_status(
-                    status,
-                    "الفيديو نزّل بس حجمه %s وأكبر من حد تيليجرام (50 ميجا)، ومدته %s طويلة "
-                    "على السيرفر عشان أضغطه.\nبنزّل الصوت بدالها..." % (mb(size), hms(dur)),
-                )
-                stamp = int(time.time())
-                path, err = await _grab(link, "a", outdir, stamp, status)
-                if not path:
-                    await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
-                    return
-                want = "a"
-                info = await probe(path)
-                size = os.path.getsize(path)
-            else:
-                await edit_status(status, "بنضغط الفيديو عشان يبقى تحت 50 ميجا... 🗜️")
-                small = os.path.join(outdir, "lnk_%s_small.mp4" % stamp)
-                try:
-                    await ff(*args_compress(path, small), timeout=480)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("compress failed: %s", e)
-                    small = None
-                if small and os.path.exists(small) and 0 < os.path.getsize(small) <= MAX_OUT:
-                    path = small
-                    info = await probe(path)
-                    size = os.path.getsize(path)
-
-        if size > MAX_OUT:
+    info = await probe(path)
+    size = os.path.getsize(path)
+    if want != "a" and not (info.get("width") or info.get("height")):
+        log.info("downloaded file has no video stream, sending it as audio")
+        want = "a"
+    if want != "a" and size > MAX_OUT:
+        if dur and dur > 240:
             await edit_status(
                 status,
-                "نزّلته بس حجمه %s وأكبر من حد تيليجرام (50 ميجا) حتى بعد الضغط.\n"
-                "اختار 🎵 صوت MP3 وأنا أبعتهالك." % mb(size),
+                "الفيديو نزّل بس حجمه %s وأكبر من حد تيليجرام (50 ميجا)، ومدته %s طويلة "
+                "على السيرفر عشان أضغطه.\nبنزّل الصوت بدالها..." % (mb(size), hms(dur)),
             )
-            return
+            stamp = int(time.time())
+            path, err = await _grab(link, "a", outdir, stamp, status)
+            if not path:
+                await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
+                return
+            want = "a"
+            info = await probe(path)
+            size = os.path.getsize(path)
+        else:
+            await edit_status(status, "بنضغط الفيديو عشان يبقى تحت 50 ميجا... 🗜️")
+            small = os.path.join(outdir, "lnk_%s_small.mp4" % stamp)
+            try:
+                await ff(*args_compress(path, small), timeout=480)
+            except Exception as e:  # noqa: BLE001
+                log.warning("compress failed: %s", e)
+                small = None
+            if small and os.path.exists(small) and 0 < os.path.getsize(small) <= MAX_OUT:
+                path = small
+                info = await probe(path)
+                size = os.path.getsize(path)
 
-        await edit_status(status, "بنرفع على تيليجرام... 📤")
-        real_dur = int(info.get("duration") or dur or 0)
-        ctx.user_data["media"] = {
-            "path": path, "kind": "audio" if want == "a" else "video",
-            "dur": real_dur, "w": info.get("width", 0), "h": info.get("height", 0),
-        }
-        caption = ("🎵 " + (title or site)) if want == "a" else ("🎬 " + (title or site))
-        try:
-            with open(path, "rb") as fh:
-                if want == "a":
-                    await msg.reply_audio(audio=fh, title=title[:60] or "audio",
-                                          caption=caption, reply_markup=kb_audio())
-                else:
-                    await msg.reply_video(video=fh, caption=caption, duration=real_dur,
-                                          width=info.get("width", 0), height=info.get("height", 0),
-                                          supports_streaming=True, reply_markup=kb_video())
-        except Exception as e:  # noqa: BLE001
-            log.exception("upload failed")
-            await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل. جرّب تاني.")
-            return
-        await edit_status(status, "خلص ✅")
+    if size > MAX_OUT:
+        await edit_status(
+            status,
+            "نزّلته بس حجمه %s وأكبر من حد تيليجرام (50 ميجا) حتى بعد الضغط.\n"
+            "اختار 🎵 صوت MP3 وأنا أبعتهالك." % mb(size),
+        )
+        return
+
+    await edit_status(status, "بنرفع على تيليجرام... 📤")
+    real_dur = int(info.get("duration") or dur or 0)
+    ctx.user_data["media"] = {
+        "path": path, "kind": "audio" if want == "a" else "video",
+        "dur": real_dur, "w": info.get("width", 0), "h": info.get("height", 0),
+    }
+    caption = ("🎵 " + (title or site)) if want == "a" else ("🎬 " + (title or site))
+    try:
+        with open(path, "rb") as fh:
+            if want == "a":
+                await msg.reply_audio(audio=fh, title=title[:60] or "audio",
+                                      caption=caption, reply_markup=kb_audio())
+            else:
+                await msg.reply_video(video=fh, caption=caption, duration=real_dur,
+                                      width=info.get("width", 0), height=info.get("height", 0),
+                                      supports_streaming=True, reply_markup=kb_video())
+    except Exception as e:  # noqa: BLE001
+        log.exception("upload failed")
+        await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل. جرّب تاني.")
+        return
+    await edit_status(status, "خلص ✅")
+
+
+async def _job_card_done(status, jid, text):
+    """Close a download card with a working next step, never a dead end."""
+    try:
+        await edit_status(status, text, markup=kb_job_retry(jid))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -8606,7 +8735,29 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("lnk:"):
-        await do_link_download(update, ctx, data.split(":")[1])
+        parts = data.split(":")
+        if len(parts) >= 3:
+            await do_link_download(update, ctx, parts[2], jid=parts[1])
+        else:
+            await do_link_download(update, ctx, parts[1])
+        return
+
+    if data.startswith("job:"):
+        parts = data.split(":")
+        act = parts[1] if len(parts) > 1 else ""
+        jid = parts[2] if len(parts) > 2 else ""
+        job = job_get(jid)
+        if act == "x":
+            if await job_cancel(jid):
+                await edit_status(msg, "اتلغى ✖️ — ابعت اللينك تاني وقت ما تحب.",
+                                  markup=kb_job_retry(jid))
+            else:
+                await edit_status(msg, "التنزيل ده خلص خلاص ✅")
+            return
+        if act == "again" and job:
+            await do_link_download(update, ctx, job.get("want") or "v", jid=jid)
+            return
+        await msg.reply_text("ابعتلي اللينك تاني وأنا أنزّله.")
         return
 
     if not m:
