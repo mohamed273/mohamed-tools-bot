@@ -1,0 +1,459 @@
+"""Functional tests with real fixtures. Offline by default; --online adds the three link lanes.
+
+    python3 tests.py            # offline suite
+    python3 tests.py --online   # + yt-dlp lane, page lane, gallery-dl lane
+
+Every check builds its own fixtures under WORK/tests and cleans up. Exit 0 = all pass.
+"""
+import argparse
+import asyncio
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import bot as B  # noqa: E402
+
+UID = 990001
+ROWS = []
+ONLINE = False
+
+
+def check(name, fn, *args):
+    t0 = time.time()
+    try:
+        detail = fn(*args)
+        ROWS.append((name, "PASS", "%.1fs" % (time.time() - t0), str(detail or "")[:90]))
+    except SkipTest as e:
+        ROWS.append((name, "SKIP", "%.1fs" % (time.time() - t0), str(e)[:90]))
+    except Exception as e:  # noqa: BLE001
+        ROWS.append((name, "FAIL", "%.1fs" % (time.time() - t0),
+                     "%s: %s" % (type(e).__name__, str(e)[:110])))
+        if os.environ.get("TESTS_TRACE"):
+            traceback.print_exc()
+
+
+class SkipTest(Exception):
+    pass
+
+
+def need(path, what="file"):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        raise AssertionError("%s missing: %s" % (what, path))
+    return os.path.getsize(path)
+
+
+# ---------------------------------------------------------------- fixtures
+def fixture_xlsx(path):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "المخزن"
+    ws.append(["الصنف", "الكمية", "السعر", "الحد"])
+    for row in (("أرز", 3, 250, 6), ("سكر", 10, 40, 4), ("شاي", 1, 90, 2)):
+        ws.append(list(row))
+    wb.save(path)
+    return path
+
+
+def fixture_image(path):
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (1000, 300), "white")
+    d = ImageDraw.Draw(img)
+    font = None
+    for cand in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                 "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"):
+        if os.path.exists(cand):
+            font = ImageFont.truetype(cand, 40)
+            break
+    if font is None:
+        raise SkipTest("no ttf font on this host")
+    d.text((30, 30), "فاتورة مشتريات - متجر النور", font=font, fill="black")
+    d.text((30, 110), "اسم الصنف: أرز مصري", font=font, fill="black")
+    d.text((30, 190), "Total: 500 EGP", font=font, fill="black")
+    img.save(path)
+    return path
+
+
+def fixture_mp4(path):
+    src = ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=15:duration=2",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", path]
+    subprocess.run([B.FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *src],
+                   check=True, timeout=120)
+    need(path, "video")
+    return path
+
+
+# ---------------------------------------------------------------- sheets
+def t_wb_create():
+    got = B.wb_create(UID, "مخزن تجربة")
+    assert got, "wb_create returned nothing"
+    names = [w.get("name") or w.get("slug") for w in (B.wb_all(UID) or [])]
+    assert any("تجربة" in str(n) for n in names), "new workbook not listed: %s" % names
+    return "%d workbook(s)" % len(names)
+
+
+def t_wb_save_and_open():
+    src = FIX["xlsx"]
+    B.wb_save(UID, src, "مخزن تجربة")
+    hit = B.wb_find(UID, "مخزن تجربة")
+    assert hit, "wb_find missed the saved workbook"
+    path = hit.get("path") or hit.get("file")
+    need(path, "saved xlsx")
+    rows = B.wb_rows(path)
+    assert isinstance(rows, int) and rows >= 3, "saved workbook reports %r rows" % (rows,)
+    return "%d data rows back from disk" % rows
+
+
+def t_xl_apply():
+    out = os.path.join(TMP, "edited.xlsx")
+    path, notes = B.xl_apply(FIX["xlsx"], [
+        {"op": "add_column", "name": "القيمة", "formula": "=B2*C2"},
+        {"op": "sort", "by": "السعر", "desc": True},
+    ], out)
+    import openpyxl
+    wb = openpyxl.load_workbook(path)
+    ws = wb[_first_sheet(wb)]
+    head = [c.value for c in ws[1]]
+    assert "القيمة" in head, "new column missing: %s" % head
+    col = head.index("القيمة") + 1
+    vals = [ws.cell(row=r, column=col).value for r in range(2, ws.max_row + 1)]
+    assert any(v not in (None, "") for v in vals), "formula column is empty"
+    return "column added, %d note(s)" % len(notes or [])
+
+
+def _first_sheet(wb):
+    return wb.sheetnames[0]
+
+
+def t_xl_to_csv():
+    out = os.path.join(TMP, "sheet.csv")
+    B.xl_to_csv(FIX["xlsx"], out)
+    size = need(out, "csv")
+    with open(out, encoding="utf-8") as fh:
+        head = fh.readline()
+    assert "الصنف" in head, "csv header lost: %r" % head[:60]
+    return "%d bytes" % size
+
+
+def t_sheet_stats():
+    st = B.sheet_stats(FIX["xlsx"])
+    assert isinstance(st, str) and st.strip(), "sheet_stats returned %r" % (st,)
+    assert "صف" in st and "الصنف" in st, "stats text missing counts/headers: %r" % st[:100]
+    return st.splitlines()[0][:70]
+
+
+def t_stock_shortage():
+    text = B.mz_summary_text(UID) or ""
+    assert "صنف" in text and "الحد" in text, "stock summary looks wrong: %r" % text[:90]
+    return text.splitlines()[0][:60] if text else "empty"
+
+
+# ---------------------------------------------------------------- offers engine
+def t_compare():
+    """Feed two real group posts through the bot's own ingestion, then compare them."""
+    sandbox = os.path.join(TMP, "deals")
+    os.makedirs(sandbox, exist_ok=True)
+    real = B._deal_dir
+    B._deal_dir = lambda: sandbox          # never touch the live group store
+    try:
+        B.group_store(-100777, "متجر أ", "عرض أرز مصري 5 كيلو\nالسعر: 250 جنيه", "tester")
+        B.group_store(-100778, "متجر ب", "خصم على أرز مصري 5 كيلو\nالسعر: 235 جنيه", "tester")
+        items = B.deal_items(2, "offer", across=False)
+        prices = sorted(float(i["price"]) for i in items if i.get("price"))
+        assert prices[:2] == [235.0, 250.0], "ingested prices wrong: %s" % prices
+        out = B.compare_text("أرز مصري")
+    finally:
+        B._deal_dir = real
+    assert out and "235" in out, "comparison missed the cheaper offer: %r" % (out or "")[:120]
+    return out.splitlines()[0][:70]
+
+
+def t_watch():
+    got = B.watch_add("أرز مصري", 300)
+    assert got, "watch_add refused"
+    items = (B._watch_load() or {}).get("items") or []
+    assert any("أرز" in str(i.get("words")) for i in items), "watch not stored: %s" % items[:2]
+    hits = B.watch_hits()
+    return "%d watch(es), %d hit(s)" % (len(items), len(hits or []))
+
+
+# ---------------------------------------------------------------- settings
+def t_settings_persist():
+    before = B.st_on(UID, "watch")
+    B.st_toggle(UID, "watch")
+    after = B.st_on(UID, "watch")
+    assert before != after, "toggle did not change the value"
+    B.st_toggle(UID, "watch")
+    assert B.st_on(UID, "watch") == before, "toggle did not come back"
+    page = B.st_cycle_page(UID)
+    assert page in B.ST_PAGES, "page size %r not in %s" % (page, B.ST_PAGES)
+    B.st_save(UID, dict(B.st_load(UID), page=8))
+    return "toggle round trip, page %d" % page
+
+
+def t_youtube_panel():
+    text = B.yt_text(UID)
+    assert "يوتيوب" in text and "الجلسة" in text, "panel text incomplete"
+    kb = B.kb_yt(UID)
+    labels = [b.text for row in kb.inline_keyboard for b in row]
+    assert any("اختبر" in x for x in labels), "no one-tap test button: %s" % labels
+    assert any("يوتيوب" in x and ("اقفل" in x or "شغّل" in x) for x in labels), "no switch: %s" % labels
+    return "%d buttons, session=%s" % (len(labels), "loaded" if B.ck_status()["sites"].get("youtube") else "none")
+
+
+# ---------------------------------------------------------------- deen
+async def _stub_reply(fn, *args):
+    out = {}
+
+    class Msg:
+        def __init__(self):
+            self.sent = []
+            self.edits = []
+
+        async def reply_text(self, t, reply_markup=None, **k):
+            self.sent.append(t)
+            return self
+
+        async def edit_text(self, t, reply_markup=None, **k):
+            self.edits.append(t)
+            return self
+
+        async def reply_document(self, *a, **k):
+            self.sent.append("[doc]")
+            return self
+
+        async def reply_photo(self, *a, **k):
+            self.sent.append("[photo]")
+            return self
+
+    class Chat:
+        id = UID
+        type = "private"
+        title = None
+
+    class User:
+        id = UID
+        full_name = "tests"
+
+    class Upd:
+        def __init__(self, m):
+            self.message = m
+            self.effective_message = m
+            self.effective_user = User()
+            self.effective_chat = Chat()
+            self.callback_query = None
+
+    class Ctx:
+        def __init__(self):
+            self.user_data = {}
+            self.chat_data = {}
+            self.bot = None
+
+    m = Msg()
+    await fn(Upd(m), Ctx(), *args)
+    return (m.sent + m.edits) or [""]
+
+
+def t_ayah():
+    out = asyncio.run(_stub_reply(B.do_ayah))
+    text = " ".join(out)
+    assert "سُورَة" in text or "آية" in text, "ayah route produced: %r" % text[:80]
+    return text.splitlines()[0][:60]
+
+
+def t_adhkar():
+    out = asyncio.run(_stub_reply(B.do_adhkar))
+    text = " ".join(out)
+    assert "أذكار" in text, "adhkar route produced: %r" % text[:80]
+    return text.splitlines()[0][:60]
+
+
+def t_prayer():
+    cache = os.path.join(B.WORK, "deen_cache.json")
+    if not os.path.exists(cache):
+        raise SkipTest("no prayer cache and no network in this run")
+    out = asyncio.run(_stub_reply(B.do_prayer))
+    text = " ".join(out)
+    assert "الفجر" in text and "المغرب" in text, "prayer times missing: %r" % text[:80]
+    return text.splitlines()[0][:60]
+
+
+# ---------------------------------------------------------------- ocr / pdf / qr
+def t_ocr():
+    if not B.ocr_ready():
+        raise SkipTest("tesseract binary not installed here")
+    text = B.scan_ocr(FIX["png"], B._ensure_tessdata())
+    assert "فاتورة" in text, "arabic not read: %r" % text[:100]
+    assert "Total" in text or "500" in text, "english not read: %r" % text[:100]
+    return text.replace("\n", " / ")[:80]
+
+
+def t_pdf_roundtrip():
+    pdf = os.path.join(TMP, "one.pdf")
+    B.scan_make_pdf([FIX["png"]], pdf)
+    pages = B.pdf_pages(pdf)
+    assert pages == 1, "expected 1 page, got %r" % pages
+    merged = os.path.join(TMP, "merged.pdf")
+    B.pdf_merge([pdf, pdf], merged)
+    assert B.pdf_pages(merged) == 2, "merge lost pages"
+    return "%d bytes, 2 pages after merge" % os.path.getsize(merged)
+
+
+def t_qr():
+    import qrcode
+    out = os.path.join(TMP, "qr.png")
+    qrcode.make("https://t.me/mohamed-tools-bot").save(out)
+    return "%d bytes" % need(out, "qr")
+
+
+# ---------------------------------------------------------------- media
+async def _run_ff(args, out):
+    await B.ff(*args)          # raises on a non-zero ffmpeg exit
+    need(out, "output")
+    return os.path.getsize(out)
+
+
+def t_media_mp3():
+    out = os.path.join(TMP, "a.mp3")
+    size = asyncio.run(_run_ff(B.args_audio(FIX["mp4"], out), out))
+    info = asyncio.run(B.probe(out))
+    assert info.get("acodec") == "mp3", "audio stream is %r" % (info.get("acodec"),)
+    return "%d bytes, %.1fs audio" % (size, float(info.get("duration") or 0))
+
+
+def t_media_thumb():
+    out = os.path.join(TMP, "thumb.jpg")
+    size = asyncio.run(_run_ff(B.args_frame(FIX["mp4"], out, 1), out))
+    return "%d bytes" % size
+
+
+def t_media_aspect():
+    out = os.path.join(TMP, "vertical.mp4")
+    asyncio.run(_run_ff(B.args_aspect(FIX["mp4"], out, "9:16"), out))
+    info = asyncio.run(B.probe(out))
+    w, h = info.get("width") or 0, info.get("height") or 0
+    assert h >= w, "9:16 output is not vertical: %sx%s" % (w, h)
+    return "%sx%s" % (w, h)
+
+
+def t_media_gif():
+    out = os.path.join(TMP, "clip.gif")
+    size = asyncio.run(_run_ff(B.args_gif(FIX["mp4"], out, 0, 1), out))
+    return "%d bytes" % size
+
+
+# ---------------------------------------------------------------- online lanes
+def t_lane_ytdlp():
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    info, state, raw = asyncio.run(B.ydl_probe("https://www.instagram.com/reel/Chunk8-jurw/"))
+    if state != "ok":
+        raise AssertionError("yt-dlp lane failed: %s" % (raw or "")[-120:])
+    return "title: %s" % (info.get("title") or "")[:50]
+
+
+def t_lane_page():
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    got = B.page_routes("https://www.bbc.com/arabic", deadline=time.time() + 20)
+    if not got.get("routes"):
+        raise AssertionError("page lane found no route on the BBC index")
+    return "%d route(s)" % len(got["routes"])
+
+
+def t_lane_gallery():
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    urls, secs = asyncio.run(B.gallery_resolve(
+        "https://commons.wikimedia.org/wiki/Category:Big_Buck_Bunny"))
+    imgs = [u for u in urls if B._is_image(u)]
+    if not imgs:
+        raise AssertionError("gallery-dl lane returned no images (%d urls)" % len(urls))
+    return "%d image(s) in %.1fs" % (len(imgs), secs)
+
+
+# ---------------------------------------------------------------- menu suite
+def t_selftest():
+    rc = subprocess.run([sys.executable, os.path.join(HERE, "selftest.py")],
+                        capture_output=True, text=True, timeout=180)
+    tail = (rc.stdout or "").strip().splitlines()[-1:] or [""]
+    assert rc.returncode == 0, "selftest failed: %s" % tail[0]
+    return tail[0]
+
+
+def main():
+    global TMP, FIX
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--online", action="store_true", help="also run the three link lanes")
+    args = ap.parse_args()
+    global ONLINE
+    ONLINE = args.online
+    TMP = os.path.join(B.WORK, "tests")
+    shutil.rmtree(TMP, ignore_errors=True)
+    os.makedirs(TMP, exist_ok=True)
+    FIX = {"xlsx": fixture_xlsx(os.path.join(TMP, "stock.xlsx")),
+           "png": fixture_image(os.path.join(TMP, "invoice.png")),
+           "mp4": fixture_mp4(os.path.join(TMP, "clip.mp4"))}
+
+    check("menu suite (selftest)", t_selftest)
+    check("sheets: create + list", t_wb_create)
+    check("sheets: save + reopen", t_wb_save_and_open)
+    check("sheets: apply edit ops", t_xl_apply)
+    check("sheets: export csv", t_xl_to_csv)
+    check("sheets: stats", t_sheet_stats)
+    check("stock: summary", t_stock_shortage)
+    check("offers: compare", t_compare)
+    check("offers: price watch", t_watch)
+    check("settings: persistence", t_settings_persist)
+    check("settings: youtube panel", t_youtube_panel)
+    check("deen: ayah", t_ayah)
+    check("deen: adhkar", t_adhkar)
+    check("deen: prayer times", t_prayer)
+    check("ocr: arabic + english", t_ocr)
+    check("pdf: build + merge", t_pdf_roundtrip)
+    check("qr: generate", t_qr)
+    check("media: mp4 -> mp3", t_media_mp3)
+    check("media: thumbnail", t_media_thumb)
+    check("media: 9:16", t_media_aspect)
+    check("media: gif", t_media_gif)
+    check("lane: yt-dlp", t_lane_ytdlp)
+    check("lane: page", t_lane_page)
+    check("lane: gallery-dl", t_lane_gallery)
+
+    # leave the machine as we found it: test workbook, settings file, fixtures
+    try:
+        for w in (B.wb_all(UID) or []):
+            if "تجربة" in str(w.get("name") or ""):
+                B.wb_delete(UID, w.get("slug") or w.get("name"))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.remove(os.path.join(B.ST_DIR, "%d.json" % UID))
+    except OSError:
+        pass
+    shutil.rmtree(TMP, ignore_errors=True)
+
+    width = max(len(r[0]) for r in ROWS) + 2
+    print("\n%s | %-4s | %-6s | %s" % ("check".ljust(width), "res", "time", "detail"))
+    print("-" * (width + 60))
+    for name, res, dur, detail in ROWS:
+        print("%s | %-4s | %-6s | %s" % (name.ljust(width), res, dur, detail))
+    bad = [r for r in ROWS if r[1] == "FAIL"]
+    skip = [r for r in ROWS if r[1] == "SKIP"]
+    print("\n%d checks: %d pass, %d fail, %d skip%s"
+          % (len(ROWS), len(ROWS) - len(bad) - len(skip), len(bad), len(skip),
+             "" if ONLINE else "  (run with --online for the three link lanes)"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
