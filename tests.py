@@ -26,6 +26,7 @@ import settings_store as SS  # noqa: E402
 import ffargs as FF  # noqa: E402
 import storage as ST  # noqa: E402
 import keyboards as KB  # noqa: E402
+import sheets_calc as SC  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -1030,6 +1031,27 @@ def t_ops_single_home():
     return "one writer, same objects"
 
 
+def t_sheets_calc_home():
+    """The workbook reading helpers live in one module now, and they still read a sheet."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    layer = open(os.path.join(HERE, "sheets_calc.py"), encoding="utf-8").read()
+    for name in ("_cell_num", "_find_col", "_numeric_cols", "_normalize_ops"):
+        assert ("def %s(" % name) not in src, "%s is still in bot.py" % name
+        assert ("def %s(" % name) in layer, "%s is missing from sheets_calc.py" % name
+    assert B._cell_num is SC._cell_num, "a copy, not the same object"
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"], ws["B1"], ws["C1"] = "الصنف", "سعر", "كمية"
+    ws["A2"], ws["B2"], ws["C2"] = "شاي", 25, 3
+    ws["D2"] = "=B2*C2"
+    assert B._cell_num(ws, 2, 2) == 25, "a plain number did not come back"
+    assert B._cell_num(ws, 2, 4) == 75, "a simple formula did not evaluate"
+    assert B._find_col(ws, "سعر") == 2, "column lookup broke"
+    return "helpers moved, sheet still read"
+
+
 def t_keyboards_single_home():
     """The static keyboards live in one module, the state-bound ones stayed with their state."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
@@ -1638,6 +1660,7 @@ def main():
     check("media: one home for ffmpeg recipes", t_ffargs_single_home)
     check("storage: one home for paths and backup", t_storage_single_home)
     check("ui: one home for the keyboards", t_keyboards_single_home)
+    check("sheets: one home for the reading helpers", t_sheets_calc_home)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)
     check("qr: generate", t_qr)
