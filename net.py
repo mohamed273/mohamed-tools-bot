@@ -1,0 +1,178 @@
+"""The one way out of the bot: the URL guard, the opener, and a capped response.
+
+Every outbound fetch in the bot goes through http_fetch(). Moved out of bot.py
+without changes; bot.py imports the names back, so no call site moved.
+"""
+import ipaddress
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
+
+UA = "Mozilla/5.0 (Linux; Android 13; SM-A536B) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+
+
+# --------------------------------------------------------------------------
+# URL guard: the bot opens whatever link a user sends, so nothing it fetches may
+# reach the host's own network, a cloud metadata endpoint or a non-http scheme,
+# and no redirect may smuggle one in afterwards.
+# --------------------------------------------------------------------------
+URL_MAX_REDIRECTS = 5
+URL_MAX_BYTES = 3 * 1024 * 1024         # one html page is never bigger than this
+DL_MAX_BYTES = 400 * 1024 * 1024        # hard ceiling for one media stream
+PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "255.255.255.255/32", "::/128", "::1/128", "64:ff9b::/96", "100::/64",
+    "2001:db8::/32", "fc00::/7", "fe80::/10", "ff00::/8",
+))
+BAD_HOSTS = ("metadata.google.internal", "metadata.goog", "instance-data", "metadata",
+             "kubernetes.default", "kubernetes.default.svc")
+BLOCK_MSG = ("اللينك ده بيوصّل لعنوان جوّه السيرفر نفسه، ومش هينفع أفتحه من هنا. "
+             "ابعت لينك من موقع عادي وأنا أنزّله، أو نزّل الملف على تليفونك وابعتهولي.")
+
+
+def _ip_blocked(ip):
+    """True for loopback, private, link-local, metadata and any other non-public address."""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip("[]"))
+    except ValueError:
+        return True                      # unparsable: treat as unsafe
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped:
+        addr = mapped
+    return any(addr in net for net in PRIVATE_NETS if net.version == addr.version)
+
+
+def url_problem(url):
+    """Arabic reason this URL must not be fetched, or "" when it is fine to open."""
+    if not url or not isinstance(url, str) or len(url) > 4000:
+        return BLOCK_MSG
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").strip().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return BLOCK_MSG
+    if scheme not in ("http", "https") or not host:
+        return BLOCK_MSG
+    low = host.lower()
+    if low in BAD_HOSTS or low.endswith((".internal", ".local", ".localhost")):
+        return BLOCK_MSG
+    try:
+        ipaddress.ip_address(low)
+    except ValueError:
+        pass                             # a name: resolved and checked below
+    else:
+        return BLOCK_MSG if _ip_blocked(low) else ""
+    try:
+        infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80),
+                                   proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return ""        # nothing resolves here, so the fetch fails on its own terms
+    except Exception:  # noqa: BLE001
+        return ""
+    for info in infos:
+        if _ip_blocked(info[4][0]):
+            return BLOCK_MSG
+    return ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse to follow a redirect inside urlopen: every hop gets checked by hand."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _peer_problem(resp):
+    """Check the socket we actually connected to, closing the gap before connecting."""
+    try:
+        peer = resp.fp.raw._sock.getpeername()[0]
+    except Exception:  # noqa: BLE001
+        return ""
+    return BLOCK_MSG if _ip_blocked(peer) else ""
+
+
+def open_url(url, timeout=20, headers=None, method=None, data=None):
+    """Open a user-supplied URL: scheme and address checked, redirects re-checked one by one."""
+    hdrs = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
+    hdrs.update(headers or {})
+    hops = 0
+    while True:
+        why = url_problem(url)
+        if why:
+            raise ValueError(why)
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            resp = _OPENER.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") if e.headers else ""
+            if e.code in (301, 302, 303, 307, 308) and loc and hops < URL_MAX_REDIRECTS:
+                hops += 1
+                url = urllib.parse.urljoin(url, loc)
+                continue
+            raise
+        why = _peer_problem(resp)
+        if why:
+            resp.close()
+            raise ValueError(why)
+        return resp
+
+
+class HttpResponse:
+    """What http_fetch hands back: a response whose reads can never exceed the cap."""
+
+    def __init__(self, resp, limit, url):
+        self._resp = resp
+        self._left = int(limit)
+        self.url = url
+        self.headers = resp.headers
+        self.status = getattr(resp, "status", None) or getattr(resp, "code", None)
+
+    def read(self, n=None):
+        want = self._left if n is None else min(int(n), self._left)
+        data = self._resp.read(max(0, want))
+        self._left -= len(data)
+        return data
+
+    def close(self):
+        try:
+            self._resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def http_fetch(target, timeout=20, headers=None, method=None, limit=URL_MAX_BYTES):
+    """The one way out of the bot. Every outbound fetch goes through here.
+
+    Owns the URL guard (scheme, private and link-local addresses, every redirect
+    hop), the per-attempt timeout, the size cap on reads, the headers, and the
+    errors: a blocked address raises ValueError with the Arabic reason, so the
+    caller can tell him what happened instead of guessing. A Request object is
+    accepted, so a call site keeps whatever headers it already builds.
+    """
+    data = None
+    if isinstance(target, urllib.request.Request):
+        url = target.full_url
+        hdrs = dict(target.header_items())
+        data = target.data                      # a POST keeps its body
+        method = target.get_method() or method
+    else:
+        url = str(target)
+        hdrs = {}
+    hdrs.update(headers or {})
+    resp = open_url(url, timeout=timeout, headers=hdrs, method=method, data=data)
+    return HttpResponse(resp, limit, url)

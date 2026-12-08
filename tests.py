@@ -20,6 +20,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bot as B  # noqa: E402
+import net as N  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -412,7 +413,7 @@ def _local_server(handler):
 
 def _loopback_allowed():
     """Temporarily allow 127.0.0.1 so a local server can test the *other* checks."""
-    return tuple(n for n in B.PRIVATE_NETS if str(n) != "127.0.0.0/8")
+    return tuple(n for n in N.PRIVATE_NETS if str(n) != "127.0.0.0/8")
 
 
 def t_ssrf_redirect_hop():
@@ -429,9 +430,9 @@ def t_ssrf_redirect_hop():
             pass
 
     srv, port = _local_server(H)
-    saved = B.PRIVATE_NETS
+    saved = N.PRIVATE_NETS
     try:
-        B.PRIVATE_NETS = _loopback_allowed()
+        N.PRIVATE_NETS = _loopback_allowed()
         try:
             B._get_text("http://127.0.0.1:%d/hop" % port, timeout=5)
         except ValueError as e:
@@ -439,7 +440,7 @@ def t_ssrf_redirect_hop():
             return "redirect to 169.254.169.254 refused"
         raise AssertionError("the redirect to the metadata endpoint was followed")
     finally:
-        B.PRIVATE_NETS = saved
+        N.PRIVATE_NETS = saved
         srv.shutdown()
 
 
@@ -461,14 +462,14 @@ def t_ssrf_size_cap():
             pass
 
     srv, port = _local_server(H)
-    saved = B.PRIVATE_NETS
+    saved = N.PRIVATE_NETS
     try:
-        B.PRIVATE_NETS = _loopback_allowed()
+        N.PRIVATE_NETS = _loopback_allowed()
         got = B._get_text("http://127.0.0.1:%d/big" % port, timeout=15, limit=99 * 1024 * 1024)
         assert len(got) <= B.URL_MAX_BYTES, "read %d bytes past the ceiling" % len(got)
         return "%d bytes, capped at %d" % (len(got), B.URL_MAX_BYTES)
     finally:
-        B.PRIVATE_NETS = saved
+        N.PRIVATE_NETS = saved
         srv.shutdown()
 
 
@@ -1028,8 +1029,11 @@ def t_helpers_single_and_same():
 def t_http_layer_single():
     """One way out: no raw urlopen left, the guard applies, and reads stay under the cap."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    layer = open(os.path.join(HERE, "net.py"), encoding="utf-8").read()
     assert "urllib.request.urlopen(" not in src, "a call site still bypasses the HTTP layer"
-    assert "def http_fetch(" in src, "the HTTP layer is missing"
+    assert "def http_fetch(" in layer, "the HTTP layer is missing"
+    assert "urllib.request.urlopen(" not in layer, "the layer itself skips the guard"
+    assert B.http_fetch is N.http_fetch, "bot.py kept a copy instead of importing it"
     try:
         B.http_fetch("http://127.0.0.1:9/x", timeout=2)
     except ValueError as exc:
@@ -1052,14 +1056,14 @@ def t_http_layer_single():
             pass
 
     srv, port = _local_server(H)
-    saved = B.PRIVATE_NETS
+    saved = N.PRIVATE_NETS
     try:
-        B.PRIVATE_NETS = _loopback_allowed()
+        N.PRIVATE_NETS = _loopback_allowed()
         with B.http_fetch("http://127.0.0.1:%d/x" % port, timeout=10, limit=100) as resp:
             got = resp.read()
         assert len(got) == 100, "cap let %d bytes through" % len(got)
     finally:
-        B.PRIVATE_NETS = saved
+        N.PRIVATE_NETS = saved
         srv.shutdown()
     return "no raw urlopen, guard applies, reads capped"
 
