@@ -411,6 +411,7 @@ CMDS_TEXT = (
     "• ضيف قناة https://t.me/اسم — تضيف قناة\n"
     "• شيل قناة الاسم — تشيل قناة\n"
     "• حدّث القنوات — تقرا القنوات دلوقتي\n"
+    "• الإعدادات — تشغّل وتقفل كل حاجة بنفسك\n"
     "• الشيتاتي — كل شيتاتك المحفوظة\n"
     "• افتح شيت الاسم — تختار الشيت المفتوح\n"
     "• شيت جديد الاسم — شيت جديد فاضي\n"
@@ -1298,6 +1299,7 @@ def kb_main():
         [_btn("🏪 شغل المخزن", "menu:makhzan"), _btn("🛒 العروض", "menu:deals")],
         [_btn("🤖 ذكاء اصطناعي", "menu:ai"), _btn("🖼️ الملفات", "menu:files")],
         [_btn("🕌 إسلاميات", "menu:deen"), _btn("ℹ️ المساعدة", "menu:help")],
+        [_btn("⚙️ الإعدادات", "menu:settings")],
     ])
 
 
@@ -1483,6 +1485,11 @@ MENU_KBS = {
 
 async def show_menu(update, ctx, which):
     msg = update.callback_query.message if update.callback_query else update.effective_message
+    if which in ("ai", "ai2") and not await asyncio.to_thread(
+            st_on, update.effective_user.id, "ai"):
+        await msg.reply_text("الذكاء الاصطناعي مقفول في الإعدادات ⚙️ — افتح «الإعدادات» وشغّله.",
+                             reply_markup=kb_main())
+        return
     text = MENU_TEXTS.get(which, MENU_TEXTS["main"])
     kb = MENU_KBS.get(which, kb_main)()
     try:
@@ -2165,6 +2172,10 @@ async def do_frames(update, ctx, every=5):
 
 async def do_slideshow(update, ctx, secs=3):
     msg = update.callback_query.message if update.callback_query else update.effective_message
+    if not await asyncio.to_thread(st_on, update.effective_user.id, "photo_video"):
+        await msg.reply_text("«الفيديو من الصور» مقفول في الإعدادات ⚙️ — افتح «الإعدادات» وشغّله.",
+                             reply_markup=kb_main())
+        return
     pile = _pile(ctx)
     if len(pile) < 2:
         await msg.reply_text("ابعتلي صورتين على الأقل، وبعدين اضغط الزرار تاني.")
@@ -3619,6 +3630,10 @@ def kb_vid():
 
 async def do_photo_video(update, ctx, caption=None):
     msg = update.callback_query.message if update.callback_query else update.effective_message
+    if not await asyncio.to_thread(st_on, update.effective_user.id, "photo_video"):
+        await msg.reply_text("«الفيديو من الصور» مقفول في الإعدادات ⚙️ — افتح «الإعدادات» وشغّله.",
+                             reply_markup=kb_main())
+        return
     photos = (ctx.user_data.get("photos_raw") or [])[-VID_MAX_PHOTOS:]
     if len(photos) < 2:
         pile = _pile(ctx)
@@ -4758,6 +4773,344 @@ async def do_wb_del(update, ctx, slug):
                          reply_markup=kb_sheets())
 
 
+# --------------------------------------------------------------------------
+# settings: one small json per user, safe when the file is missing or broken
+# --------------------------------------------------------------------------
+APP_VERSION = "1.7"
+ST_DIR = os.path.join(WORK, "settings")
+ST_PAGES = (8, 12, 20)
+ST_DEFAULTS = {"digest": False, "watch": True, "group_reply": False,
+               "photo_video": True, "ai": True, "page": 8}
+ST_LABELS = (("digest", "🛒 العروض مرتين يوميًا"), ("watch", "🔔 تنبيه السعر"),
+             ("group_reply", "💬 الرد على الجروبات"), ("photo_video", "🎬 الفيديو من الصور"),
+             ("ai", "🤖 الذكاء الاصطناعي"))
+ST_KEYS = tuple(k for k, _ in ST_LABELS)
+
+
+def _st_path(uid):
+    return os.path.join(ST_DIR, "%d.json" % int(uid))
+
+
+def st_load(uid):
+    """Always returns a full, sane dict: missing file or junk never crashes."""
+    d = dict(ST_DEFAULTS)
+    p = _st_path(uid)
+    try:
+        with open(p, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        try:
+            d["digest"] = bool(deal_state().get("twice"))
+        except Exception:  # noqa: BLE001
+            pass
+        return d
+    except Exception as e:  # noqa: BLE001
+        log.warning("settings unreadable, using defaults: %s", e)
+        try:
+            os.replace(p, p + ".bad")
+        except Exception:  # noqa: BLE001
+            pass
+        return d
+    if not isinstance(raw, dict):
+        return d
+    for k in ST_DEFAULTS:
+        if k not in raw:
+            continue
+        v = raw[k]
+        if k == "page":
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+            if v not in ST_PAGES:
+                continue
+        else:
+            v = bool(v)
+        d[k] = v
+    return d
+
+
+def st_save(uid, d):
+    try:
+        os.makedirs(ST_DIR, exist_ok=True)
+        tmp = _st_path(uid) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        os.replace(tmp, _st_path(uid))
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("settings save failed: %s", e)
+        return False
+
+
+def st_on(uid, key):
+    return bool(st_load(uid).get(key, ST_DEFAULTS.get(key)))
+
+
+def st_toggle(uid, key):
+    d = st_load(uid)
+    if key not in ST_KEYS:
+        return d
+    d[key] = not bool(d.get(key))
+    st_save(uid, d)
+    if key == "digest":
+        try:
+            s = deal_state()
+            s["twice"] = d["digest"]
+            deal_save_state(s)
+        except Exception as e:  # noqa: BLE001
+            log.warning("digest mirror failed: %s", e)
+    return d
+
+
+def st_page(uid):
+    try:
+        return int(st_load(uid).get("page") or 8)
+    except Exception:  # noqa: BLE001
+        return 8
+
+
+def st_cycle_page(uid):
+    d = st_load(uid)
+    try:
+        i = ST_PAGES.index(int(d.get("page") or 8))
+    except ValueError:
+        i = 0
+    d["page"] = ST_PAGES[(i + 1) % len(ST_PAGES)]
+    st_save(uid, d)
+    return d["page"]
+
+
+def st_reset(uid):
+    d = dict(ST_DEFAULTS)
+    st_save(uid, d)
+    try:
+        s = deal_state()
+        s["twice"] = False
+        deal_save_state(s)
+    except Exception:  # noqa: BLE001
+        pass
+    return d
+
+
+def _owner_uid():
+    try:
+        o = deal_state().get("owner")
+        return int(o) if o else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _page_size(uid=None):
+    uid = uid or _owner_uid()
+    return st_page(uid) if uid else 8
+
+
+def _dir_size(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def _human(n):
+    n = float(n or 0)
+    for unit in ("بايت", "كيلو", "ميجا"):
+        if n < 1024 or unit == "ميجا":
+            return ("%d %s" % (n, unit)) if unit == "بايت" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "%d بايت" % n
+
+
+def _built_at():
+    try:
+        return time.strftime("%d/%m %H:%M", time.localtime(os.path.getmtime(os.path.abspath(__file__))))
+    except Exception:  # noqa: BLE001
+        return "؟"
+
+
+def _chan_count():
+    try:
+        return len(_chan_load().get("channels") or [])
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def st_build_text(uid):
+    d = st_load(uid)
+    lines = ["⚙️ الإعدادات", "",
+             "دوس على أي بند تشغّله أو تقفله، والتغيير بيسري على طول.", ""]
+    for key, label in ST_LABELS:
+        on = bool(d.get(key))
+        lines.append("%s %s — %s" % ("✅" if on else "❌", label, "شغال" if on else "مقفول"))
+    lines.append("📄 عروض في الصفحة — %s" % _ar(d.get("page") or 8))
+    lines += ["", "ℹ️ النسخة %s — آخر تحديث %s" % (APP_VERSION, _built_at()),
+              "📚 الشيتات: %s · 📡 القنوات: %s" % (_ar(len(wb_all(uid))), _ar(_chan_count())),
+              "💾 المساحة المستخدمة: %s" % _human(_dir_size(WORK))]
+    if os.path.abspath(MZ_DIR).startswith("/data"):
+        lines.append("📁 الشيت على: قرص دائم (/data) — بيفضل بعد الريستارت")
+    else:
+        lines.append("📁 الشيت على: مساحة مؤقتة (%s) — ممكن تتمسح مع ريستارت" % MZ_DIR)
+    return "\n".join(lines)
+
+
+def kb_set(uid):
+    d = st_load(uid)
+
+    def m(k):
+        return "✅" if d.get(k) else "❌"
+
+    return InlineKeyboardMarkup([
+        [_btn("%s العروض مرتين يوميًا" % m("digest"), "set:t:digest"),
+         _btn("%s تنبيه السعر" % m("watch"), "set:t:watch")],
+        [_btn("%s الرد على الجروبات" % m("group_reply"), "set:t:group_reply"),
+         _btn("%s الفيديو من الصور" % m("photo_video"), "set:t:photo_video")],
+        [_btn("%s الذكاء الاصطناعي" % m("ai"), "set:t:ai"),
+         _btn("📄 الصفحات: %s" % _ar(d.get("page") or 8), "set:page")],
+        [_btn("🗑️ إدارة البيانات", "set:data"), _btn("↩️ رجوع", "menu:main")],
+    ])
+
+
+def kb_set_data():
+    return InlineKeyboardMarkup([
+        [_btn("امسح المتابعات", "set:ask:watch"), _btn("امسح رسايل الجروبات", "set:ask:groups")],
+        [_btn("امسح الشيتات", "set:ask:sheets"), _btn("🔄 إعادة ضبط", "set:ask:reset")],
+        [_btn("↩️ رجوع", "set:main")],
+    ])
+
+
+def kb_set_ask(what):
+    return InlineKeyboardMarkup([
+        [_btn("نعم، امسح", "set:yes:%s" % what), _btn("لأ، سيبها", "set:data")],
+    ])
+
+
+def _groups_rows():
+    rows, size = 0, 0
+    for path in glob.glob(os.path.join(_deal_dir(), "*.jsonl")):
+        size += os.path.getsize(path)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                rows += sum(1 for _ in fh)
+        except OSError:
+            pass
+    return rows, size
+
+
+def st_data_text(uid):
+    rows, size = _groups_rows()
+    watch = len(_watch_load().get("items") or [])
+    return ("🗑️ إدارة البيانات\n\n"
+            "• المتابعات: %s\n• رسايل الجروبات المتخزنة: %s (%s)\n• الشيتات: %s\n\n"
+            "كل حاجة هنا بتتمسح بعد تأكيد، ومفيش رجعة."
+            % (_ar(watch), _ar(rows), _human(size), _ar(len(wb_all(uid)))))
+
+
+async def _show_settings(update, ctx, note=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    text = await asyncio.to_thread(st_build_text, uid)
+    if note:
+        text = note + "\n\n" + text
+    kb = await asyncio.to_thread(kb_set, uid)
+    try:
+        if update.callback_query:
+            await msg.edit_text(text, reply_markup=kb)
+        else:
+            await msg.reply_text(text, reply_markup=kb)
+    except Exception:  # noqa: BLE001
+        try:
+            await msg.reply_text(text, reply_markup=kb)
+        except Exception as e:  # noqa: BLE001
+            log.warning("settings send failed: %s", e)
+
+
+async def _show_data(update, ctx, note=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    text = await asyncio.to_thread(st_data_text, uid)
+    if note:
+        text = note + "\n\n" + text
+    try:
+        await msg.edit_text(text, reply_markup=kb_set_data())
+    except Exception:  # noqa: BLE001
+        await msg.reply_text(text, reply_markup=kb_set_data())
+
+
+CLEAR_ASKS = {
+    "watch": "تمسح كل المتابعات؟ مش هتوصلك تنبيهات سعر تاني لحد ما تضيف غيرها.",
+    "groups": "تمسح كل رسايل الجروبات المتخزنة؟ العروض القديمة هتختفي من القوايم.",
+    "sheets": "تمسح كل الشيتات المحفوظة؟ خد نسخة الأول بـ«نزّل الشيت» لو محتاجها.",
+    "reset": "ترجع الإعدادات زي الأول؟ كل حاجة هتبقى على الافتراضي.",
+}
+
+
+async def on_setting(update, ctx, data):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    parts = data.split(":")
+    act = parts[1] if len(parts) > 1 else "main"
+    if act == "t" and len(parts) > 2 and parts[2] in ST_KEYS:
+        d = await asyncio.to_thread(st_toggle, uid, parts[2])
+        label = dict(ST_LABELS).get(parts[2], parts[2])
+        note = "%s %s" % ("شغّلت" if d.get(parts[2]) else "قفلت", label)
+        await _show_settings(update, ctx, note)
+        return
+    if act == "page":
+        n = await asyncio.to_thread(st_cycle_page, uid)
+        await _show_settings(update, ctx, "📄 الصفحة بقت %s عرض." % _ar(n))
+        return
+    if act == "data":
+        await _show_data(update, ctx)
+        return
+    if act == "ask" and len(parts) > 2 and parts[2] in CLEAR_ASKS:
+        what = parts[2]
+        try:
+            await msg.edit_text(CLEAR_ASKS[what], reply_markup=kb_set_ask(what))
+        except Exception:  # noqa: BLE001
+            await msg.reply_text(CLEAR_ASKS[what], reply_markup=kb_set_ask(what))
+        return
+    if act == "yes" and len(parts) > 2 and parts[2] in CLEAR_ASKS:
+        what = parts[2]
+        note = "تم ✅"
+        try:
+            if what == "watch":
+                w = await asyncio.to_thread(_watch_load)
+                w["items"] = []
+                await asyncio.to_thread(_watch_save, w)
+                note = "مسحت كل المتابعات ✅"
+            elif what == "groups":
+                n = 0
+                for path in glob.glob(os.path.join(_deal_dir(), "*.jsonl")):
+                    try:
+                        os.remove(path)
+                        n += 1
+                    except OSError:
+                        pass
+                note = "مسحت رسايل الجروبات ✅ (%s مصدر)" % _ar(n)
+            elif what == "sheets":
+                n = 0
+                for w in await asyncio.to_thread(wb_all, uid):
+                    if await asyncio.to_thread(wb_delete, uid, w["slug"]):
+                        n += 1
+                ctx.user_data["xlsx"] = None
+                ctx.user_data["wb"] = None
+                note = "مسحت الشيتات ✅ (%s شيت)" % _ar(n)
+            elif what == "reset":
+                await asyncio.to_thread(st_reset, uid)
+                note = "رجعت الإعدادات زي الأول ✅"
+        except Exception as e:  # noqa: BLE001
+            log.warning("settings clear failed: %s", e)
+            note = "حصلت مشكلة وأنا بمسح. جرّب تاني."
+        await _show_settings(update, ctx, note)
+        return
+    await _show_settings(update, ctx)
+
+
 def mz_inv_path(uid):
     """The open workbook: inventory maths always applies to that one sheet."""
     w = wb_active(uid)
@@ -5363,17 +5716,18 @@ def _price_line(it):
     return " · ".join(bits)
 
 
-def deal_page(hours=24, kind="offer", page=0):
-    """One screen of the digest: header, numbered items, 8 per page."""
+def deal_page(hours=24, kind="offer", page=0, size=None):
+    """One screen of the digest: header, numbered items, page size from settings."""
     items = deal_items(hours, kind)
     if not items:
         return "", 0, 0
+    size = max(4, int(size or 8))
     total_found = len(items)
     srcs = len({i.get("src") for i in items})
-    items = items[:DEAL_PAGE * 8]
-    pages = max(1, (len(items) + DEAL_PAGE - 1) // DEAL_PAGE)
+    items = items[:size * 8]
+    pages = max(1, (len(items) + size - 1) // size)
     page = max(0, min(int(page or 0), pages - 1))
-    chunk = items[page * DEAL_PAGE:(page + 1) * DEAL_PAGE]
+    chunk = items[page * size:(page + 1) * size]
     if kind == "deen":
         head = "🕌 %s منشور من %s مصدر" % (_ar(total_found), _ar(srcs))
     else:
@@ -5383,7 +5737,7 @@ def deal_page(hours=24, kind="offer", page=0):
     if pages > 1:
         head += " · صفحة %s من %s" % (_ar(page + 1), _ar(pages))
     lines = [head, ""]
-    for n, it in enumerate(chunk, start=page * DEAL_PAGE + 1):
+    for n, it in enumerate(chunk, start=page * size + 1):
         if kind == "deen":
             lines.append("• %s — %s" % (it["title"], (it.get("src") or "")[:26]))
             continue
@@ -5397,13 +5751,13 @@ def deal_page(hours=24, kind="offer", page=0):
     return "\n".join(lines).strip(), pages, page
 
 
-def deal_digest(hours=24, kind="offer"):
+def deal_digest(hours=24, kind="offer", size=None):
     """Full text, no paging (used by the twice-daily push and tests)."""
-    text, pages, _ = deal_page(hours, kind, 0)
+    text, pages, _ = deal_page(hours, kind, 0, size)
     if not text:
         return ""
     if pages > 1:
-        more = sum(1 for _ in deal_items(hours, kind)) - DEAL_PAGE
+        more = sum(1 for _ in deal_items(hours, kind)) - max(4, int(size or 8))
         text += "\n\nوفيه %s عرض كمان — افتح البوت ودوس «المزيد»." % _ar(more)
     return text
 
@@ -5636,6 +5990,8 @@ async def watch_check(app):
     owner = st.get("owner")
     if not owner:
         return 0
+    if not await asyncio.to_thread(st_on, int(owner), "watch"):
+        return 0
     hits = await asyncio.to_thread(watch_hits)
     sent = 0
     for w, it, key in hits:
@@ -5671,6 +6027,16 @@ async def on_group_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(group_store, chat.id, chat.title, text, sender)
     except Exception as e:  # noqa: BLE001
         log.warning("group capture failed: %s", e)
+    owner = await asyncio.to_thread(_owner_uid)
+    if not owner or not await asyncio.to_thread(st_on, owner, "group_reply"):
+        return
+    low = text.casefold()
+    if "يا بوت" not in low[:24]:
+        return
+    try:
+        await msg.reply_text("وصلني وحفظته 📥")
+    except Exception as e:  # noqa: BLE001
+        log.warning("group reply failed: %s", e)
     return
 
 
@@ -5686,7 +6052,8 @@ def kb_deals():
 async def show_digest(update, ctx, kind="offer", page=0):
     """One screen of the digest, with the المزيد button when there is more."""
     msg = update.callback_query.message if update.callback_query else update.effective_message
-    text, pages, page = await asyncio.to_thread(deal_page, 24, kind, page)
+    text, pages, page = await asyncio.to_thread(
+        deal_page, 24, kind, page, await asyncio.to_thread(st_page, update.effective_user.id))
     if not text:
         empty = ("مفيش عروض متسجلة في آخر ٢٤ ساعة.\n"
                  "لو لسه مضفتنيش في الجروبات: ضيف البوت في الجروب، وقفل Group Privacy من BotFather. "
@@ -5783,9 +6150,9 @@ async def deals_toggle(update, ctx):
         return
     st = await asyncio.to_thread(deal_state)
     st["owner"] = update.effective_chat.id
-    st["twice"] = not bool(st.get("twice"))
     await asyncio.to_thread(deal_save_state, st)
-    if st["twice"]:
+    d = await asyncio.to_thread(st_toggle, update.effective_user.id, "digest")
+    if d.get("digest"):
         await msg.reply_text("تمام ✅ هبعتلك العروض كل يوم الساعة ٩ الصبح و٩ بالليل.",
                              reply_markup=kb_deals())
     else:
@@ -5809,7 +6176,8 @@ async def deals_stat(update, ctx):
         "📊 متخزن عندي %d رسالة (عروض ومنشورات) من %d جروب (%.1f كيلو).\n"
         "بمسح أي حاجة أقدم من ٣ أيام، وبسيب آخر ٣٠٠ رسالة لكل جروب.\n"
         "التقرير التلقائي: %s" % (rows, groups, size / 1024.0,
-                                  "شغال" if st.get("twice") else "مقفول"),
+                                  "شغال" if await asyncio.to_thread(
+                                      st_on, update.effective_user.id, "digest") else "مقفول"),
         reply_markup=kb_deals())
 
 
@@ -5828,7 +6196,9 @@ async def deals_tick(app):
                 await asyncio.to_thread(deal_save_state, st)
     except Exception as e:  # noqa: BLE001
         log.warning("watch refresh: %s", e)
-    if not st.get("twice") or not st.get("owner"):
+    if not st.get("owner"):
+        return
+    if not await asyncio.to_thread(st_on, int(st["owner"]), "digest"):
         return
     lt = time.localtime()
     slot = "am" if lt.tm_hour == 9 else ("pm" if lt.tm_hour == 21 else None)
@@ -5837,8 +6207,9 @@ async def deals_tick(app):
     key = time.strftime("%Y-%m-%d", lt) + slot
     if st.get("last") == key:
         return
-    offers = await asyncio.to_thread(deal_digest, 24, "offer")
-    deen = await asyncio.to_thread(deal_digest, 24, "deen")
+    psize = await asyncio.to_thread(st_page, int(st["owner"]))
+    offers = await asyncio.to_thread(deal_digest, 24, "offer", psize)
+    deen = await asyncio.to_thread(deal_digest, 24, "deen", psize)
     st["last"] = key
     await asyncio.to_thread(deal_save_state, st)
     if not offers and not deen:
@@ -6884,6 +7255,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"تمام، الصوت بقى {which}. ابعتلي الكلام.")
         return
 
+    if data == "menu:settings" or data.startswith("set:"):
+        await on_setting(update, ctx, data)
+        return
+
     if data.startswith("menu:"):
         await show_menu(update, ctx, data.split(":")[1])
         return
@@ -6945,6 +7320,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("ai:"):
+        if not await asyncio.to_thread(st_on, update.effective_user.id, "ai"):
+            await msg.reply_text("الذكاء الاصطناعي مقفول في الإعدادات ⚙️ — افتح «الإعدادات» وشغّله.",
+                                 reply_markup=kb_main())
+            return
         act = data.split(":")[1]
         if act == "script":
             ctx.user_data["await"] = "script"
@@ -7340,6 +7719,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if low.startswith("قارن"):
         await do_compare(update, ctx, low[4:].strip())
         return
+    if word in ("الإعدادات", "اعدادات", "إعدادات", "الاعدادات", "settings"):
+        await _show_settings(update, ctx)
+        return
     if word in ("الشيتاتي", "شيتاتي", "الشيتات", "شيتات"):
         await do_wb_list(update, ctx)
         return
@@ -7400,6 +7782,13 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if awaiting == "merge" and m:
         await update.message.reply_text("لازم تبعتلي ملف صوت. اضغط على 📎 واختار ملف صوتي.")
+        return
+
+    if awaiting in ("script", "letter", "sheetq", "channel", "aivid", "chat") and \
+            not await asyncio.to_thread(st_on, update.effective_user.id, "ai"):
+        ctx.user_data["await"] = None
+        await msg.reply_text("الذكاء الاصطناعي مقفول في الإعدادات ⚙️ — افتح «الإعدادات» وشغّله.",
+                             reply_markup=kb_main())
         return
 
     if awaiting == "script":
