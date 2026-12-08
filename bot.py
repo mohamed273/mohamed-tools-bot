@@ -9374,14 +9374,19 @@ async def post_init(app: Application):
     ])
 
 
-def main():
-    if not TOKEN:
+def build_app(token=None):
+    """Build the Application and register every handler. No network, no polling.
+
+    main() calls this, and the boot check in tests.py calls it with a fake
+    token: a handler that a module move forgot to keep raises NameError here,
+    at test time, instead of on his first message in production.
+    """
+    token = token or TOKEN
+    if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing")
-    mode = os.environ.get("MODE", "polling").strip().lower()
-    public_url = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
     app = (
         Application.builder()
-        .token(TOKEN)
+        .token(token)
         .concurrent_updates(True)
         .post_init(post_init)
         .build()
@@ -9422,6 +9427,13 @@ def main():
     app.add_handler(MessageHandler(
         filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION), on_group_msg))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    return app
+
+
+def main():
+    mode = os.environ.get("MODE", "polling").strip().lower()
+    public_url = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    app = build_app()
     if mode == "webhook" and public_url.startswith("https://"):
         path = "/tg/" + str(abs(hash(TOKEN)) % 10 ** 12)
         log.info("ffmpeg=%s ffprobe=%s", FFMPEG, FFPROBE)

@@ -1653,6 +1653,22 @@ def t_selftest():
     return tail[0]
 
 
+def t_boot_registers():
+    """A cold start must build the app and register every handler.
+
+    Import and selftest both stop short of main(), so a handler that a module
+    move forgot to keep only blew up in production. This walks the same path
+    main() does, with a fake token and no network, and stops before polling.
+    """
+    app = B.build_app("123456:TESTTOKEN")
+    handlers = app.handlers[0]
+    assert handlers, "no handlers registered"
+    for h in handlers:
+        cb = getattr(h, "callback", None)
+        assert callable(cb), "handler without a callable callback: %r" % (h,)
+    return "%d handler(s) registered, every callback resolves" % len(handlers)
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -1667,6 +1683,7 @@ def main():
            "png": fixture_image(os.path.join(TMP, "invoice.png")),
            "mp4": fixture_mp4(os.path.join(TMP, "clip.mp4"))}
 
+    check("boot: cold start builds and registers", t_boot_registers)
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)

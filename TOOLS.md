@@ -1,15 +1,16 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-08 19:06.
+اتولّد من `python3 tests.py --online` في 2026-12-08 19:07.
 
-## شغال (78)
+## شغال (79)
 
 | الأداة | الدليل |
 | --- | --- |
-| jobs: quality button binding | lnk:abb6bc:q720, legacy kept (0.0s) |
+| boot: cold start builds and registers | 12 handler(s) registered, every callback resolves (0.0s) |
+| jobs: quality button binding | lnk:879df0:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
-| ops: log + stats | 25 kinds, 400 rows logged (0.3s) |
+| ops: log + stats | 25 kinds, 400 rows logged (0.2s) |
 | storage: route stated | 💾 التخزين: مساحة مؤقتة (/tmp/botwork) — ممكن يتمسح مع أي ريستارت (0.0s) |
 | storage: backup roundtrip | 15 files zipped, 15 restored, cookies excluded (0.0s) |
 | storage: backup refuses traversal | ../ refused (0.0s) |
@@ -47,12 +48,12 @@
 | media: 9:16 | 720x1280 (0.2s) |
 | media: gif | 132467 bytes (0.0s) |
 | guard: refuse internal addresses | 23/23 refused (0.0s) |
-| guard: public sites still allowed | public http/https still allowed (0.1s) |
+| guard: public sites still allowed | public http/https still allowed (0.0s) |
 | guard: link message | اللينك ده بيوصّل لعنوان جوّه السيرفر نفسه، ومش هينفع أفتحه م (0.0s) |
 | guard: download lane | download lane refused before writing (0.0s) |
 | guard: redirect hop | redirect to 169.254.169.254 refused (0.5s) |
 | guard: response size cap | 3145728 bytes, capped at 3145728 (0.5s) |
-| guard: normal page fetch | bbc arabic: 594191 chars (0.3s) |
+| guard: normal page fetch | bbc arabic: 594050 chars (0.0s) |
 | files: one list of what he keeps | 6 files, kinds ['archive', 'dl', 'sheet'] (0.0s) |
 | files: rename + delete | renamed, refused empty + duplicate, deleted once (0.0s) |
 | files: delete a sheet | sheet folder removed (0.0s) |
@@ -65,25 +66,25 @@
 | sites: registry files valid | 15 sites, 6 host cases (0.0s) |
 | sites: bad file skipped | five bad files refused, a good one accepted (0.0s) |
 | sites: lanes + flags honoured | archive: ytdlp only; site flags reach yt-dlp (0.0s) |
-| sites: new site through registry | أرشيف الإنترنت via ytdlp (lanes tried: ['محفوظ']) (0.5s) |
+| sites: new site through registry | أرشيف الإنترنت via ytdlp (lanes tried: ['محفوظ']) (0.6s) |
 | deen: section fully removed | routes, buttons and the classifier kind are gone; offers still classif (0.0s) |
 | sites: samples match the registry | 9 samples, all in the registry (0.0s) |
-| sites: samples still resolve | 8 samples resolved, cookies-only ones skipped (20.3s) |
+| sites: samples still resolve | 8 samples resolved, cookies-only ones skipped (19.5s) |
 | cache: one entry per link | one entry per link, old host rows dropped (0.0s) |
 | cache: ttl, cap, clear | ttl drops old rows, cap keeps 200, clear empties it (0.0s) |
 | cache: shown and clearable | stats line + a confirm-guarded clear button (0.0s) |
-| resources: numbers in stats | ram 180 MB of 256, bot folder 16 MB (0.0s) |
+| resources: numbers in stats | ram 175 MB of 256, bot folder 16 MB (0.0s) |
 | resources: warn once | one per crossing, re-armed after it drops (0.0s) |
 | resources: message + next step | one message, with the files screen as the next step (0.0s) |
 | helpers: one parser, one escaper | one _num, one _esc, sheet stats clean (0.0s) |
 | media: file named after the video | title kept, separators stripped, empty and dots fall back (0.0s) |
 | ops: one home for the log | one writer, same objects (0.0s) |
 | playlist: cap + bounded probe | default 5, cycles (3, 5, 10, 20), probe bounded at 25 (0.0s) |
-| playlist: real set resolves | 11 items via pattern, count 11 (19.3s) |
+| playlist: real set resolves | 11 items via pattern, count 11 (18.9s) |
 | http: one way out | no raw urlopen, guard applies, reads capped (0.5s) |
-| lane: yt-dlp | title: Video by instagram (2.5s) |
-| lane: page | 1 route(s) (0.3s) |
-| lane: gallery-dl | 10 image(s) in 0.7s (0.7s) |
+| lane: yt-dlp | title: Video by instagram (2.0s) |
+| lane: page | 1 route(s) (0.2s) |
+| lane: gallery-dl | 10 image(s) in 0.6s (0.6s) |
 
 ## مش متجرب (8)
 
