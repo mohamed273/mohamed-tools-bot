@@ -1859,6 +1859,52 @@ def _all_uids():
         return []
 
 
+# A download id is uuid4().hex[:6], so a job folder is six hex characters under a
+# numeric user folder. Anything else in there is not ours to delete.
+JOB_DIR_RX = re.compile(r"^[0-9a-f]{6}$")
+JOB_KEEP_HOURS = int(os.environ.get("JOB_KEEP_HOURS", "6") or 6)
+
+
+def sweep_old_jobs(keep_hours=None, now=None):
+    """Delete job folders nothing will ever finish, and say how much came back.
+
+    A redeploy empties DL_JOBS, so the cleanup that runs when a new job starts can
+    never reach the folders the old process left behind: they sit on the disk until
+    it fills. This sweeps them by age instead. It only touches six-hex folders under
+    numeric user folders, never the archive and never his saved files, and it skips
+    anything a job in this process still owns.
+    """
+    keep = JOB_KEEP_HOURS if keep_hours is None else max(1, int(keep_hours))
+    cutoff = (time.time() if now is None else now) - keep * 3600
+    live = {(str(j.get("uid")), str(j.get("id"))) for j in DL_JOBS.values()}
+    removed = freed = 0
+    for uid in _all_uids():
+        root = os.path.join(WORK, uid)
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            if not JOB_DIR_RX.match(name) or (uid, name) in live:
+                continue
+            path = os.path.join(root, name)
+            try:
+                if not os.path.isdir(path) or os.path.getmtime(path) >= cutoff:
+                    continue
+                size = storage._dir_size(path)
+                shutil.rmtree(path, ignore_errors=True)
+                if os.path.exists(path):
+                    continue
+                removed += 1
+                freed += size
+            except OSError as e:
+                log.warning("job sweep skipped %s: %s", path, str(e)[:100])
+    if removed:
+        ops_log("jobs:sweep", True, 0.0, "%d dirs, %s" % (removed, mb(freed)))
+        log.info("swept %d old job dir(s), %s freed", removed, mb(freed))
+    return removed, freed
+
+
 async def sweep_stale_downloads(app):
     """After a restart, tell him the download died instead of leaving him waiting."""
     for uid in _all_uids():
@@ -4898,6 +4944,10 @@ async def res_loop(app):
     await asyncio.sleep(45)
     while True:
         try:
+            await asyncio.to_thread(sweep_old_jobs)
+        except Exception as e:  # noqa: BLE001
+            log.warning("old job sweep: %s", e)
+        try:
             await res_check(app)
         except Exception as e:  # noqa: BLE001
             log.warning("resource check: %s", e)
@@ -7794,6 +7844,11 @@ async def post_init(app: Application):
         await sweep_stale_downloads(app)
     except Exception as e:  # noqa: BLE001
         log.warning("stale download sweep failed: %s", e)
+    try:
+        # folders the previous process left behind: nothing will ever finish them
+        await asyncio.to_thread(sweep_old_jobs)
+    except Exception as e:  # noqa: BLE001
+        log.warning("old job sweep failed: %s", e)
     await app.bot.set_my_commands([
         BotCommand("start", "ابدأ من هنا"),
         BotCommand("help", "كل اللي البوت بيعمله"),

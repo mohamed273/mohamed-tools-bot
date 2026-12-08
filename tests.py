@@ -1930,6 +1930,46 @@ def t_dlseg_resume():
     return "resume only on a matching validator, and only from a 206"
 
 
+def t_old_job_dirs_swept():
+    """A redeploy's leftovers go by age; a running job, his archive and odd names stay."""
+    root = os.path.join(B.WORK, "tests", "sweep")
+    shutil.rmtree(root, ignore_errors=True)
+    uid = os.path.join(root, "424242")
+    os.makedirs(uid)
+    old = os.path.join(uid, "a1b2c3")          # an old job folder
+    running = os.path.join(uid, "0f0f0f")      # old, but still owned by a live job
+    fresh = os.path.join(uid, "d4e5f6")        # a job folder from a moment ago
+    odd = os.path.join(uid, "archive")         # not a job name, so not ours to delete
+    saved = os.path.join(root, "archive", "424242")   # his saved files
+    for d in (old, running, fresh, odd, saved):
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "f.bin"), "wb") as fh:
+            fh.write(b"x" * 2048)
+    past = time.time() - 30 * 3600
+    for p in (old, running, odd, saved):
+        os.utime(p, (past, past))
+
+    real_work, real_jobs = B.WORK, dict(B.DL_JOBS)
+    B.WORK = root
+    B.DL_JOBS["zzzzzz"] = {"id": "0f0f0f", "uid": 424242, "created": time.time()}
+    try:
+        removed, freed = B.sweep_old_jobs(keep_hours=6)
+    finally:
+        B.WORK = real_work
+        B.DL_JOBS.clear()
+        B.DL_JOBS.update(real_jobs)
+
+    assert removed == 1, "swept %d folders, wanted exactly the one old job folder" % removed
+    assert not os.path.exists(old), "the old job folder survived"
+    assert os.path.isdir(running), "a folder a live job still owns was deleted"
+    assert os.path.isdir(fresh), "a folder from a moment ago was deleted"
+    assert os.path.isdir(odd), "a folder that is not a job name was deleted"
+    assert os.path.isdir(saved), "the archive was touched"
+    assert freed >= 2048, "the freed size was not counted: %r" % freed
+    shutil.rmtree(root, ignore_errors=True)
+    return "1 old folder swept (%d bytes); live, fresh, odd and archive kept" % freed
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -1954,6 +1994,7 @@ def main():
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)
+    check("jobs: old folders swept by age", t_old_job_dirs_swept)
     check("ops: log + stats", t_ops_log)
     check("storage: route stated", t_storage_route)
     check("storage: backup roundtrip", t_backup_roundtrip)
