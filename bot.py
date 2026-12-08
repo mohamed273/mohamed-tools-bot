@@ -6820,6 +6820,8 @@ def kb_fm_home(uid):
                if j.get("uid") == uid and j.get("state") in ("queued", "running")]
     if running:
         buttons.append([_btn("⏳ الشغل الشغال", "fm:jobs")])
+    if rows:
+        buttons.append([_btn("🔎 دوّر باسم الملف", "fm:find")])
     buttons.append([_btn("↩️ رجوع", "menu:files")])
     return InlineKeyboardMarkup(buttons)
 
@@ -6848,6 +6850,29 @@ def kb_fm_kind(uid, kind, page=0):
         buttons.append(nav)
     buttons.append([_btn("↩️ ملفاتي", "fm:home")])
     return InlineKeyboardMarkup(buttons), rows, page, pages
+
+
+def _fm_norm(text):
+    """Fold the letters he types loosely: أ إ آ ا, ى ي, ة ه, and case."""
+    t = str(text or "").strip().casefold()
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("_", " ")):
+        t = t.replace(a, b)
+    return " ".join(t.split())
+
+
+def fm_search(uid, query, limit=10):
+    """Find a file he sent before by part of its name."""
+    q = _fm_norm(query)
+    if not q:
+        return []
+    return [r for r in fm_index(uid) if q in _fm_norm(r["name"])][:limit]
+
+
+def kb_fm_search(rows):
+    buttons = [[_btn("%s · %s" % (r["name"][:24], _human(r["size"])), "fm:i:" + r["key"])]
+               for r in rows]
+    buttons.append([_btn("🔎 دوّر تاني", "fm:find"), _btn("↩️ ملفاتي", "fm:home")])
+    return InlineKeyboardMarkup(buttons)
 
 
 def fm_item_text(row):
@@ -6894,6 +6919,12 @@ async def on_fm(update, ctx, data):
             [[_btn("✖️ إلغاء تنزيل", "job:x:" + j["id"])] for j in running]
             + [[_btn("↩️ ملفاتي", "fm:home")]])
         await edit_status(msg, "\n".join(lines), markup=kb)
+        return
+
+    if act == "find":
+        ctx.user_data["await"] = "fm_find"
+        await msg.reply_text(
+            "اكتب جزء من اسم الملف وأنا أدوّر عليه (مثال: فاتورة، أو فيديو، أو ٣).")
         return
 
     if act == "k":
@@ -9850,6 +9881,19 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     awaiting = ctx.user_data.get("await")
     m = ctx.user_data.get("media")
+
+    if awaiting == "fm_find":
+        ctx.user_data["await"] = None
+        hits = await asyncio.to_thread(fm_search, update.effective_user.id, text)
+        if not hits:
+            await update.message.reply_text(
+                "مفيش ملف بالاسم ده.\n"
+                "جرّب جزء أقصر من الاسم، أو افتح «🗂️ ملفاتي» وتصفح بالتاريخ.",
+                reply_markup=kb_fm_home(update.effective_user.id))
+            return
+        head = ("🔎 لقيت %s ملف:" % _ar(len(hits))) if len(hits) > 1 else "🔎 لقيت ملف واحد:"
+        await update.message.reply_text(head, reply_markup=kb_fm_search(hits))
+        return
 
     if awaiting == "fm_rename":
         key = ctx.user_data.get("fm_key") or ""

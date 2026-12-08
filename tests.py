@@ -630,6 +630,24 @@ def t_files_menu():
     return "%d files over %d pages" % (len(rows), pages)
 
 
+def t_files_search():
+    """Finding a file by part of its name works, even with letters typed loosely."""
+    d = os.path.join(B.WORK, str(UID), "jobs", "j3")
+    os.makedirs(d, exist_ok=True)
+    for name in ("فاتورة-مارس.pdf", "فاتورة-ابريل.pdf", "فيديو-المخزن.mp4"):
+        with open(os.path.join(d, name), "wb") as fh:
+            fh.write(b"q")
+    hits = B.fm_search(UID, "فاتوره")
+    assert len(hits) == 2, [h["name"] for h in hits]
+    assert B.fm_search(UID, "فيديو"), "plain word missed"
+    assert not B.fm_search(UID, "مفيش-كده"), "matched a name that is not there"
+    assert B.fm_search(UID, "   ") == [], "empty query returned files"
+    keys = [b.callback_data for r in B.kb_fm_search(hits).inline_keyboard for b in r]
+    assert all(("fm:i:" + h["key"]) in keys for h in hits), keys
+    shutil.rmtree(d, ignore_errors=True)
+    return "2 of 3 found by a loosely typed name"
+
+
 def t_jobs_survive_restart():
     """A download that dies with a restart leaves a note, and boot tells him instead of silence."""
     jid = "jrestart1"
@@ -1139,6 +1157,7 @@ def main():
     check("files: rename + delete", t_files_rename_delete)
     check("files: delete a sheet", t_files_sheet_delete)
     check("files: menu + paging", t_files_menu)
+    check("files: find by name", t_files_search)
     check("jobs: survive a restart", t_jobs_survive_restart)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
