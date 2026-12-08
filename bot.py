@@ -544,7 +544,14 @@ SITE_NAMES = (
     ("instagram", "إنستجرام"),
     ("twitter", "تويتر"),
     ("x.com", "تويتر"),
+    ("pinterest", "بينترست"),
+    ("soundcloud", "ساوند كلاود"),
+    ("reddit", "ريديت"),
+    ("threads", "ثريدز"),
+    ("snapchat", "سناب شات"),
 )
+# the sites that answer a plain link from a server, measured one by one
+LINK_OK = "يوتيوب، إنستجرام، بينترست، إكس (تويتر)، ساوند كلاود، تيك توك"
 
 
 def site_name(url):
@@ -593,6 +600,7 @@ async def run_ydl(args, timeout, on_line=None):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=_ydl_env(),
+            limit=8 * 1024 * 1024,  # -J prints one huge json line
         )
     except FileNotFoundError as e:
         return 127, "yt-dlp could not start: %s" % e, False
@@ -610,6 +618,8 @@ async def run_ydl(args, timeout, on_line=None):
                 raw = await asyncio.wait_for(proc.stdout.readline(), timeout=min(left, 30))
             except asyncio.TimeoutError:
                 continue
+            except ValueError:  # a line longer than the buffer: stop reading, keep what we have
+                break
             if not raw:
                 break
             line = raw.decode("utf-8", "replace").rstrip()
@@ -632,7 +642,8 @@ async def run_ydl(args, timeout, on_line=None):
 
 async def ydl_probe(url):
     """Read the link's metadata. Returns (info, state, raw) with state in ok/timeout/error."""
-    rc, out, killed = await run_ydl(["-J", "--skip-download", url], YDL_PROBE_TIMEOUT)
+    rc, out, killed = await run_ydl(
+        ["-J", "--skip-download"] + _ydl_site_args(url) + [url], YDL_PROBE_TIMEOUT)
     if killed:
         return None, "timeout", out
     for line in reversed(out.splitlines()):
@@ -643,6 +654,33 @@ async def ydl_probe(url):
             except Exception:  # noqa: BLE001
                 continue
     return None, "error", out
+
+
+def _host_of(url):
+    try:
+        return (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_youtube(url):
+    host = _host_of(url)
+    return "youtube.com" in host or "youtu.be" in host
+
+
+def _ydl_site_args(url):
+    """Per-site flags this host needs. YouTube's default client wants a JS runtime we do not ship."""
+    if _is_youtube(url):
+        return ["--extractor-args", "youtube:player_client=android"]
+    return []
+
+
+def _ydl_format(url, want):
+    if want == "a":
+        return "ba/b"
+    if _is_youtube(url):
+        return "b[ext=mp4]/b"
+    return YDL_FORMAT_VIDEO
 
 
 def ydl_reason(raw, state, site=""):
@@ -657,8 +695,17 @@ def ydl_reason(raw, state, site=""):
     if "unexpected response" in low or "403" in low or "forbidden" in low or "blocked" in low:
         return ("%s بيحجب السيرفرات المجانية. جرّب لينك تاني، أو نزّله على تليفونك "
                 "وابعتهولي الملف." % where)
+    if "account authentication is required" in low or "registered users" in low \
+            or "use --cookies" in low or "cookies-from-browser" in low \
+            or "login required" in low or "authentication" in low:
+        return ("%s بيدي المحتوى للمسجلين بس، فمش هينفع من غير تسجيل دخول من السيرفر. "
+                "نزّله على تليفونك وابعتهولي الملف وأنا أشتغل عليه عادي." % where)
+    if "unable to extract" in low or "cannot parse data" in low:
+        return ("%s غيّر صفحته والأداة محتاجة تحديث عشان تقراها. "
+                "نزّله على تليفونك وابعتهولي الملف." % where)
     if "unsupported url" in low:
-        return "اللينك ده مش مدعوم."
+        return ("الموقع ده مش مدعوم للتنزيل المباشر 🙏 نزّله من تليفونك وابعتهولي الملف، "
+                "وأنا أقصّه وأضغطه وأحوّله زي أي فيديو.\nاللي شغال باللينك على طول: %s." % LINK_OK)
     if "private" in low or "unavailable" in low or "removed" in low or "not available" in low:
         return "الفيديو مش متاح (خاص، محذوف، أو ممنوع في المنطقة)."
     if "requested format is not available" in low:
@@ -833,11 +880,13 @@ async def _grab(link, want, outdir, stamp, status):
                 state["pct"], state["at"] = pct, now
                 await edit_status(status, "بنزّل... %d%% ⏳" % int(pct))
 
-        common = ["--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl]
+        common = (_ydl_site_args(link["url"])
+                  + ["--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl])
         if want == "a":
             args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [link["url"]]
         else:
-            args = ["-f", YDL_FORMAT_VIDEO, "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [link["url"]]
+            args = (["-f", _ydl_format(link["url"], want),
+                     "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [link["url"]])
         rc, out, killed = await run_ydl(args, YDL_TIMEOUT, on_line)
         made = []
         for name in sorted(os.listdir(outdir)):
