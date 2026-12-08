@@ -1392,6 +1392,28 @@ def page_routes(url, deadline=None):
         if _media_ok(u):
             add("generic", u)
             break
+    # Last: the publisher's own structured data. Some sites name the stream only in
+    # JSON-LD, with no file extension to spot in the html, so the scan above misses
+    # it. Lowest priority, and only a URL the guard allows. Idea from his file.
+    for blob in re.findall(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>',
+                           page, re.S | re.I):
+        try:
+            data = json.loads(blob.strip())
+        except Exception:  # noqa: BLE001
+            continue
+        for obj in (data if isinstance(data, list) else [data]):
+            if not isinstance(obj, dict):
+                continue
+            for key in ("contentUrl", "embedUrl"):
+                cand = obj.get(key)
+                if not isinstance(cand, str) or not cand.strip():
+                    continue
+                full = urllib.parse.urljoin(url, cand.strip())
+                if full.startswith(("http://", "https://")) and not url_problem(full):
+                    add("jsonld", full)
+            name = obj.get("name")
+            if not title and isinstance(name, str) and name.strip():
+                title = name.strip()[:120]
     return {"title": title, "dur": dur, "routes": routes}
 
 
@@ -1414,7 +1436,8 @@ CASCADE_BUDGET = 28
 RESOLVE_HARD = 30          # the whole resolve can never run longer than this
 RETRY_BUDGET = 12          # the one extra attempt before we answer
 TRIED_AR = {"ytdlp": "الأداة", "bbc": "واجهة بي بي سي", "pattern": "وسوم الصفحة",
-            "iframe": "الإطار", "generic": "البحث في الصفحة", "direct": "تحميل مباشر"}
+            "iframe": "الإطار", "generic": "البحث في الصفحة", "direct": "تحميل مباشر",
+            "jsonld": "بيانات الصفحة المنظمة"}
 
 
 MEMO_DROP = ("utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",

@@ -1031,6 +1031,44 @@ def t_ops_single_home():
     return "one writer, same objects"
 
 
+def t_jsonld_route():
+    """A publisher that names its stream only in JSON-LD, with no file extension, is still found."""
+    import http.server
+
+    body = (b'<html><head><title>page</title>'
+            b'<script type="application/ld+json">'
+            b'{"@type":"VideoObject","name":"Clip","contentUrl":"/stream/abc123"}'
+            b'</script></head><body></body></html>')
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/p":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = N.PRIVATE_NETS
+    try:
+        N.PRIVATE_NETS = _loopback_allowed()
+        got = B.page_routes("http://127.0.0.1:%d/p" % port)
+        urls = [u for _, u in got["routes"]]
+        assert any(u.endswith("/stream/abc123") for u in urls), urls
+        assert ("jsonld", "http://127.0.0.1:%d/stream/abc123" % port) in got["routes"], got["routes"]
+    finally:
+        N.PRIVATE_NETS = saved
+        srv.shutdown()
+    return "extension-less contentUrl found through json-ld"
+
+
 def t_sheets_calc_home():
     """The workbook reading helpers live in one module now, and they still read a sheet."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
@@ -1661,6 +1699,7 @@ def main():
     check("storage: one home for paths and backup", t_storage_single_home)
     check("ui: one home for the keyboards", t_keyboards_single_home)
     check("sheets: one home for the reading helpers", t_sheets_calc_home)
+    check("links: json-ld stream found", t_jsonld_route)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)
     check("qr: generate", t_qr)
