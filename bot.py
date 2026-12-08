@@ -400,6 +400,26 @@ def kb_after_tts():
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
+CMDS_TEXT = (
+    "*الأوامر اللي تكتبها بنفسك:*\n"
+    "• العروض — عروض آخر ٢٤ ساعة من القنوات والجروبات\n"
+    "• قارن سامسونج 65 — يقارن نفس المنتج بين المصادر ويقولك الأرخص\n"
+    "• بلغني لما سامسونج 65 ينزل تحت 25000 — متابعة سعر\n"
+    "• متابعاتي — قايمة المتابعات\n"
+    "• شيل متابعة سامسونج — تشيل متابعة\n"
+    "• قنواتي — قايمة القنوات\n"
+    "• ضيف قناة https://t.me/اسم — تضيف قناة\n"
+    "• شيل قناة الاسم — تشيل قناة\n"
+    "• حدّث القنوات — تقرا القنوات دلوقتي\n"
+    "• المخزن — حالة شيت المخزن المحفوظ\n"
+    "• الناقص — اللي محتاج تشتريه\n"
+    "• رز = 5 — تظبط كمية صنف\n"
+    "• القرآن — منشورات دينية من الجروبات والقنوات\n"
+    "• آية اليوم / أذكار / مواقيت الصلاة\n"
+    "• /menu — القايمة من الأول\n"
+)
+
+
 HELP_TEXT = (
     "أهلاً يا محمد 👋\n\n"
     "ابعتلي أي فيديو أو ملف صوت، وأنا أعمل عليه اللي تحبه. أو اكتب أي كلام عربي "
@@ -428,7 +448,10 @@ HELP_TEXT = (
     "• الكتابة على الصورة (اسم أو لوجو)\n"
     "• معلومات أي ملف بالتفصيل\n"
     "• النص ← صوت بسرعات مختلفة\n"
-    "• اعمل صورة من وصف بالكلام (واقعي / كرتون / أنمي / ٣د / بوستر)\n\n"
+    "• اعمل صورة من وصف بالكلام (واقعي / كرتون / أنمي / ٣د / بوستر)\n"
+    "• شغل المخزن: عدّل شيت، داش بورد، رسوم، تنسيق، جدول ملخص، اسأل الشيت، "
+    "ومخزن محفوظ يحسبلك الناقص\n"
+    "• عروض من قنواتك وجروباتك، ومقارنة نفس المنتج بينهم، وتنبيه لما السعر ينزل\n\n"
     "اكتب /menu في أي وقت تفتح القائمة من الأول.\n\n"
     "*حدود لازم تعرفها:*\n"
     "• أقصى ملف تبعتلياه 20 ميجا (ده حد تيليجرام نفسه، مش البوت).\n"
@@ -1246,64 +1269,167 @@ def _btn(label, data):
     return InlineKeyboardButton(label, callback_data=data)
 
 
+# Every level: one-line text + its own buttons. No feature appears twice.
+MENU_TEXTS = {
+    "main": "اختار القسم اللي محتاجه 👇",
+    "makhzan": "🏪 شغل المخزن\nكل حاجة الإكسل والمخزن هنا 👇",
+    "makhzan2": "🏪 شغل المخزن\nباقي أدوات الشيت 👇",
+    "deals": "🛒 العروض\nكل اللي وصل من قنواتك وجروباتك 👇",
+    "ai": "🤖 ذكاء اصطناعي\nاختار الأداة 👇",
+    "ai2": "🤖 ذكاء اصطناعي\nباقي الأدوات 👇",
+    "files": "🖼️ الملفات\nابعت الملف أو الصور، وبعدين اختار 👇",
+    "video": "🎬 فيديو\nابعت الفيديو الأول، وبعدين اختار 👇",
+    "video2": "🎬 فيديو\nباقي أوامر الفيديو 👇",
+    "audio": "🎵 صوت\nابعت الملف الصوتي الأول 👇",
+    "photos": "🖼️ صور\nابعت الصور الأول، وبعدين اختار 👇",
+    "docs": "📄 مستندات\nصور ← مستند، مستند ← صور، ودمج 👇",
+    "tools": "🧰 أدوات صغيرة 👇",
+    "deen": "🕌 إسلاميات\nاختار 👇",
+    "help": "ℹ️ المساعدة 👇",
+}
+
+
 def kb_main():
     return InlineKeyboardMarkup([
+        [_btn("🏪 شغل المخزن", "menu:makhzan"), _btn("🛒 العروض", "menu:deals")],
+        [_btn("🤖 ذكاء اصطناعي", "menu:ai"), _btn("🖼️ الملفات", "menu:files")],
+        [_btn("🕌 إسلاميات", "menu:deen"), _btn("ℹ️ المساعدة", "menu:help")],
+    ])
+
+
+def kb_menu_makhzan():
+    return InlineKeyboardMarkup([
+        [_btn("✍️ عدّل الشيت", "xl:ask")],
+        [_btn("🎛️ داش بورد", "xl:dash"), _btn("📊 رسم بياني", "xl:chart")],
+        [_btn("🎨 نسّق الشيت", "xl:fmt"), _btn("🧮 جدول ملخص", "xl:sum")],
+        [_btn("🏪 المخزن", "mz:stock"), _btn("➕ كمان", "menu:makhzan2")],
+        [_btn("↩️ رجوع", "menu:main")],
+    ])
+
+
+def kb_menu_makhzan2():
+    return InlineKeyboardMarkup([
+        [_btn("📊 اسأل الشيت", "ai:sheet"), _btn("👀 اعرض الجدول", "xl:view")],
+        [_btn("🧹 نضّف الصفوف", "xl:clean"), _btn("🗂️ ادمج الشيتات", "xl:merge")],
+        [_btn("📄 حوّله نص", "xl:csv"), _btn("📄 حوّله مستند", "xl:pdf")],
+        [_btn("📜 ماكرو", "xl:macro")],
+        [_btn("↩️ رجوع", "menu:makhzan")],
+    ])
+
+
+def kb_menu_deals():
+    return InlineKeyboardMarkup([
+        [_btn("🛒 عروض النهارده", "deals:now")],
+        [_btn("🔍 قارن منتج", "deals:compare"), _btn("👀 متابعاتي", "deals:watch")],
+        [_btn("📡 قنواتي", "deals:chans"), _btn("🔄 حدّث القنوات", "deals:refresh")],
+        [_btn("⏰ ابعتهم مرتين", "deals:twice"), _btn("📊 كام رسالة", "deals:stat")],
+        [_btn("↩️ رجوع", "menu:main")],
+    ])
+
+
+def kb_menu_ai():
+    return InlineKeyboardMarkup([
+        [_btn("🎬 اكتب سكريبت", "ai:script"), _btn("📝 لخّص مستند", "ai:sum")],
+        [_btn("📄 خطاب رسمي", "ai:letter"), _btn("💬 كلمني", "ai:chat")],
+        [_btn("🎨 اعمل صورة", "x:img"), _btn("➕ كمان", "menu:ai2")],
+        [_btn("↩️ رجوع", "menu:main")],
+    ])
+
+
+def kb_menu_ai2():
+    return InlineKeyboardMarkup([
+        [_btn("📢 إدارة القناة", "ai:channel"), _btn("🎬 فيديو من نص", "ai:aivid")],
+        [_btn("🧠 وصف الصورة", "x:revprompt"), _btn("🔤 ترجمة", "x:tr")],
+        [_btn("🖼️ ترجمة صورة", "x:imgtr"), _btn("🔊 نص لصوت", "x:tts")],
+        [_btn("↩️ رجوع", "menu:ai")],
+    ])
+
+
+def kb_menu_files():
+    return InlineKeyboardMarkup([
         [_btn("🎬 فيديو", "menu:video"), _btn("🎵 صوت", "menu:audio")],
-        [_btn("🖼️ صور وملفات", "menu:files"), _btn("🧰 أدوات", "menu:tools")],
-        [_btn("🤖 ذكاء اصطناعي", "menu:ai")],
-        [_btn("ℹ️ كل اللي البوت بيعمله", "menu:help")],
+        [_btn("🖼️ صور", "menu:photos"), _btn("📄 مستندات", "menu:docs")],
+        [_btn("🎬 فيديو من صور", "vid:go"), _btn("💾 الأرشيف", "x:archive")],
+        [_btn("🧰 أدوات صغيرة", "menu:tools")],
+        [_btn("↩️ رجوع", "menu:main")],
     ])
 
 
-def kb_video_menu():
+def kb_menu_video():
     return InlineKeyboardMarkup([
-        [_btn("🎬 MP4", "op:mp4"), _btn("🔊 MP3", "op:mp3"), _btn("🗜️ ضغط", "op:compress")],
-        [_btn("✂️ قص", "op:trim"), _btn("📐 مقاس", "op:aspect"), _btn("⏩ سرعة", "op:speed")],
-        [_btn("🖼️ صورة", "op:frame"), _btn("🎞️ GIF", "op:gif"), _btn("🔄 تدوير", "op:rotate")],
-        [_btn("🔇 بدون صوت", "op:mute"), _btn("🎵 دمج صوت", "op:merge"), _btn("ℹ️ معلومات", "x:info")],
-        [_btn("🎞️ إطارات", "x:frames"), _btn("🔁 صيغة تانية", "x:fmt")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("🔁 غيّر الصيغة", "x:fmtmenu:v")],
+        [_btn("🗜️ اضغط", "op:compress"), _btn("✂️ اقص", "op:trim")],
+        [_btn("📐 غيّر المقاس", "op:aspect"), _btn("⏩ سرّع", "op:speed")],
+        [_btn("🎞️ صورة متحركة", "op:gif"), _btn("➕ كمان", "menu:video2")],
+        [_btn("↩️ رجوع", "menu:files")],
     ])
 
 
-def kb_audio_menu():
+def kb_menu_video2():
     return InlineKeyboardMarkup([
-        [_btn("🔊 MP3", "op:mp3"), _btn("💿 WAV", "op:wav"), _btn("🎧 OGG", "op:ogg")],
-        [_btn("🎙️ رسالة صوتية", "op:voice"), _btn("⏩ سرعة", "op:speed")],
-        [_btn("ℹ️ معلومات", "x:info"), _btn("🔁 صيغة تانية", "x:fmt")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("🖼️ اطلع صورة", "op:frame"), _btn("🎞️ اطلع إطارات", "x:frames")],
+        [_btn("🔄 لف الفيديو", "op:rotate"), _btn("🔇 شيل الصوت", "op:mute")],
+        [_btn("🎵 حط موسيقى", "op:merge")],
+        [_btn("↩️ رجوع", "menu:video")],
     ])
 
 
-def kb_files_menu():
+def kb_menu_audio():
     return InlineKeyboardMarkup([
-        [_btn("📄 صور ← PDF", "x:scanhint"), _btn("🖼️ PDF ← صور", "x:pdf2img")],
-        [_btn("📎 دمج PDF", "x:mergepdf"), _btn("🗜️ ضغط صورة", "x:imgcompress")],
-        [_btn("🖼️ كولاج صور", "x:collage"), _btn("✏️ اكتب على صورة", "x:write")],
-        [_btn("🎬 فيديو 9:16", "vid:go"), _btn("📊 جدول ← CSV (إنجليزي)", "x:tablecsv")],
-        [_btn("🔤 ترجمة صورة", "x:imgtr"), _btn("🧠 برومبت الصورة", "x:revprompt")],
-        [_btn("💾 الأرشيف", "x:archive")],
-        [_btn("📊 تعديل إكسل", "x:xlsx")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("🔁 غيّر الصيغة", "x:fmtmenu:a")],
+        [_btn("🎙️ رسالة صوتية", "op:voice"), _btn("⏩ سرّع", "op:speed")],
+        [_btn("↩️ رجوع", "menu:files")],
     ])
 
 
-def kb_tools_menu():
+def kb_menu_photos():
     return InlineKeyboardMarkup([
-        [_btn("🎨 اعمل صورة", "x:img"), _btn("🔳 QR كود", "x:qr")],
-        [_btn("🔤 ترجمة", "x:tr")],
-        [_btn("🔊 نص ← صوت", "x:tts"), _btn("ℹ️ معلومات ملف", "x:info")],
-        [_btn("🧮 حاسبة وعملات", "x:calc"), _btn("🔗 تنزيل من لينك", "x:linkhint")],
-        [_btn("🛒 عروض الجروبات", "deals:now"), _btn("🕌 إسلاميات", "menu:deen")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("📄 اعمله مستند", "scan:pdf"), _btn("🔤 اطلع النص", "scan:txt")],
+        [_btn("📊 جدول لنص", "x:tablecsv"), _btn("🗜️ اضغط الصورة", "x:imgcompress")],
+        [_btn("🖼️ كولاج", "x:collage"), _btn("✏️ اكتب عليها", "x:write")],
+        [_btn("🗑️ ابدأ من جديد", "scan:clear")],
+        [_btn("↩️ رجوع", "menu:files")],
     ])
 
 
+def kb_menu_docs():
+    return InlineKeyboardMarkup([
+        [_btn("🖼️ صور لمستند", "x:scanhint"), _btn("📄 مستند لصور", "x:pdf2img")],
+        [_btn("📎 ادمج مستندين", "x:mergepdf"), _btn("🗑️ ابدأ من جديد", "x:pdfclear")],
+        [_btn("↩️ رجوع", "menu:files")],
+    ])
+
+
+def kb_menu_tools():
+    return InlineKeyboardMarkup([
+        [_btn("🧮 حاسبة", "x:calc"), _btn("🔳 كود", "x:qr")],
+        [_btn("🔗 نزّل من لينك", "x:linkhint"), _btn("ℹ️ معلومات الملف", "x:info")],
+        [_btn("↩️ رجوع", "menu:files")],
+    ])
+
+
+def kb_menu_deen():
+    return InlineKeyboardMarkup([
+        [_btn("📖 آية اليوم", "deen:ayah"), _btn("📿 أذكار", "deen:adhkar")],
+        [_btn("🕌 مواقيت الصلاة", "deen:prayer")],
+        [_btn("📖 قرآن الجروبات", "deals:quran"), _btn("📿 أذكار الجروبات", "deals:adhkar")],
+        [_btn("↩️ رجوع", "menu:main")],
+    ])
+
+
+def kb_menu_help():
+    return InlineKeyboardMarkup([
+        [_btn("📋 كل اللي بيعمله", "help:all"), _btn("⌨️ أوامر مكتوبة", "help:cmds")],
+        [_btn("↩️ رجوع", "menu:main")],
+    ])
+
+
+# contextual keyboards (shown after a file arrives, not menu levels)
 def kb_formats_video():
     return InlineKeyboardMarkup([
         [_btn("MP4", "x:fmt:mp4"), _btn("MKV", "x:fmt:mkv"), _btn("WEBM", "x:fmt:webm")],
         [_btn("AVI", "x:fmt:avi"), _btn("MOV", "x:fmt:mov"), _btn("GIF", "x:fmt:gif")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("↩️ رجوع", "menu:video")],
     ])
 
 
@@ -1311,7 +1437,7 @@ def kb_formats_audio():
     return InlineKeyboardMarkup([
         [_btn("MP3", "x:fmt:mp3"), _btn("WAV", "x:fmt:wav"), _btn("OGG", "x:fmt:ogg")],
         [_btn("M4A", "x:fmt:m4a"), _btn("FLAC", "x:fmt:flac"), _btn("AAC", "x:fmt:aac")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("↩️ رجوع", "menu:audio")],
     ])
 
 
@@ -1320,56 +1446,48 @@ def kb_tts_rates():
         [_btn("🐢 بطيء", "x:tts:-25"), _btn("➡️ عادي", "x:tts:0"), _btn("🐇 سريع", "x:tts:40")],
         [_btn("⚡ سريع جداً", "x:tts:80")],
         [_btn("🎙️ بنت (سلمى)", "ttsv:f"), _btn("🎙️ راجل (شاكر)", "ttsv:m")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("↩️ رجوع", "menu:ai2")],
     ])
 
 
 def kb_photo():
     return InlineKeyboardMarkup([
-        [_btn("📄 PDF واحد", "scan:pdf"), _btn("🔤 النص", "scan:txt")],
-        [_btn("🗜️ ضغط", "x:imgcompress"), _btn("🖼️ كولاج", "x:collage")],
-        [_btn("✏️ اكتب عليها", "x:write"), _btn("🧠 برومبت الصورة", "x:revprompt")],
-        [_btn("🎬 فيديو 9:16 من الصور", "vid:go")],
-        [_btn("ℹ️ معلومات", "x:info")],
+        [_btn("📄 اعمله مستند", "scan:pdf"), _btn("🔤 اطلع النص", "scan:txt")],
+        [_btn("🗜️ اضغط الصورة", "x:imgcompress"), _btn("🖼️ كولاج", "x:collage")],
+        [_btn("✏️ اكتب عليها", "x:write"), _btn("📊 جدول لنص", "x:tablecsv")],
         [_btn("🗑️ ابدأ من جديد", "scan:clear")],
+        [_btn("↩️ رجوع", "menu:photos")],
     ])
 
 
 def kb_pdf():
     return InlineKeyboardMarkup([
-        [_btn("🖼️ حوّله صور", "x:pdf2img"), _btn("📎 ادمج الكل", "x:mergepdf")],
+        [_btn("📄 مستند لصور", "x:pdf2img"), _btn("📎 ادمج مستندين", "x:mergepdf")],
         [_btn("🗑️ ابدأ من جديد", "x:pdfclear")],
+        [_btn("↩️ رجوع", "menu:docs")],
     ])
 
 
-MENU_TEXTS = {
-    "main": "أهلاً 👋 اختار القسم اللي محتاجه:",
-    "video": "🎬 *فيديو*\nابعت الفيديو الأول، وبعدين اختار اللي عايزه:",
-    "audio": "🎵 *صوت*\nابعت الملف الصوتي الأول، وبعدين اختار:",
-    "files": "🖼️ *صور وملفات*\nصوّر ورقة أو ابعت PDF، وبعدين اختار:",
-    "tools": "🧰 *أدوات*",
-    "ai": "🤖 *ذكاء اصطناعي*\nاختار اللي محتاجه:",
-    "deen": "🕌 *إسلاميات*\nاختار:",
+MENU_KBS = {
+    "main": kb_main, "makhzan": kb_menu_makhzan, "makhzan2": kb_menu_makhzan2,
+    "deals": kb_menu_deals, "ai": kb_menu_ai, "ai2": kb_menu_ai2,
+    "files": kb_menu_files, "video": kb_menu_video, "video2": kb_menu_video2,
+    "audio": kb_menu_audio, "photos": kb_menu_photos, "docs": kb_menu_docs,
+    "tools": kb_menu_tools, "deen": kb_menu_deen, "help": kb_menu_help,
 }
 
 
 async def show_menu(update, ctx, which):
     msg = update.callback_query.message if update.callback_query else update.effective_message
-    kbs = {"main": kb_main, "video": kb_video_menu, "audio": kb_audio_menu,
-           "files": kb_files_menu, "tools": kb_tools_menu, "ai": kb_ai_menu,
-           "deen": kb_deen}
-    if which == "help":
-        try:
-            await msg.edit_text(HELP_TEXT, parse_mode="Markdown", reply_markup=kb_main())
-        except Exception:  # noqa: BLE001
-            await msg.reply_text(HELP_TEXT, parse_mode="Markdown", reply_markup=kb_main())
-        return
     text = MENU_TEXTS.get(which, MENU_TEXTS["main"])
-    kb = kbs.get(which, kb_main)()
+    kb = MENU_KBS.get(which, kb_main)()
     try:
-        await msg.edit_text(text, parse_mode="Markdown", reply_markup=kb)
+        await msg.edit_text(text, reply_markup=kb)
     except Exception:  # noqa: BLE001
-        await msg.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+        try:
+            await msg.reply_text(text, reply_markup=kb)
+        except Exception as e:  # noqa: BLE001
+            log.warning("menu send failed: %s", e)
 
 
 # --------------------------------------------------------------------------
@@ -2764,14 +2882,11 @@ def xl_parse_ar(text, headers):
 
 def kb_xlsx():
     return InlineKeyboardMarkup([
-        [_btn("✍️ اكتب التعديل بالعربي", "xl:ask")],
-        [_btn("➕ عمود جديد", "xl:ask"), _btn("📊 ترتيب", "xl:ask")],
+        [_btn("✍️ عدّل الشيت", "xl:ask")],
         [_btn("🎛️ داش بورد", "xl:dash"), _btn("📊 رسم بياني", "xl:chart")],
         [_btn("🎨 نسّق الشيت", "xl:fmt"), _btn("🧮 جدول ملخص", "xl:sum")],
-        [_btn("🧹 نضّف الصفوف الفاضية", "xl:clean"), _btn("📄 حوّله CSV", "xl:csv")],
-        [_btn("📜 ماكرو .bas", "xl:macro")],
-        [_btn("🗂️ ادمج الشيتات", "xl:merge"), _btn("👀 اعرض الجدول", "xl:view")],
-        [_btn("⬅️ رجوع", "menu:files")],
+        [_btn("📊 اسأل الشيت", "ai:sheet"), _btn("🏪 المخزن", "mz:stock")],
+        [_btn("↩️ رجوع", "menu:makhzan")],
     ])
 
 
@@ -2806,6 +2921,18 @@ async def on_xlsx(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await edit_status(status, "الملف ده مش مقروء كإكسل. لو قديم جداً جرّب تحفظه xlsx من إكسل.")
         return
     ctx.user_data["xlsx"] = path
+    if ctx.user_data.get("await") == "mzset":
+        ctx.user_data["await"] = None
+        inv = mz_inv_path(update.effective_user.id)
+        try:
+            shutil.copyfile(path, inv)
+        except Exception as e:  # noqa: BLE001
+            log.warning("inventory save failed: %s", e)
+        summary = await asyncio.to_thread(mz_summary_text, update.effective_user.id)
+        await edit_status(status, "حفظت شيت المخزن ✅\n\n" + (summary or ""))
+        await msg.reply_text("من هنا ورايح: «المخزن» يعرضلك الحالة، و«الناقص» يقولك تشتري إيه.",
+                             reply_markup=kb_mz())
+        return
     ctx.user_data["await"] = None
     info = "، ".join("%s (%d×%d)" % (t, r, c) for t, r, c in sheets[:4])
     await edit_status(status, "وصل ✅ %s\n%s" % (info, preview[:1200]))
@@ -2910,6 +3037,21 @@ async def do_xl_tool(update, ctx, act):
         with open(out, "rb") as fh:
             await msg.reply_document(document=fh, filename="book.csv",
                                      caption="الـ CSV بيفتح في إكسل عادي.")
+        return
+    if act == "pdf":
+        d = _xl_dir(update.effective_user.id)
+        out = os.path.join(d, "book_%d.pdf" % int(time.time()))
+        status = await msg.reply_text("بحوّل الشيت لمستند... 📄")
+        try:
+            await asyncio.to_thread(xl_to_pdf, path, out)
+        except Exception as e:  # noqa: BLE001
+            log.warning("xlsx->pdf failed: %s", e)
+            await edit_status(status, "مش قادر أطلع المستند من الشيت ده.")
+            return
+        await edit_status(status, "المستند جاهز ✅")
+        with open(out, "rb") as fh:
+            await msg.reply_document(document=fh, filename="sheet.pdf",
+                                     caption="ده الشيت كملف مستند.")
         return
     quick = {"clean": "امسح الصفوف الفاضية", "merge": "ادمج الشيتات",
              "dash": "اعمل داش بورد", "chart": "اعمل رسم بياني أعمدة",
@@ -3564,14 +3706,7 @@ def _ai_err(e):
 
 
 def kb_ai_menu():
-    return InlineKeyboardMarkup([
-        [_btn("🎬 سكريبت شورتس", "ai:script"), _btn("📝 لخّص مستند", "ai:sum")],
-        [_btn("📄 خطاب رسمي", "ai:letter"), _btn("📊 اسأل الشيت", "ai:sheet")],
-        [_btn("📢 إدارة القناة", "ai:channel")],
-        [_btn("🎬 فيديو AI (HF)", "ai:aivid")],
-        [_btn("💬 كلمني في أي حاجة", "ai:chat")],
-        [_btn("⬅️ رجوع", "menu:main")],
-    ])
+    return kb_menu_ai()
 
 
 def kb_ai_again(kind):
@@ -4282,11 +4417,463 @@ def group_store(chat_id, title, text, sender=""):
     return True
 
 
-def deal_digest(hours=24, kind="offer"):
-    """Plain-code digest: no model call, so it is instant and free."""
+# --------------------------------------------------------------------------
+# شغل المخزن: saved inventory sheet + sheet -> document
+# --------------------------------------------------------------------------
+MZ_DIR = os.path.join(WORK, "makhzan")
+MZ_NAME_RX = re.compile(r"(اسم|صنف|منتج|item|product|name|بيان)", re.I)
+MZ_QTY_RX = re.compile(r"(كمية|كميه|رصيد|qty|quantity|stock|عدد|متاح)", re.I)
+MZ_MIN_RX = re.compile(r"(حد|اقل|أقل|min|minimum|reorder|مطلوب)", re.I)
+
+
+def _mz_dir(uid):
+    d = os.path.join(MZ_DIR, str(uid))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def mz_inv_path(uid):
+    return os.path.join(_mz_dir(uid), "inventory.xlsx")
+
+
+def mz_read(uid):
+    """{items: [{row,name,qty,min}], cols, header_row} or None."""
+    path = mz_inv_path(uid)
+    if not os.path.exists(path):
+        return None
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    hdr_row, cols = None, {}
+    for r in range(1, min(ws.max_row, 15) + 1):
+        vals = {}
+        for c in range(1, min(ws.max_column, 15) + 1):
+            v = ws.cell(row=r, column=c).value
+            vals[c] = str(v or "")
+        names = [c for c, v in vals.items() if v and MZ_NAME_RX.search(v)]
+        qtys = [c for c, v in vals.items() if v and MZ_QTY_RX.search(v)]
+        if names and qtys:
+            hdr_row = r
+            cols = {"name": names[0], "qty": qtys[0]}
+            mins = [c for c, v in vals.items() if v and MZ_MIN_RX.search(v)]
+            if mins:
+                cols["min"] = mins[0]
+            break
+    if not hdr_row:
+        return {"error": "header", "path": path}
+    items = []
+    for r in range(hdr_row + 1, ws.max_row + 1):
+        name = ws.cell(row=r, column=cols["name"]).value
+        if name is None or not str(name).strip():
+            continue
+        qty = _num(ws.cell(row=r, column=cols["qty"]).value)
+        mn = _num(ws.cell(row=r, column=cols["min"]).value) if cols.get("min") else None
+        items.append({"row": r, "name": str(name).strip(), "qty": qty, "min": mn})
+    return {"path": path, "header_row": hdr_row, "cols": cols, "items": items}
+
+
+def mz_summary_text(uid):
+    data = mz_read(uid)
+    if data is None:
+        return ""
+    if data.get("error") == "header":
+        return ("الملف مفتوح بس مش لاقي فيه عمود اسم الصنف وعمود الكمية.\n"
+                "خلّي أول صف فيه: اسم الصنف | الكمية | الحد الأدنى")
+    items = data["items"]
+    if not items:
+        return "الشيت فاضي — مفيش أصناف."
+    low = [i for i in items if i["min"] is not None and (i["qty"] or 0) < i["min"]]
+    out = [i for i in items if not i["qty"]]
+    lines = ["🏪 المخزن — %s صنف" % _ar(len(items))]
+    if low:
+        lines.append("⚠️ %s صنف تحت الحد" % _ar(len(low)))
+    else:
+        lines.append("✅ كله فوق الحد الأدنى")
+    if out:
+        lines.append("❌ %s صنف خلص خالص" % _ar(len(out)))
+    lines.append("")
+    for i in items[:8]:
+        if i["min"] is not None:
+            lines.append("• %s: %s (الحد %s)" % (i["name"][:28], _fmt_num(i["qty"] or 0),
+                                                 _fmt_num(i["min"])))
+        else:
+            lines.append("• %s: %s" % (i["name"][:28], _fmt_num(i["qty"] or 0)))
+    if len(items) > 8:
+        lines.append("... و%s صنف كمان. دوس «الناقص» تشوف اللي محتاج تشتريه." % _ar(len(items) - 8))
+    return "\n".join(lines)
+
+
+def mz_shortage_text(uid):
+    data = mz_read(uid)
+    if data is None:
+        return ""
+    if data.get("error") == "header":
+        return "مش لاقي أعمدة الاسم والكمية في الشيت."
+    need = []
+    for i in data["items"]:
+        if i["min"] is None:
+            continue
+        have = i["qty"] or 0
+        if have < i["min"]:
+            need.append((i["min"] - have, i))
+    if not need:
+        return "✅ مفيش حاجة ناقصة — كل الأصناف فوق الحد الأدنى."
+    need.sort(key=lambda x: -x[0])
+    lines = ["🛒 اللي محتاج تشتريه (%s صنف):" % _ar(len(need)), ""]
+    for gap, i in need[:15]:
+        lines.append("• %s — ناقص %s (عندك %s، الحد %s)"
+                     % (i["name"][:26], _fmt_num(gap), _fmt_num(i["qty"] or 0),
+                        _fmt_num(i["min"])))
+    return "\n".join(lines)
+
+
+def mz_set_qty(uid, name, qty):
+    data = mz_read(uid)
+    if data is None:
+        return None, ""
+    if data.get("error") == "header":
+        return None, ""
+    want = _tokens(name)
+    hit = None
+    for i in data["items"]:
+        toks = _tokens(i["name"])
+        if not toks or not want:
+            continue
+        if want <= toks or toks <= want or (want & toks and len(want & toks) / float(len(want)) >= 0.6):
+            hit = i
+            break
+    if not hit:
+        return None, ""
+    from openpyxl import load_workbook
+
+    wb = load_workbook(data["path"])
+    ws = wb[wb.sheetnames[0]]
+    ws.cell(row=hit["row"], column=data["cols"]["qty"]).value = qty
+    wb.save(data["path"])
+    return hit["name"], qty
+
+
+def xl_to_pdf(path, out, max_rows=60, max_cols=8):
+    """Render the first sheet as a clean PDF table (no LibreOffice on this host)."""
+    from openpyxl import load_workbook
+
+    Image = _pil()
+    from PIL import ImageDraw, ImageFont
+
+    wb = load_workbook(path, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    rows = []
+    for r in range(1, min(ws.max_row, max_rows) + 1):
+        row = []
+        for c in range(1, min(ws.max_column, max_cols) + 1):
+            v = ws.cell(row=r, column=c).value
+            row.append("" if v is None else str(v))
+        if any(x.strip() for x in row):
+            rows.append(row)
+    if not rows:
+        raise RuntimeError("empty sheet")
+    ncols = max(len(r) for r in rows)
+    font_path = _ensure_font()
+    font = ImageFont.truetype(font_path, 24)
+    widths = []
+    for i in range(ncols):
+        longest = 6
+        for r in rows:
+            cell = r[i] if i < len(r) else ""
+            longest = max(longest, min(30, len(cell)))
+        widths.append(30 + longest * 13)
+    total_w = sum(widths) + 60
+    per_page = 20
+    pages = []
+    for start in range(0, len(rows), per_page):
+        chunk = rows[start:start + per_page]
+        height = 40 + len(chunk) * 44 + 40
+        img = Image.new("RGB", (total_w, height), "white")
+        draw = ImageDraw.Draw(img)
+        y = 24
+        for idx, row in enumerate(chunk):
+            x = 30
+            for i in range(ncols):
+                cell = row[i] if i < len(row) else ""
+                draw.text((x, y), _shape_ar(cell), font=font, fill=(20, 20, 20))
+                x += widths[i]
+            y += 44
+            draw.line([(30, y - 10), (total_w - 30, y - 10)], fill=(225, 225, 225))
+        pages.append(img)
+    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=150)
+    return out
+
+
+def kb_mz():
+    return InlineKeyboardMarkup([
+        [_btn("🛒 الناقص", "mz:buy"), _btn("✏️ حدّث كمية", "mz:set")],
+        [_btn("📥 نزّل الشيت", "mz:file"), _btn("🗑️ ابدأ من جديد", "mz:reset")],
+        [_btn("↩️ رجوع", "menu:makhzan")],
+    ])
+
+
+async def do_mz_stock(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    text = await asyncio.to_thread(mz_summary_text, uid)
+    if not text:
+        ctx.user_data["await"] = "mzset"
+        await msg.reply_text(
+            "مفيش شيت مخزن محفوظ لسه.\n"
+            "ابعتلي ملف الإكسل بتاع المخزن دلوقتي (أول صف: اسم الصنف | الكمية | الحد الأدنى)، "
+            "وأنا أحفظه وأتابعه معاك.", reply_markup=kb_mz())
+        return
+    await msg.reply_text(text, reply_markup=kb_mz())
+
+
+async def do_mz_buy(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    text = await asyncio.to_thread(mz_shortage_text, uid)
+    if not text:
+        ctx.user_data["await"] = "mzset"
+        await msg.reply_text("مفيش شيت مخزن محفوظ. ابعته وأنا أحسبلك الناقص.",
+                             reply_markup=kb_mz())
+        return
+    await msg.reply_text(text, reply_markup=kb_mz())
+
+
+async def do_mz_set(update, ctx, text=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    if text is None:
+        ctx.user_data["await"] = "mzqty"
+        await msg.reply_text("اكتب الصنف والكمية الجديدة، زي: «رز = 5» أو «زيت 12»")
+        return
+    raw = (text or "").strip()
+    m = re.search(r"(.+?)\s*(?:=|=|:|الى|إلى)?\s*(\d[\d,\.]*)\s*$", raw)
+    if not m:
+        await msg.reply_text("مش فاهم. اكتب: «رز = 5»")
+        return
+    name, qty = m.group(1).strip(" =-:"), _num(m.group(2))
+    got, val = await asyncio.to_thread(mz_set_qty, update.effective_user.id, name, qty)
+    if not got:
+        await msg.reply_text("مفيش صنف بالاسم ده في الشيت. اكتب «المخزن» تشوف الأسماء.",
+                             reply_markup=kb_mz())
+        return
+    await msg.reply_text("تم ✅ %s بقى %s" % (got, _fmt_num(val)), reply_markup=kb_mz())
+
+
+async def do_mz_file(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    path = mz_inv_path(update.effective_user.id)
+    if not os.path.exists(path):
+        await msg.reply_text("مفيش شيت محفوظ لسه.", reply_markup=kb_mz())
+        return
+    with open(path, "rb") as fh:
+        await msg.reply_document(document=fh, filename="مخزني.xlsx",
+                                 caption="ده شيت المخزن المحفوظ عندي.", reply_markup=kb_mz())
+
+
+async def do_mz_reset(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    path = mz_inv_path(update.effective_user.id)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    ctx.user_data["await"] = "mzset"
+    await msg.reply_text("مسحت شيت المخزن. ابعت ملف جديد وقت ما تحب.", reply_markup=kb_mz())
+
+
+# --------------------------------------------------------------------------
+# offer / post digest: numbered, cleaned, paged
+# --------------------------------------------------------------------------
+DEAL_PAGE = 8
+_EMOJI_RX = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u2190-\u21FF"
+    "\u2300-\u23FF\u25A0-\u25FF\u2934-\u2935\u3030\u303D\u3297\u3299"
+    "\uFE0F\u20E3]")
+_HASH_RX = re.compile(r"[#\uff03][^\s#]+")
+_BULLET_RX = re.compile(r"[\U0001F535\U0001F539\u25AA\uFE0F\u25FE\U0001F538\u2022\u25CF\u25E6]")
+_META_RX = re.compile(
+    r"(?:السعر|سعر|بدل|خصم|البائع|رابط|لينك|كود|coupon|code|offer|price)\s*[:\uff1a]", re.I)
+_PRICE_UNIT_RX = re.compile(
+    r"(\d[\d,\.]{0,10})\s*(?:جنيه|ج\.م|ج(?![ا-ي])|EGP|LE|ريال|درهم)", re.I)
+_PRICE_BSER_RX = re.compile(r"(?:بسعر|بـ|ب)\s*(\d[\d,\.]{0,10})")
+_OLD_RX = re.compile(r"بدل\s*:?\s*(\d[\d,\.]{0,10})")
+_DISC_RX = re.compile(r"خصم\s*(\d{1,2})\s*%|(\d{1,2})\s*%")
+_AMZ_TAG_RX = re.compile(
+    r"[?&](?:tag|linkCode|ascsubtag|psc|th|ref_|ref|smid|qid|sr)=[^&\s]*", re.I)
+_BOILER_RXS = [re.compile(p, re.I) for p in (
+    r"أضغط هنا[^\n]*", r"اضغط هنا[^\n]*", r"اشتري من هنا[^\n]*", r"اطلب من هنا[^\n]*",
+    r"لينك العرض\s*:?", r"رابط العرض\s*:?", r"لينك الشراء\s*:?", r"رابط الشراء\s*:?",
+    r"للطلب\s*:?[^\n]*", r"buy now[^\n]*", r"shop now[^\n]*", r"شوف العرض[^\n]*",
+    r"عرض التفاصيل[^\n]*", r"البائع\s*:?[^\n]*", r"سماعا طيبا[^\n]*", r"شكرا[^\n]*",
+)]
+_AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+_COMPARE_FILLER = {
+    "عرض", "عروض", "تخفيض", "تخفيضات", "خصم", "جديد", "جديدة", "الان", "وصل", "وصلت",
+    "متوفر", "اتوفر", "كمية", "بسعر", "سعر", "جنيه", "ج", "للبيع", "امازون", "من", "في",
+    "على", "مع", "الي", "او", "و", "هو", "هي", "ده", "دي", "كمان", "بس", "فقط", "جميع",
+    "كل", "اقوى", "افضل", "اصلي", "جودة", "عالية", "لينك", "رابط", "كود", "كوبون", "code",
+}
+
+
+def _ar(n):
+    return str(n).translate(_AR_DIGITS)
+
+
+def _num(raw):
+    if raw is None:
+        return None
+    try:
+        return float(str(raw).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _fmt_num(v):
+    if v is None:
+        return ""
+    if abs(v - round(v)) < 0.01:
+        return "{:,}".format(int(round(v)))
+    return "{:,.2f}".format(v)
+
+
+def _clean_url(u):
+    """Drop tracking params (Amazon tag= etc.) but keep the product path."""
+    import html as _html
+
+    if not u:
+        return ""
+    u = _html.unescape(_html.unescape(u))
+    u = u.strip().rstrip(").,،؛;]")
+    if u.endswith("…") or u.endswith("..."):
+        return ""
+    u = _AMZ_TAG_RX.sub("", u)
+    u = re.sub(r"\?&", "?", u)
+    u = re.sub(r"&{2,}", "&", u)
+    u = re.sub(r"[?&]$", "", u)
+    return u
+
+
+def _asin(u):
+    m = re.search(r"/(?:dp|gp/product|product)/([A-Z0-9]{10})", u or "")
+    if m:
+        return "asin:" + m.group(1)
+    m = re.search(r"link\.amazon/([A-Za-z0-9]+)", u or "")
+    if m:
+        return "lamz:" + m.group(1).lower()
+    return ""
+
+
+def _url_key(u):
+    u = (u or "").lower()
+    u = re.sub(r"^https?://", "", u)
+    u = re.sub(r"^www\.", "", u)
+    u = u.split("?")[0].rstrip("/")
+    return u
+
+
+def _tokens(text):
+    t = _norm_ar(text or "").lower()
+    t = (t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+         .replace("ى", "ي").replace("ة", "ه"))
+    t = re.sub(r"[^\w\u0600-\u06FF]+", " ", t)
+    out = set()
+    for w in t.split():
+        if len(w) < 2 or w in _COMPARE_FILLER:
+            continue
+        out.add(w)
+    return out
+
+
+def _clean_body(text):
+    """Strip urls, hashtags, CTA lines and seller lines, keep the words."""
+    t = text or ""
+    t = re.sub(r"https?://\S+", " ", t)
+    t = _HASH_RX.sub(" ", t)
+    lines = []
+    for line in t.splitlines():
+        if _META_RX.search(line) and len(re.sub(r"\D", "", line)) >= 2:
+            continue
+        lines.append(line)
+    t = "\n".join(lines)
+    for rx in _BOILER_RXS:
+        t = rx.sub(" ", t)
+    t = _norm_ar(t)
+    t = re.sub(r"(?:بسعر|بـ|ب)\s*\d[\d,\.]*\s*(?:جنيه|ج\.م|ج(?![ا-ي]))?", " ", t)
+    t = re.sub(r"\d[\d,\.]{0,10}\s*(?:جنيه|ج\.م|ج(?![ا-ي]))", " ", t)
+    t = re.sub(r"(?:بدل|قبل|كان)\s*:?\s*\d[\d,\.]*\s*(?:جنيه|ج\.م|ج(?![ا-ي]))?", " ", t)
+    t = re.sub(r"خصم\s*\d{1,2}\s*[%٪]", " ", t)
+    t = re.sub(r"\(?\s*\d{1,2}\s*[%٪]\s*\)?", " ", t)
+    t = re.sub(r"\s*[—–-]\s*$", " ", t)
+    t = _EMOJI_RX.sub(" ", t)
+    t = re.sub(r"[✅❌🔗💰🔥📱💥🔵🔹▪◾🔸•●◦]+", " ", t)
+    t = re.sub(r"\(\s*\)", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -–—|·•:،,.()")
+    t = re.sub(r"\s*[—–-]\s*$", "", t)
+    return t.strip()
+
+
+def _title_of(text, limit=60):
+    t = _clean_body(text)
+    t = re.sub(r"^(?:عرض|عروض|جديد|وصل حديثا|متوفر|اتوفر|اتوفرت كمية)\s+", "", t).strip()
+    if not t:
+        return ""
+    if len(t) > limit:
+        cut = t[:limit + 1]
+        sp = cut.rfind(" ")
+        t = (cut[:sp] if sp > limit * 0.45 else cut).rstrip(" -،.,") + "…"
+    return t
+
+
+def _price_of(text):
+    """(price, old, discount%) out of one post or one item inside it."""
+    t = _norm_ar(text or "")
+    price = old = disc = None
+    m = _PRICE_UNIT_RX.search(t)
+    if m:
+        price = _num(m.group(1))
+    if price is None:
+        m = _PRICE_BSER_RX.search(t)
+        if m:
+            price = _num(m.group(1))
+    m = _OLD_RX.search(t)
+    if m:
+        old = _num(m.group(1))
+    m = _DISC_RX.search(t)
+    if m:
+        disc = int(m.group(1) or m.group(2))
+    if disc is None and price and old and old > price:
+        disc = int(round((old - price) * 100.0 / old))
+    return price, old, disc
+
+
+def _split_post(text, links):
+    """A batch post (Mego style) -> one item per bullet."""
+    parts = [p for p in _BULLET_RX.split(text or "") if p and p.strip()]
+    parts = [p.strip() for p in parts if len(p.strip()) > 12]
+    if len(parts) >= 2 and sum(1 for p in parts if _PRICE_UNIT_RX.search(_norm_ar(p))
+                               or _PRICE_BSER_RX.search(_norm_ar(p))) >= 2:
+        return parts
+    return [text or ""]
+
+
+_DEEN_WORDS = ("الله", "القرآن", "القران", "النبي", "النبي", "صلى", "حديث", "أذكار",
+               "اذكار", "سورة", "آية", "اية", "الشيخ", "دعاء", "تسبيح", "الحمد",
+               "اللهم", "سبحان", "تلاوة", "المصحف", "استغفار", "المنشاوي", "قرآن")
+
+
+def _deen_score(text):
+    t = _norm_ar(text or "")
+    return sum(1 for w in _DEEN_WORDS if w in t)
+
+
+def deal_items(hours=24, kind="offer", across=True):
+    """Clean, de-duplicated list of what came in, newest first.
+
+    across=True collapses the same product across sources (for the digest);
+    across=False keeps one row per source, which is what comparing needs.
+    """
     cutoff = time.time() - hours * 3600
-    per_group = {}
-    seen = set()
+    raw = []
     for path in glob.glob(os.path.join(_deal_dir(), "*.jsonl")):
         try:
             with open(path, encoding="utf-8") as fh:
@@ -4301,40 +4888,376 @@ def deal_digest(hours=24, kind="offer"):
                     row_kind = row.get("kind") or classify_group_text(text)
                     if row_kind != kind:
                         continue
-                    key = re.sub(r"\s+", " ", text)[:120]
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    per_group.setdefault(row.get("title") or row.get("chat") or "جروب",
-                                         []).append((float(row.get("t") or 0), text))
+                    raw.append(row)
         except FileNotFoundError:
             continue
-    if not per_group:
-        return ""
-    total = sum(len(v) for v in per_group.values())
-    if kind == "deen":
-        lines = ["🕌 منشورات دينية آخر ٢٤ ساعة — %d منشور من %d مصدر" % (total, len(per_group)), ""]
-    else:
-        lines = ["🛒 عروض آخر ٢٤ ساعة — %d عرض من %d مصدر" % (total, len(per_group)), ""]
-    for title, items in sorted(per_group.items(), key=lambda kv: -len(kv[1])):
-        lines.append("▫️ %s" % title[:60])
-        for _, text in items[:12]:
-            one = re.sub(r"\s+", " ", text).strip()
-            if len(one) < 8:
+    raw.sort(key=lambda r: -float(r.get("t") or 0))
+    items, seen_url, seen_title = [], {}, []
+    for row in raw:
+        text = row.get("text") or ""
+        src = row.get("title") or row.get("chat") or "جروب"
+        links = [_clean_url(u) for u in (row.get("links") or []) if u]
+        links = [u for u in links if u]
+        if not links:
+            links = [_clean_url(u) for u in DEAL_URL.findall(text)]
+            links = [u for u in links if u]
+        segments = _split_post(text, links)
+        for idx, seg in enumerate(segments):
+            seg_links = [_clean_url(u) for u in DEAL_URL.findall(seg)]
+            seg_links = [u for u in seg_links if u]
+            url = seg_links[0] if seg_links else ""
+            if not url and links:
+                url = links[idx] if idx < len(links) else links[0]
+            title = _title_of(seg)
+            price, old, disc = _price_of(seg)
+            if kind == "deen":
+                if len(title) < 12 or _deen_score(seg) < 2:
+                    continue
+                item = {"title": _title_of(seg, 110), "src": src, "url": "", "t": row.get("t")}
+                key = re.sub(r"\s+", " ", title)[:60]
+                if key in seen_title:
+                    continue
+                seen_title.append(key)
+                items.append(item)
                 continue
-            code = DEAL_CODE.search(one)
-            url = DEAL_URL.search(one)
-            bit = one[:170]
-            if code and code.group(1).lower() not in bit.lower():
-                bit += " | كود: " + code.group(1)
-            if url and url.group(0) not in bit:
-                bit += " — " + url.group(0)[:80]
-            lines.append("• " + bit)
-            if sum(len(x) for x in lines) > 3400:
-                lines.append("... وفيه عروض تانية كتير، اسأل تاني بعد شوية.")
-                return "\n".join(lines)
+            if not title or len(title) < 6:
+                continue
+            code = DEAL_CODE.search(_norm_ar(seg))
+            item = {"title": title, "price": price, "old": old, "disc": disc,
+                    "code": (code.group(1) if code else ""), "url": url,
+                    "src": src, "t": row.get("t"),
+                    "pid": row.get("pid") or re.sub(r"\W+", "", title)[:24]}
+            ak = _asin(url)
+            ukey = ak or (_url_key(url) if url else "")
+            if ukey and not across:
+                ukey = ukey + "|" + src
+            if ukey and ukey in seen_url:
+                continue
+            tk = re.sub(r"[^\w\u0600-\u06FF]+", "", title.lower())[:40]
+            if not across:
+                tk = tk + "|" + src
+            dup = False
+            for prev in seen_title:
+                if not tk or not prev:
+                    continue
+                if tk == prev:
+                    dup = True
+                    break
+                if len(tk) > 12 and len(prev) > 12:
+                    same = sum(1 for a, b in zip(tk, prev) if a == b)
+                    if abs(len(tk) - len(prev)) <= 6 and same >= int(0.82 * max(len(tk), len(prev))):
+                        dup = True
+                        break
+            if dup:
+                continue
+            if ukey:
+                seen_url[ukey] = True
+            seen_title.append(tk)
+            items.append(item)
+    return items
+
+
+def _price_line(it):
+    bits = []
+    if it.get("price"):
+        bits.append("💰 " + _fmt_num(it["price"]) + " ج")
+    if it.get("old") and it.get("old") > (it.get("price") or 0):
+        bits.append("بدل " + _fmt_num(it["old"]))
+    if it.get("disc"):
+        bits.append("خصم %d%%" % it["disc"])
+    if it.get("code"):
+        bits.append("كود " + it["code"])
+    return " · ".join(bits)
+
+
+def deal_page(hours=24, kind="offer", page=0):
+    """One screen of the digest: header, numbered items, 8 per page."""
+    items = deal_items(hours, kind)
+    if not items:
+        return "", 0, 0
+    total_found = len(items)
+    srcs = len({i.get("src") for i in items})
+    items = items[:DEAL_PAGE * 8]
+    pages = max(1, (len(items) + DEAL_PAGE - 1) // DEAL_PAGE)
+    page = max(0, min(int(page or 0), pages - 1))
+    chunk = items[page * DEAL_PAGE:(page + 1) * DEAL_PAGE]
+    if kind == "deen":
+        head = "🕌 %s منشور من %s مصدر" % (_ar(total_found), _ar(srcs))
+    else:
+        head = "🛒 %s عرض من %s مصدر" % (_ar(total_found), _ar(srcs))
+    if total_found > len(items):
+        head += " (بوريك أحدث %s)" % _ar(len(items))
+    if pages > 1:
+        head += " · صفحة %s من %s" % (_ar(page + 1), _ar(pages))
+    lines = [head, ""]
+    for n, it in enumerate(chunk, start=page * DEAL_PAGE + 1):
+        if kind == "deen":
+            lines.append("• %s — %s" % (it["title"], (it.get("src") or "")[:26]))
+            continue
+        lines.append("%s. %s" % (_ar(n), it["title"]))
+        pl = _price_line(it)
+        if pl:
+            lines.append(pl)
+        if it.get("url"):
+            lines.append(it["url"])
         lines.append("")
-    return "\n".join(lines).strip()
+    return "\n".join(lines).strip(), pages, page
+
+
+def deal_digest(hours=24, kind="offer"):
+    """Full text, no paging (used by the twice-daily push and tests)."""
+    text, pages, _ = deal_page(hours, kind, 0)
+    if not text:
+        return ""
+    if pages > 1:
+        more = sum(1 for _ in deal_items(hours, kind)) - DEAL_PAGE
+        text += "\n\nوفيه %s عرض كمان — افتح البوت ودوس «المزيد»." % _ar(more)
+    return text
+
+
+def kb_digest(kind="offer", page=0, pages=1):
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️ اللي قبل", "deals:pg:%s:%d" % (kind, page - 1)))
+    if page + 1 < pages:
+        nav.append(_btn("المزيد ➡️", "deals:pg:%s:%d" % (kind, page + 1)))
+    if nav:
+        rows.append(nav)
+    base = kb_deals() if kind == "offer" else kb_deen()
+    rows.extend(base.inline_keyboard)
+    return InlineKeyboardMarkup(rows)
+
+
+# --------------------------------------------------------------------------
+# compare the same product across sources
+# --------------------------------------------------------------------------
+def _plural(n, one, few, many):
+    n = int(n or 0)
+    return one if n == 1 else (few if n <= 10 else many)
+
+
+def compare_text(query, days=3):
+    q = _tokens(query)
+    if not q:
+        return ""
+    cands = []
+    for it in deal_items(days * 24, "offer", across=False):
+        if not it.get("price"):
+            continue
+        shared = q & _tokens(it["title"])
+        if not shared:
+            continue
+        score = len(shared) / float(len(q))
+        if score < 0.6:
+            continue
+        if len(q) >= 2 and len(shared) < 2:
+            continue
+        cands.append((score, it))
+    if not cands:
+        return ""
+    # anchor on the best textual match, then keep only the same product:
+    # a title has to look like the anchor, not just like the query
+    cands.sort(key=lambda x: (-x[0], x[1]["price"]))
+    anchor_toks = _tokens(cands[0][1]["title"])
+    best = {}
+    for score, it in cands:
+        tt = _tokens(it["title"])
+        common = anchor_toks & tt
+        if not common or len(common) / float(max(1, min(len(anchor_toks), len(tt)))) < 0.5:
+            continue
+        src = it.get("src") or "مصدر"
+        cur = best.get(src)
+        if not cur or it["price"] < cur["price"]:
+            best[src] = it
+    if not best:
+        return ""
+    rows = sorted(best.values(), key=lambda i: i["price"])
+    q_show = re.sub(r"\s+", " ", query).strip()[:40]
+    if len(rows) == 1:
+        one = rows[0]
+        return ("🔍 لقيت عرض واحد بس لـ«%s»: %s بـ%s ج\n%s\n\n"
+                "مفيش مصدر تاني عنده نفس الحاجة دلوقتي، فمفيش مقارنة."
+                % (q_show, one.get("src"), _fmt_num(one["price"]), one.get("url") or ""))
+    lines = ["🔍 «%s» — لقيت %s %s من %s %s:"
+             % (q_show, _ar(len(rows)), _plural(len(rows), "عرض", "عروض", "عرض"),
+                _ar(len(rows)), _plural(len(rows), "مصدر", "مصادر", "مصدر")), ""]
+    for n, it in enumerate(rows, 1):
+        lines.append("%s. %s — %s ج" % (_ar(n), (it.get("src") or "")[:30], _fmt_num(it["price"])))
+        if it.get("url"):
+            lines.append(it["url"])
+    gap = rows[1]["price"] - rows[0]["price"]
+    lines.append("")
+    if gap <= 0:
+        lines.append("الأرخص: %s بـ%s ج — ونفس السعر عند %s كمان."
+                     % ((rows[0].get("src") or "")[:30], _fmt_num(rows[0]["price"]),
+                        (rows[1].get("src") or "")[:30]))
+    else:
+        pct = int(round(gap * 100.0 / rows[1]["price"])) if rows[1]["price"] else 0
+        lines.append("الأرخص: %s بـ%s ج — أوفر بـ%s ج (%s%%) من اللي بعده."
+                     % ((rows[0].get("src") or "")[:30], _fmt_num(rows[0]["price"]),
+                        _fmt_num(gap), _ar(pct)))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# price watches
+# --------------------------------------------------------------------------
+WATCH_FILE = os.path.join(WORK, "watch.json")
+WATCH_ADD_RX = re.compile(
+    r"(?:بلغني|بلغنى|عرفني|عرفنى|قولي|قولى|نبهني|نبهنى)\s+لما\s+(.+?)\s+"
+    r"(?:ينزل|تنزل|يوصل|توصل|يبقي|يبقى|تبقي|تبقى)\s+"
+    r"(?:تحت|اقل من|أقل من|اقل|أقل)\s*([\d,\.]+)")
+
+
+def _watch_load():
+    try:
+        with open(WATCH_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    return {"items": []}
+
+
+def _watch_save(data):
+    try:
+        tmp = WATCH_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, WATCH_FILE)
+    except Exception as e:  # noqa: BLE001
+        log.warning("watch save failed: %s", e)
+
+
+def watch_add(words, price):
+    data = _watch_load()
+    toks = _tokens(words)
+    for it in data["items"]:
+        if _tokens(it.get("words") or "") == toks:
+            it["price"] = price
+            _watch_save(data)
+            return it, False
+    ent = {"id": "w%d" % int(time.time()), "words": words.strip(),
+           "price": price, "last_pid": "", "created": time.time()}
+    data["items"].append(ent)
+    _watch_save(data)
+    return ent, True
+
+
+def watch_list_text():
+    items = _watch_load()["items"]
+    if not items:
+        return ("مفيش متابعات.\n"
+                "اكتب: «بلغني لما سامسونج 65 ينزل تحت 25000»")
+    lines = ["👀 متابعاتك (%s):" % _ar(len(items))]
+    for n, it in enumerate(items, 1):
+        lines.append("%s. %s — تحت %s ج" % (_ar(n), it.get("words"), _fmt_num(it.get("price"))))
+    lines.append("")
+    lines.append("تشيل واحدة: «شيل متابعة سامسونج»")
+    return "\n".join(lines)
+
+
+def watch_remove(raw):
+    data = _watch_load()
+    raw = (raw or "").strip()
+    if not raw:
+        return False
+    toks = _tokens(raw)
+    keep, removed = [], None
+    for it in data["items"]:
+        it_toks = _tokens(it.get("words") or "")
+        if it.get("id") == raw or (toks and (toks <= it_toks or it_toks <= toks)):
+            removed = it
+            continue
+        keep.append(it)
+    if not removed:
+        return False
+    data["items"] = keep
+    _watch_save(data)
+    return True
+
+
+def _item_key(it):
+    return _asin(it.get("url") or "") or re.sub(
+        r"[^\w\u0600-\u06FF]+", "", (it.get("title") or "").lower())[:40]
+
+
+def watch_hits():
+    """[(watch, item, key)] - cheapest offer at or under his number, once each."""
+    out = []
+    data = _watch_load()
+    if not data["items"]:
+        return out
+    items = deal_items(24 * 7, "offer", across=False)
+    for w in data["items"]:
+        wt = _tokens(w.get("words") or "")
+        if not wt:
+            continue
+        seen = set(w.get("last_keys") or [])
+        if w.get("last_pid"):
+            seen.add(w["last_pid"])
+        floor = w.get("alerted_price")
+        best = None
+        for it in items:
+            if not it.get("price"):
+                continue
+            shared = wt & _tokens(it["title"])
+            if not shared or len(shared) / float(len(wt)) < 0.6:
+                continue
+            if it["price"] > float(w.get("price") or 0):
+                continue
+            if _item_key(it) in seen:
+                continue
+            if floor is not None and it["price"] >= float(floor) - 0.001:
+                continue  # already told him at this price or lower
+            if not best or it["price"] < best[0]["price"]:
+                best = (it, _item_key(it))
+        if best:
+            out.append((w, best[0], best[1]))
+    return out
+
+
+def watch_mark(watch_id, key, price=None):
+    data = _watch_load()
+    for it in data["items"]:
+        if it.get("id") == watch_id:
+            keys = [k for k in (it.get("last_keys") or []) if k != key]
+            keys.append(key)
+            it["last_keys"] = keys[-25:]
+            it["last_pid"] = key
+            if price is not None:
+                it["alerted_price"] = price
+    _watch_save(data)
+
+
+async def watch_check(app):
+    """DM him once per new drop, never the same offer twice."""
+    bot = getattr(app, "bot", None)
+    if bot is None and hasattr(app, "send_message"):
+        bot = app  # a Bot works too
+    if bot is None:
+        return 0
+    st = await asyncio.to_thread(deal_state)
+    owner = st.get("owner")
+    if not owner:
+        return 0
+    hits = await asyncio.to_thread(watch_hits)
+    sent = 0
+    for w, it, key in hits:
+        text = ("🔔 %s نزل تحت %s ج\nالسعر دلوقتي: %s ج — من %s"
+                % (w.get("words"), _fmt_num(w.get("price")),
+                   _fmt_num(it["price"]), (it.get("src") or "")[:30]))
+        if it.get("url"):
+            text += "\n" + it["url"]
+        try:
+            await bot.send_message(owner, text)
+            await asyncio.to_thread(watch_mark, w.get("id"), key, it.get("price"))
+            sent += 1
+        except Exception as e:  # noqa: BLE001
+            log.warning("watch alert failed: %s", e)
+    return sent
 
 
 async def on_group_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4363,39 +5286,102 @@ def kb_deals():
         [_btn("🛒 عروض آخر ٢٤ ساعة", "deals:now")],
         [_btn("⏰ ابعتهم مرتين يوميًا (٩ص و٩م)", "deals:twice")],
         [_btn("📡 قنواتي", "deals:chans"), _btn("🔄 حدّث القنوات", "deals:refresh")],
-        [_btn("📊 كام رسالة متخزنة؟", "deals:stat"), _btn("⬅️ رجوع", "menu:tools")],
+        [_btn("📊 كام رسالة متخزنة؟", "deals:stat"), _btn("↩️ رجوع", "menu:deals")],
     ])
 
 
-async def do_deals(update, ctx):
+async def show_digest(update, ctx, kind="offer", page=0):
+    """One screen of the digest, with the المزيد button when there is more."""
     msg = update.callback_query.message if update.callback_query else update.effective_message
+    text, pages, page = await asyncio.to_thread(deal_page, 24, kind, page)
+    if not text:
+        empty = ("مفيش عروض متسجلة في آخر ٢٤ ساعة.\n"
+                 "لو لسه مضفتنيش في الجروبات: ضيف البوت في الجروب، وقفل Group Privacy من BotFather. "
+                 "وخد بالك إني بقرا الرسايل الجديدة بس — اللي فات مش بيتسجل."
+                 if kind == "offer" else
+                 "مفيش منشورات دينية متسجلة في آخر ٢٤ ساعة.\n"
+                 "ضيفني في جروبات الأذكار والقرآن، وخد بالك إني بقرا الرسايل الجديدة بس.")
+        await msg.reply_text(empty, reply_markup=kb_deals() if kind == "offer" else kb_deen())
+        return
+    kb = kb_digest(kind, page, pages)
+    if update.callback_query is not None:
+        try:
+            await msg.edit_text(text, reply_markup=kb)
+            return
+        except Exception as e:  # noqa: BLE001
+            log.warning("digest edit failed: %s", e)
+    await msg.reply_text(text, reply_markup=kb)
+
+
+async def do_deals(update, ctx):
     if update.effective_chat and update.effective_chat.type != "private":
         return
     try:
         await asyncio.to_thread(chan_refresh)
     except Exception as e:  # noqa: BLE001
         log.warning("channel refresh failed: %s", e)
-    digest = await asyncio.to_thread(deal_digest)
-    if not digest:
-        await msg.reply_text(
-            "مفيش عروض متسجلة في آخر ٢٤ ساعة.\n"
-            "لو لسه مضفتنيش في الجروبات: ضيف البوت في الجروب، وقفل Group Privacy من BotFather. "
-            "وخد بالك إني بقرا الرسايل الجديدة بس — اللي فات مش بيتسجل.",
-            reply_markup=kb_deals())
-        return
-    await send_long(msg, digest, kb_deals())
+    try:
+        await watch_check(ctx.bot)
+    except Exception as e:  # noqa: BLE001
+        log.warning("watch check failed: %s", e)
+    await show_digest(update, ctx, "offer", 0)
 
 
 async def do_deen_digest(update, ctx, kind="deen"):
+    await show_digest(update, ctx, "deen", 0)
+
+
+async def do_compare(update, ctx, query=""):
     msg = update.callback_query.message if update.callback_query else update.effective_message
-    digest = await asyncio.to_thread(deal_digest, 24, kind)
-    if not digest:
+    q = (query or "").strip()
+    if not q or q in ("ده", "دي", "دى", "كده", "هو"):
+        rep = getattr(update.message, "reply_to_message", None) if update.message else None
+        if rep is not None:
+            q = (rep.text or rep.caption or "").strip()
+        if not q:
+            ctx.user_data["await"] = "cmp"
+            await msg.reply_text(
+                "ابعتلي اسم المنتج زي «قارن سامسونج 65»، أو اعمل reply على بوست العرض "
+                "واكتب «قارن ده».")
+            return
+    text = await asyncio.to_thread(compare_text, q)
+    if not text:
         await msg.reply_text(
-            "مفيش منشورات دينية متسجلة في آخر ٢٤ ساعة.\n"
-            "ضيفني في جروبات الأذكار والقرآن، وخد بالك إني بقرا الرسايل الجديدة بس.",
-            reply_markup=kb_deen())
+            "مفيش عرض متخزن فيه «%s».\n"
+            "جرّب كلمة أقل (اسم الماركة بس)، أو استنى لما ينزل عرض بيه." % q[:40],
+            reply_markup=kb_deals())
         return
-    await send_long(msg, digest, kb_deen())
+    await msg.reply_text(text, reply_markup=kb_deals())
+
+
+async def do_watch_add(update, ctx, words, price_raw):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    price = _num(price_raw)
+    if not words or not price:
+        await msg.reply_text("اكتب: «بلغني لما سامسونج 65 ينزل تحت 25000»")
+        return
+    ent, is_new = await asyncio.to_thread(watch_add, words.strip(), price)
+    verb = "سجلت" if is_new else "حدّثت"
+    await msg.reply_text(
+        "%s متابعة: «%s» تحت %s ج.\n"
+        "هبعتلك أول ما ينزل السعر تحت الرقم ده، مرة واحدة لكل عرض."
+        % (verb, ent["words"], _fmt_num(price)), reply_markup=kb_deals())
+
+
+async def do_watch_list(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    await msg.reply_text(await asyncio.to_thread(watch_list_text), reply_markup=kb_deals())
+
+
+async def do_watch_remove(update, ctx, raw):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    ok = await asyncio.to_thread(watch_remove, raw)
+    if not ok:
+        await msg.reply_text("مفيش متابعة بالاسم ده. اكتب «متابعاتي» تشوفهم.",
+                             reply_markup=kb_deals())
+        return
+    await msg.reply_text("شلتها ✅\n\n" + await asyncio.to_thread(watch_list_text),
+                         reply_markup=kb_deals())
 
 
 async def deals_toggle(update, ctx):
@@ -4436,7 +5422,19 @@ async def deals_stat(update, ctx):
 
 async def deals_tick(app):
     """Twice a day at 9:00 and 21:00 Cairo time, only if he asked for it."""
+    try:
+        await watch_check(app)
+    except Exception as e:  # noqa: BLE001
+        log.warning("watch check: %s", e)
     st = await asyncio.to_thread(deal_state)
+    try:
+        if st.get("owner") and _watch_load()["items"]:
+            if time.time() - float(st.get("last_chan") or 0) > 3600:
+                await asyncio.to_thread(chan_refresh)
+                st["last_chan"] = time.time()
+                await asyncio.to_thread(deal_save_state, st)
+    except Exception as e:  # noqa: BLE001
+        log.warning("watch refresh: %s", e)
     if not st.get("twice") or not st.get("owner"):
         return
     lt = time.localtime()
@@ -4574,11 +5572,8 @@ def ayah_today():
 
 def kb_deen():
     return InlineKeyboardMarkup([
-        [_btn("📖 آية اليوم", "deen:ayah"), _btn("📿 أذكار", "deen:adhkar")],
-        [_btn("🕌 مواقيت الصلاة", "deen:prayer")],
-        [_btn("🛒 عروض الجروبات", "deals:now"), _btn("🕌 قرآن الجروبات", "deals:quran")],
-        [_btn("📿 أذكار الجروبات", "deals:adhkar")],
-        [_btn("⬅️ رجوع", "menu:main")],
+        [_btn("📖 قرآن الجروبات", "deals:quran"), _btn("📿 أذكار الجروبات", "deals:adhkar")],
+        [_btn("↩️ رجوع", "menu:deen")],
     ])
 
 
@@ -4768,7 +5763,10 @@ def tg_channel_fetch(name):
         chunk = body[start:end]
         pid = POST_RE.search(chunk).group(1)
         mt2 = TEXT_RE.search(chunk)
-        text = _trim_channel_text(_clean_html(mt2.group(1))) if mt2 else ""
+        raw_html = mt2.group(1) if mt2 else ""
+        text = _trim_channel_text(_clean_html(raw_html)) if mt2 else ""
+        links = [h for h in re.findall(r'href="(https?://[^"]+)"', raw_html)
+                 if "t.me/" not in h and "telegram." not in h]
         mtime = TIME_RE.search(chunk)
         ts = 0.0
         if mtime:
@@ -4778,7 +5776,8 @@ def tg_channel_fetch(name):
             except Exception:  # noqa: BLE001
                 ts = 0.0
         if text:
-            posts.append({"id": pid, "text": text, "t": ts or time.time()})
+            posts.append({"id": pid, "text": text, "t": ts or time.time(),
+                          "links": links[:4]})
     if posts:
         return posts, "ok", title
     # nothing parsed: is the channel there at all?
@@ -4807,6 +5806,30 @@ def chan_store_posts(name, title, posts):
         pass
     added = 0
     rows = []
+    backfilled = False
+    if any(post.get("links") for post in posts):
+        try:
+            fixed = []
+            for line in open(path, encoding="utf-8"):
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    fixed.append(line)
+                    continue
+                if not row.get("links"):
+                    for post in posts:
+                        if post["id"] == row.get("pid") and post.get("links"):
+                            row["links"] = post["links"][:4]
+                            backfilled = True
+                            break
+                fixed.append(json.dumps(row, ensure_ascii=False) + "\n")
+            if backfilled:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.writelines(fixed)
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            log.warning("link backfill failed: %s", e)
     for post in posts:
         if post["id"] in seen:
             continue
@@ -4815,7 +5838,8 @@ def chan_store_posts(name, title, posts):
             continue
         rows.append({"t": post["t"], "chat": name, "title": title or name,
                      "from": "channel", "kind": kind, "pid": post["id"],
-                     "text": post["text"][:1500]})
+                     "text": post["text"][:1500],
+                     "links": (post.get("links") or [])[:4]})
     if rows:
         try:
             with open(path, "a", encoding="utf-8") as fh:
@@ -5222,6 +6246,12 @@ async def on_tool(update, ctx, data):
     if act == "collage":
         await do_collage(update, ctx)
         return
+    if act == "fmtmenu":
+        if parts[2:3] == ["a"]:
+            await msg.reply_text("اختار الصيغة اللي تحبها:", reply_markup=kb_formats_audio())
+        else:
+            await msg.reply_text("اختار الصيغة اللي تحبها:", reply_markup=kb_formats_video())
+        return
     if act == "fmt":
         if len(parts) > 2:
             await do_convert(update, ctx, parts[2])
@@ -5408,6 +6438,33 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = ctx.user_data.get("media")
     msg = q.message
 
+    if data.startswith("help:"):
+        if data.split(":")[1] == "cmds":
+            await msg.reply_text(CMDS_TEXT, reply_markup=kb_menu_help())
+            return
+        await msg.reply_text(HELP_TEXT, reply_markup=kb_menu_help())
+        return
+
+    if data.startswith("mz:"):
+        act = data.split(":")[1]
+        if act == "stock":
+            await do_mz_stock(update, ctx)
+            return
+        if act == "buy":
+            await do_mz_buy(update, ctx)
+            return
+        if act == "set":
+            await do_mz_set(update, ctx, None)
+            return
+        if act == "file":
+            await do_mz_file(update, ctx)
+            return
+        if act == "reset":
+            await do_mz_reset(update, ctx)
+            return
+        await msg.reply_text("الزرار ده مش متاح.")
+        return
+
     if data.startswith("ttsv:"):
         ctx.user_data["voice"] = data.split(":")[1]
         which = "شاكر (راجل)" if ctx.user_data["voice"] == "m" else "سلمى (بنت)"
@@ -5440,6 +6497,18 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         act = data.split(":")[1]
         if act == "now":
             await do_deals(update, ctx)
+            return
+        if act == "pg":
+            parts = data.split(":")
+            kind = parts[2] if len(parts) > 2 and parts[2] in ("offer", "deen") else "offer"
+            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            await show_digest(update, ctx, kind, page)
+            return
+        if act == "compare":
+            await do_compare(update, ctx, "")
+            return
+        if act == "watch":
+            await do_watch_list(update, ctx)
             return
         if act == "twice":
             await deals_toggle(update, ctx)
@@ -5840,6 +6909,30 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if word in ("العروض", "عروض"):
         await do_deals(update, ctx)
         return
+    if word in ("متابعاتي", "المتابعات", "متابعات"):
+        await do_watch_list(update, ctx)
+        return
+    for pref in ("شيل متابعة", "امسح متابعة", "احذف متابعة", "شيل متابعه"):
+        if low.startswith(pref):
+            await do_watch_remove(update, ctx, low[len(pref):].strip())
+            return
+    mw = WATCH_ADD_RX.search(low)
+    if mw:
+        await do_watch_add(update, ctx, mw.group(1), mw.group(2))
+        return
+    if low.startswith("بلغني") or low.startswith("بلغنى"):
+        await update.message.reply_text(
+            "اكتبها بالشكل ده: «بلغني لما سامسونج 65 ينزل تحت 25000»")
+        return
+    if low.startswith("قارن"):
+        await do_compare(update, ctx, low[4:].strip())
+        return
+    if word in ("المخزن", "مخزوني", "مخزنى", "شغل المخزن"):
+        await do_mz_stock(update, ctx)
+        return
+    if word in ("الناقص", "المطلوب", "اشتري ايه", "اشتري إيه", "هشتري ايه"):
+        await do_mz_buy(update, ctx)
+        return
     if word in ("القرآن", "القران", "قرآن الجروبات"):
         await do_deen_digest(update, ctx, "deen")
         return
@@ -5925,6 +7018,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if awaiting == "xl":
         ctx.user_data["await"] = None
         await do_xl_edit(update, ctx, text)
+        return
+
+    if awaiting == "mzqty":
+        ctx.user_data["await"] = None
+        await do_mz_set(update, ctx, text)
+        return
+
+    if awaiting == "cmp":
+        ctx.user_data["await"] = None
+        await do_compare(update, ctx, text)
         return
 
     if awaiting == "calc":
