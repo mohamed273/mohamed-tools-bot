@@ -8,11 +8,13 @@ A tiny HTTP server on $PORT exists only for the Render health check / uptime pin
 import asyncio
 import glob
 import html as html_lib
+import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -1193,10 +1195,7 @@ def tiktok_resolve(url):
 
 
 def _download_to(url, path, state):
-    import urllib.request
-
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as resp, open(path, "wb") as fh:
+    with open_url(url, timeout=60) as resp, open(path, "wb") as fh:
         total = int(resp.headers.get("Content-Length") or 0)
         state["total"] = total
         while True:
@@ -1205,6 +1204,8 @@ def _download_to(url, path, state):
                 break
             fh.write(chunk)
             state["got"] += len(chunk)
+            if state["got"] > DL_MAX_BYTES:
+                raise ValueError("file is bigger than the download ceiling")
     return state["got"]
 
 
@@ -1223,6 +1224,9 @@ async def _watch_progress(state, status):
 
 async def download_direct(url, path, status):
     """Stream a resolved media URL to disk, updating the message as it goes."""
+    why = url_problem(url)
+    if why:
+        raise ValueError(why)
     state = {"got": 0, "total": 0}
     watcher = asyncio.create_task(_watch_progress(state, status))
     try:
@@ -1339,23 +1343,130 @@ def _bbc_media(vpid):
     return best[1] if best else ""
 
 
-def _get_text(url, referer="", timeout=20, limit=2000000):
-    """Fetch a page as text. Follows 301/302/303/307/308 by hand (older pythons skip 308)."""
-    headers = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
-    if referer:
-        headers["Referer"] = referer
-    for _ in range(4):
-        req = urllib.request.Request(url, headers=headers)
+# --------------------------------------------------------------------------
+# URL guard: the bot opens whatever link a user sends, so nothing it fetches may
+# reach the host's own network, a cloud metadata endpoint or a non-http scheme,
+# and no redirect may smuggle one in afterwards.
+# --------------------------------------------------------------------------
+URL_MAX_REDIRECTS = 5
+URL_MAX_BYTES = 3 * 1024 * 1024         # one html page is never bigger than this
+DL_MAX_BYTES = 400 * 1024 * 1024        # hard ceiling for one media stream
+PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "255.255.255.255/32", "::/128", "::1/128", "64:ff9b::/96", "100::/64",
+    "2001:db8::/32", "fc00::/7", "fe80::/10", "ff00::/8",
+))
+BAD_HOSTS = ("metadata.google.internal", "metadata.goog", "instance-data", "metadata",
+             "kubernetes.default", "kubernetes.default.svc")
+BLOCK_MSG = ("اللينك ده بيوصّل لعنوان جوّه السيرفر نفسه، ومش هينفع أفتحه من هنا. "
+             "ابعت لينك من موقع عادي وأنا أنزّله، أو نزّل الملف على تليفونك وابعتهولي.")
+
+
+def _ip_blocked(ip):
+    """True for loopback, private, link-local, metadata and any other non-public address."""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip("[]"))
+    except ValueError:
+        return True                      # unparsable: treat as unsafe
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped:
+        addr = mapped
+    return any(addr in net for net in PRIVATE_NETS if net.version == addr.version)
+
+
+def url_problem(url):
+    """Arabic reason this URL must not be fetched, or "" when it is fine to open."""
+    if not url or not isinstance(url, str) or len(url) > 4000:
+        return BLOCK_MSG
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").strip().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return BLOCK_MSG
+    if scheme not in ("http", "https") or not host:
+        return BLOCK_MSG
+    low = host.lower()
+    if low in BAD_HOSTS or low.endswith((".internal", ".local", ".localhost")):
+        return BLOCK_MSG
+    try:
+        ipaddress.ip_address(low)
+    except ValueError:
+        pass                             # a name: resolved and checked below
+    else:
+        return BLOCK_MSG if _ip_blocked(low) else ""
+    try:
+        infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80),
+                                   proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return ""        # nothing resolves here, so the fetch fails on its own terms
+    except Exception:  # noqa: BLE001
+        return ""
+    for info in infos:
+        if _ip_blocked(info[4][0]):
+            return BLOCK_MSG
+    return ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse to follow a redirect inside urlopen: every hop gets checked by hand."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _peer_problem(resp):
+    """Check the socket we actually connected to, closing the gap before connecting."""
+    try:
+        peer = resp.fp.raw._sock.getpeername()[0]
+    except Exception:  # noqa: BLE001
+        return ""
+    return BLOCK_MSG if _ip_blocked(peer) else ""
+
+
+def open_url(url, timeout=20, headers=None, method=None):
+    """Open a user-supplied URL: scheme and address checked, redirects re-checked one by one."""
+    hdrs = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
+    hdrs.update(headers or {})
+    hops = 0
+    while True:
+        why = url_problem(url)
+        if why:
+            raise ValueError(why)
+        req = urllib.request.Request(url, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read(limit).decode("utf-8", "replace")
+            resp = _OPENER.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             loc = e.headers.get("Location") if e.headers else ""
-            if e.code in (301, 302, 303, 307, 308) and loc:
+            if e.code in (301, 302, 303, 307, 308) and loc and hops < URL_MAX_REDIRECTS:
+                hops += 1
                 url = urllib.parse.urljoin(url, loc)
                 continue
             raise
-    return ""
+        why = _peer_problem(resp)
+        if why:
+            resp.close()
+            raise ValueError(why)
+        return resp
+
+
+def _get_text(url, referer="", timeout=20, limit=2000000):
+    """Fetch a page as text, through the URL guard (scheme, address, every redirect hop)."""
+    headers = {"Referer": referer} if referer else {}
+    try:
+        with open_url(url, timeout=timeout, headers=headers) as resp:
+            return resp.read(min(limit, URL_MAX_BYTES)).decode("utf-8", "replace")
+    except ValueError:
+        raise                           # blocked address: the caller must tell the user
+    except Exception as e:  # noqa: BLE001
+        log.info("page fetch %s -> %s", url[:90], str(e)[:150])
+        return ""
 
 
 def _media_candidates(page, base):
@@ -1387,11 +1498,12 @@ def _media_candidates(page, base):
 
 def _media_ok(url, timeout=6, min_bytes=150000):
     """A playlist has no size to check; a file must say it is video/audio and not tiny."""
+    if url_problem(url):
+        return False                   # a page may not point us at the host's own network
     if url.lower().split("?")[0].endswith((".m3u8", ".mp3", ".m4a")):
         return True
     try:
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with open_url(url, timeout=timeout, method="HEAD") as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             clen = int(r.headers.get("Content-Length") or 0)
     except urllib.error.HTTPError as e:
@@ -1701,6 +1813,9 @@ async def _progress(status, t0):
 
 async def resolve_media(url, site, status=None):
     """The unattended cascade. Returns (link_dict, how, tried, raw_output)."""
+    why = url_problem(url)
+    if why:
+        raise ValueError(why)
     host = _host_of(url)
     tried = []
     raw = ""
@@ -1889,6 +2004,11 @@ async def send_gallery(update, ctx, link, status):
 
 async def handle_link(update, ctx, url):
     msg = update.effective_message
+    why = url_problem(url)
+    if why:
+        log.warning("blocked link from %s: %s", getattr(update.effective_user, "id", "?"), url[:120])
+        await msg.reply_text(why)
+        return
     site = site_name(url)
     status = await msg.reply_text("بفتح اللينك... 🔗")
     how = "tiktok"

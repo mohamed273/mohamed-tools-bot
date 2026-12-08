@@ -381,6 +381,129 @@ def t_lane_gallery():
     return "%d image(s) in %.1fs" % (len(imgs), secs)
 
 
+# ---------------------------------------------------------------- url guard
+MUST_REFUSE = [
+    "http://127.0.0.1:8080/x", "http://127.0.0.1/", "http://localhost/x",
+    "http://0.0.0.0/", "http://10.0.0.5/a.mp4", "http://172.16.4.4/", "http://192.168.1.1/",
+    "http://169.254.169.254/latest/meta-data/", "http://100.100.100.200/",
+    "http://[::1]/x", "http://[::ffff:127.0.0.1]/x", "http://[fd00::1]/",
+    "http://metadata.google.internal/computeMetadata/v1/",
+    "http://2130706433/", "http://127.1/", "http://0177.0.0.1/",
+    "file:///etc/passwd", "ftp://example.com/x.mp4", "gopher://127.0.0.1:11211/_x",
+    "javascript:alert(1)", "data:text/html,hi", "//127.0.0.1/x", "",
+]
+
+
+def t_ssrf_refuse():
+    leaked = [u for u in MUST_REFUSE if not B.url_problem(u)]
+    assert not leaked, "not refused: %s" % leaked
+    assert B.BLOCK_MSG.strip(), "no message for the user"
+    return "%d/%d refused" % (len(MUST_REFUSE), len(MUST_REFUSE))
+
+
+def t_ssrf_allow_normal():
+    got = [u for u in ("https://www.bbc.com/arabic", "http://example.com/x.mp4")
+           if B.url_problem(u)]
+    assert not got, "normal public URLs refused: %s" % got
+    return "public http/https still allowed"
+
+
+def t_ssrf_handle_link():
+    out = asyncio.run(_stub_reply(B.handle_link, "http://169.254.169.254/latest/meta-data/"))
+    text = " ".join(out)
+    assert "السيرفر" in text and "موقع عادي" in text, "user got: %r" % text[:120]
+    return text.splitlines()[0][:60]
+
+
+def t_ssrf_download_lane():
+    out = os.path.join(TMP, "blocked.mp4")
+    try:
+        asyncio.run(B.download_direct("http://169.254.169.254/latest/meta-data/", out, B._Quiet()))
+    except ValueError:
+        assert not os.path.exists(out), "a file was written from a blocked URL"
+        return "download lane refused before writing"
+    raise AssertionError("download_direct fetched a metadata URL")
+
+
+def _local_server(handler):
+    import http.server
+    import threading
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def _loopback_allowed():
+    """Temporarily allow 127.0.0.1 so a local server can test the *other* checks."""
+    return tuple(n for n in B.PRIVATE_NETS if str(n) != "127.0.0.0/8")
+
+
+def t_ssrf_redirect_hop():
+    """A reachable page that 302s to the metadata endpoint must be refused at the hop."""
+    import http.server
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = B.PRIVATE_NETS
+    try:
+        B.PRIVATE_NETS = _loopback_allowed()
+        try:
+            B._get_text("http://127.0.0.1:%d/hop" % port, timeout=5)
+        except ValueError as e:
+            assert "السيرفر" in str(e), "wrong reason: %r" % str(e)[:80]
+            return "redirect to 169.254.169.254 refused"
+        raise AssertionError("the redirect to the metadata endpoint was followed")
+    finally:
+        B.PRIVATE_NETS = saved
+        srv.shutdown()
+
+
+def t_ssrf_size_cap():
+    """A huge page is cut at the ceiling instead of filling memory."""
+    import http.server
+
+    blob = b"x" * (B.URL_MAX_BYTES + 500000)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = B.PRIVATE_NETS
+    try:
+        B.PRIVATE_NETS = _loopback_allowed()
+        got = B._get_text("http://127.0.0.1:%d/big" % port, timeout=15, limit=99 * 1024 * 1024)
+        assert len(got) <= B.URL_MAX_BYTES, "read %d bytes past the ceiling" % len(got)
+        return "%d bytes, capped at %d" % (len(got), B.URL_MAX_BYTES)
+    finally:
+        B.PRIVATE_NETS = saved
+        srv.shutdown()
+
+
+def t_ssrf_normal_page():
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    page = B._get_text("https://www.bbc.com/arabic", timeout=20)
+    assert len(page) > 2000, "bbc page came back %d chars" % len(page)
+    return "bbc arabic: %d chars" % len(page)
+
+
 # ---------------------------------------------------------------- menu suite
 def t_selftest():
     rc = subprocess.run([sys.executable, os.path.join(HERE, "selftest.py")],
@@ -425,6 +548,13 @@ def main():
     check("media: thumbnail", t_media_thumb)
     check("media: 9:16", t_media_aspect)
     check("media: gif", t_media_gif)
+    check("guard: refuse internal addresses", t_ssrf_refuse)
+    check("guard: public sites still allowed", t_ssrf_allow_normal)
+    check("guard: link message", t_ssrf_handle_link)
+    check("guard: download lane", t_ssrf_download_lane)
+    check("guard: redirect hop", t_ssrf_redirect_hop)
+    check("guard: response size cap", t_ssrf_size_cap)
+    check("guard: normal page fetch", t_ssrf_normal_page)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)
