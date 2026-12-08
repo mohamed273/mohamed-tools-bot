@@ -17,7 +17,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 
 try:
@@ -330,6 +332,20 @@ def kb_link():
     ])
 
 
+def kb_quals(quals):
+    """One screen, at most eight buttons: the real qualities plus smallest and MP3."""
+    rows, row = [], []
+    for q in quals[:8]:
+        label = q["t"] + (" · " + mb(q["size"]) if q.get("size") else "")
+        row.append(InlineKeyboardButton(label, callback_data="lnk:" + q["k"]))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
 def kb_audio():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔊 MP3", callback_data="op:mp3"),
@@ -575,6 +591,9 @@ def _ydl_env():
     env["HOME"] = WORK
     env["XDG_CACHE_HOME"] = os.path.join(WORK, ".cache")
     env["PYTHONUNBUFFERED"] = "1"
+    if _ydl_state.get("how") == "updated" and os.path.isdir(PYLIBS):
+        env["PYTHONPATH"] = PYLIBS + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return env
 
 
@@ -585,6 +604,74 @@ def _ydl_cmd():
         "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
         "--concurrent-fragments", "1",
     ]
+
+
+# --------------------------------------------------------------------------
+# yt-dlp self-update: new sites keep working without anybody touching the code
+# --------------------------------------------------------------------------
+PYLIBS = os.path.join(os.path.dirname(WORK.rstrip("/")), "pylibs")
+YDL_UPDATE = os.environ.get("YTDLP_SELFUPDATE", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+_ydl_state = {"how": "pinned", "ver": ""}
+
+
+def _ydl_version(extra_path=""):
+    env = _ydl_env()
+    if extra_path:
+        env["PYTHONPATH"] = extra_path + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    try:
+        r = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"],
+                           capture_output=True, text=True, timeout=40, env=env)
+        lines = (r.stdout or r.stderr or "").strip().splitlines()
+        return lines[0][:40] if lines else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def ydl_use_updated():
+    """A newer yt-dlp already sitting next to WORK is used from the first download."""
+    if not os.path.isdir(PYLIBS):
+        return
+    ver = _ydl_version(PYLIBS)
+    if ver:
+        _ydl_state["how"], _ydl_state["ver"] = "updated", ver
+        log.info("yt-dlp using %s from %s", ver, PYLIBS)
+
+
+def ydl_selfupdate():
+    """Background: install a newer yt-dlp beside WORK. Never fatal, never delays boot."""
+    base = _ydl_version()
+    _ydl_state["ver"] = _ydl_state["ver"] or base
+    log.info("yt-dlp pinned %s | in use %s (%s)", base, _ydl_state["ver"], _ydl_state["how"])
+    if not YDL_UPDATE:
+        log.info("yt-dlp self-update off")
+        return
+    t0 = time.time()
+    try:
+        os.makedirs(PYLIBS, exist_ok=True)
+        env = dict(os.environ)
+        env["HOME"] = WORK
+        env["PIP_NO_CACHE_DIR"] = "1"
+        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U",
+                            "--target", PYLIBS, "yt-dlp"],
+                           capture_output=True, text=True, timeout=420, env=env)
+        if r.returncode != 0:
+            log.warning("yt-dlp update failed rc=%s, staying on %s :: %s", r.returncode,
+                        _ydl_state["ver"], (r.stderr or r.stdout or "").strip()[-300:])
+            return
+        new = _ydl_version(PYLIBS)
+        if not new:
+            log.warning("yt-dlp update did not run, staying on %s", _ydl_state["ver"])
+            return
+        if new == base:
+            log.info("yt-dlp already newest (%s), checked in %.1fs", base, time.time() - t0)
+            return
+        _ydl_state["how"], _ydl_state["ver"] = "updated", new
+        log.info("yt-dlp updated %s -> %s in %.1fs", base, new, time.time() - t0)
+    except Exception as e:  # noqa: BLE001
+        log.warning("yt-dlp self-update skipped: %s", str(e)[:200])
 
 
 def _ydl_cookies():
@@ -960,9 +1047,18 @@ def _ydl_site_args(url):
     return []
 
 
-def _ydl_format(url, want):
+def _ydl_format(url, want, q=""):
+    """q is what he picked: a height like 720, "w" for the smallest, or empty."""
     if want == "a":
         return "ba/b"
+    if q == "w":
+        return "wv*+wa/w/wv*+wa"
+    if q.isdigit():
+        h = int(q)
+        if _is_youtube(url):
+            return "b[height<=%d][ext=mp4]/b[height<=%d]/b" % (h, h)
+        return ("bv*[height<=%d][ext=mp4]+ba[ext=m4a]/b[height<=%d][ext=mp4]/"
+                "b[height<=%d]/bv*+ba/b" % (h, h, h))
     if _is_youtube(url):
         return "b[ext=mp4]/b"
     return YDL_FORMAT_VIDEO
@@ -1086,7 +1182,7 @@ async def download_direct(url, path, status):
     return path
 
 
-def _offer_text(title, site, dur, size):
+def _offer_text(title, site, dur, size, ask="تنزّل إيه؟"):
     bits = [("🔗 " + title) if title else "🔗 اللينك جاهز"]
     if site:
         bits.append("من: " + site)
@@ -1095,17 +1191,77 @@ def _offer_text(title, site, dur, size):
     if size:
         bits.append("الحجم التقريبي: " + mb(size))
     bits.append("")
-    bits.append("تنزّل إيه؟")
+    bits.append(ask)
     return "\n".join(bits)
+
+
+def _slim_formats(info):
+    """Only what a quality menu needs, so the remembered link stays small."""
+    out = []
+    for f in (info or {}).get("formats") or []:
+        if not isinstance(f, dict):
+            continue
+        has_v = (f.get("vcodec") or "none") != "none"
+        has_a = (f.get("acodec") or "none") != "none"
+        if not has_v and not has_a:
+            continue
+        out.append({"h": int(f.get("height") or 0), "v": has_v, "a": has_a,
+                    "tbr": float(f.get("tbr") or f.get("vbr") or f.get("abr") or 0),
+                    "size": int(f.get("filesize") or f.get("filesize_approx") or 0)})
+    return out[:60]
+
+
+def _quality_menu(link):
+    """The real qualities we can offer, biggest first, with a rough size each."""
+    dur = float(link.get("dur") or 0)
+    best, audio = {}, 0
+    for f in link.get("fmts") or []:
+        size = f["size"] or int(f["tbr"] * dur * 125)
+        if f["v"]:
+            h = f["h"]
+            if not h:
+                continue
+            if h not in best or size > best[h][0]:
+                best[h] = (size, f["a"])
+        elif size > audio:
+            audio = size
+    quals = []
+    for h in sorted(best, reverse=True)[:5]:
+        size, has_audio = best[h]
+        if not has_audio and audio:
+            size += audio
+        quals.append({"k": "q%d" % h, "t": "%dp" % h, "size": size})
+    if len(best) > 1:
+        low = min(best)
+        size, has_audio = best[low]
+        quals.append({"k": "qw", "t": "أصغر حجم", "size": size + (0 if has_audio else audio)})
+    quals.append({"k": "a", "t": "صوت MP3", "size": 0})
+    return quals
 
 
 BBC_API = ("https://open.live.bbc.co.uk/mediaselector/6/select/version/2.0/"
            "mediaset/pc/vpid/%s/format/json")
+# specific routes first: what a page says about itself in plain words
 MEDIA_PATS = (
     r'"(?:contentUrl|videoUrl|mediaUrl|playlistUrl)":"(https?://[^"]+?\.(?:mp4|m3u8)[^"]*)"',
     r'<meta[^>]+property="og:video(?::url|:secure_url)?"[^>]+content="([^"]+)"',
     r'<meta[^>]+name="twitter:player:stream"[^>]+content="([^"]+)"',
 )
+# generic route: anything that looks like a media file, absolute or relative, quoted or escaped
+MEDIA_EXT = r"(?:mp4|m3u8|webm|m4v|mov|mp3|m4a)"
+MEDIA_ANY = re.compile(r'(https?://[^"\'\\\s<>()]+?\.' + MEDIA_EXT + r'(?:\?[^"\'\\\s<>]*)?'
+                       r'|["\'(](/[^"\'\\\s<>()]+?\.' + MEDIA_EXT + r'(?:\?[^"\'\\\s<>]*)?))', re.I)
+MEDIA_SKIP = ("thumbnail", "thumb_", "/thumbs/", "sprite", "poster", "preview.mp4",
+              "adsystem", "doubleclick", "googlesyndication", "imasdk", "adserver",
+              "pixel.", "/1x1", "blank.", "placeholder", "sample.mp4", "dummy.",
+              # interface sounds and icons that sites ship as .mp4/.mp3
+              "rsrc.php", "/rsrc/", "cdninstagram.com/rsrc", "fbcdn.net/rsrc")
+MEDIA_SCORE = (("mp4", 4), ("webm", 3), ("m4v", 3), ("mov", 3), ("m3u8", 2), ("mp3", 1), ("m4a", 1))
+IFRAME_RE = re.compile(r'<iframe[^>]+src=["\']([^"\']+)["\']', re.I)
+PLAYER_HINT = ("youtube.com/embed/", "youtube-nocookie.com/embed/", "player.vimeo.com/",
+               "dailymotion.com/embed/", "facebook.com/plugins/video", "ok.ru/videoembed",
+               "player.twitch.tv", "streamable.com/e/", "drive.google.com/file", "/embed/")
+PAGE_BUDGET = 35          # seconds the whole fallback may take, worst case
 
 
 def _bbc_media(vpid):
@@ -1128,39 +1284,292 @@ def _bbc_media(vpid):
     return best[1] if best else ""
 
 
-def page_media(url):
-    """Last resort for ordinary pages: read the html and find the video behind it."""
-    import urllib.request
+def _get_text(url, referer="", timeout=20, limit=2000000):
+    """Fetch a page as text. Follows 301/302/303/307/308 by hand (older pythons skip 308)."""
+    headers = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
+    if referer:
+        headers["Referer"] = referer
+    for _ in range(4):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read(limit).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") if e.headers else ""
+            if e.code in (301, 302, 303, 307, 308) and loc:
+                url = urllib.parse.urljoin(url, loc)
+                continue
+            raise
+    return ""
 
-    req = urllib.request.Request(url, headers={"User-Agent": UA,
-                                               "Accept-Language": "ar,en;q=0.8"})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        page = resp.read(2000000).decode("utf-8", "replace")
+
+def _media_candidates(page, base):
+    """Every media-looking URL in the html, best kind first (mp4 before webm before playlist)."""
+    text = page.replace("\\/", "/").replace("\\u0026", "&")
+    seen, out = set(), []
+    for m in MEDIA_ANY.finditer(text):
+        raw = m.group(1) or m.group(0)
+        u = html_lib.unescape(raw).strip().strip("\"'")
+        if not u:
+            continue
+        u = urllib.parse.urljoin(base, u)
+        if not u.startswith(("http://", "https://")):
+            continue
+        low = u.lower()
+        if any(bad in low for bad in MEDIA_SKIP) or u in seen:
+            continue
+        seen.add(u)
+        score = 0
+        path = low.split("?")[0]
+        for ext, val in MEDIA_SCORE:
+            if path.endswith("." + ext):
+                score = val
+                break
+        out.append((score, u))
+    out.sort(key=lambda t: -t[0])
+    return [u for _, u in out]
+
+
+def _media_ok(url, timeout=6, min_bytes=150000):
+    """A playlist has no size to check; a file must say it is video/audio and not tiny."""
+    if url.lower().split("?")[0].endswith((".m3u8", ".mp3", ".m4a")):
+        return True
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            clen = int(r.headers.get("Content-Length") or 0)
+    except Exception:  # noqa: BLE001
+        return True          # can't tell: let yt-dlp try it
+    if ctype.startswith(("video/", "audio/", "application/vnd.apple.mpegurl",
+                         "application/x-mpegurl")):
+        return clen == 0 or clen > min_bytes
+    return False
+
+
+def _find_media(page, base, deadline, tries=3):
+    """Specific patterns first, then the generic sweep with a light type/size check."""
+    for pat in MEDIA_PATS:
+        for mm in re.finditer(pat, page):
+            u = urllib.parse.urljoin(base, html_lib.unescape(mm.group(1)).replace("\\/", "/"))
+            if u.startswith("http"):
+                return u
+    for u in _media_candidates(page, base)[:max(tries, 1)]:
+        if time.time() > deadline:
+            return ""
+        if _media_ok(u):
+            return u
+    return ""
+
+
+def page_routes(url, deadline=None):
+    """Read the page once and collect every media URL we can justify, best guess first."""
+    deadline = deadline or (time.time() + PAGE_BUDGET)
+    page = _get_text(url, timeout=20)
+    if not page:
+        return {"title": "", "dur": 0, "routes": []}
     title = ""
     m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
     if m:
         title = html_lib.unescape(m.group(1)).strip()[:120]
+    if not title:
+        m = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+        if m:
+            title = re.sub(r"\s+", " ", html_lib.unescape(m.group(1))).strip()[:120]
     dur = 0
     m = re.search(r'"duration"\s*:\s*"?PT(?:(\d+)M)?(?:(\d+)S)?"?', page)
     if m:
         dur = int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
+    if not dur:
+        m = re.search(r'"duration"\s*:\s*"?(\d{1,6})(?:\.\d+)?"?', page)
+        if m and 3 < int(m.group(1)) < 7200:
+            dur = int(m.group(1))
+    routes, seen = [], set()
+
+    def add(route, media):
+        if media and media not in seen:
+            seen.add(media)
+            routes.append((route, media))
+
     m = re.search(r'"versionId":"(p[0-9a-z]{6,})"', page)
     if m:
-        href = _bbc_media(m.group(1))
-        if href:
-            return {"media": href, "title": title, "dur": dur}
+        add("bbc", _bbc_media(m.group(1)))
     for pat in MEDIA_PATS:
+        hit = ""
         for mm in re.finditer(pat, page):
-            href = html_lib.unescape(mm.group(1))
-            if href.startswith("http"):
-                return {"media": href, "title": title, "dur": dur}
-    return None
+            u = urllib.parse.urljoin(url, html_lib.unescape(mm.group(1)).replace("\\/", "/"))
+            if u.startswith("http"):
+                hit = u
+                break
+        if hit:
+            add("pattern", hit)
+            break
+    frames = [urllib.parse.urljoin(url, html_lib.unescape(f)) for f in IFRAME_RE.findall(page)]
+    frames = [f for f in frames if f.startswith("http")
+              and not any(bad in f.lower() for bad in MEDIA_SKIP)]
+    for f in frames[:2]:
+        if time.time() > deadline:
+            break
+        if any(h in f.lower() for h in PLAYER_HINT):
+            add("iframe", f)
+            break
+        try:
+            inner = _get_text(f, referer=url, timeout=10)
+        except Exception as e:  # noqa: BLE001
+            log.info("iframe fetch failed %s :: %s", f[:80], str(e)[:120])
+            continue
+        if not inner:
+            continue
+        m = re.search(r'"versionId":"(p[0-9a-z]{6,})"', inner)
+        if m:
+            add("iframe", _bbc_media(m.group(1)))
+        hit = _find_media(inner, f, deadline)
+        if hit:
+            add("iframe", hit)
+    for u in _media_candidates(page, url)[:3]:
+        if time.time() > deadline:
+            break
+        if _media_ok(u):
+            add("generic", u)
+            break
+    return {"title": title, "dur": dur, "routes": routes}
+
+
+def page_media(url):
+    """Last resort after yt-dlp: read the page (and one level of iframes) and find the video."""
+    got = page_routes(url)
+    if not got["routes"]:
+        return None
+    return {"media": got["routes"][0][1], "title": got["title"], "dur": got["dur"]}
+
+
+# --------------------------------------------------------------------------
+# link cascade: try everything, remember per host what worked, never hang
+# --------------------------------------------------------------------------
+LINK_MEMO = os.path.join(WORK, "link_memo.json")
+CASCADE_BUDGET = 150
+TRIED_AR = {"ytdlp": "الأداة", "bbc": "واجهة بي بي سي", "pattern": "وسوم الصفحة",
+            "iframe": "الإطار", "generic": "البحث في الصفحة", "direct": "تحميل مباشر"}
+
+
+def _memo_read():
+    try:
+        with open(LINK_MEMO, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _memo_write(host, rec):
+    if not host:
+        return
+    try:
+        data = _memo_read()
+        data[host] = rec
+        if len(data) > 300:
+            data = dict(list(data.items())[-300:])
+        tmp = LINK_MEMO + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, LINK_MEMO)
+    except Exception as e:  # noqa: BLE001
+        log.warning("link memo write failed: %s", e)
+
+
+def _plain_ok(media):
+    """A plain browser fetch works for a file; a playlist needs yt-dlp or ffmpeg."""
+    return not media.lower().split("?")[0].endswith(".m3u8")
+
+
+async def resolve_media(url, site, status=None):
+    """The unattended cascade. Returns (link_dict, how, tried_list, raw_output)."""
+    host = _host_of(url)
+    tried = []
+    raw = ""
+    deadline = time.time() + CASCADE_BUDGET
+    memo = _memo_read().get(host) or {}
+
+    async def probe(target):
+        nonlocal raw
+        if time.time() > deadline:
+            return None
+        try:
+            info, state, out = await asyncio.wait_for(ydl_probe(target), YDL_PROBE_TIMEOUT + 15)
+        except Exception as e:  # noqa: BLE001
+            log.info("probe gave up on %s :: %s", target[:80], str(e)[:120])
+            return None
+        raw = out or raw
+        return info if state == "ok" else None
+
+    def pack(info, media, direct=False, title="", dur=0):
+        rec = {"url": media, "title": title or (info or {}).get("title") or "",
+               "dur": float((info or {}).get("duration") or dur or 0), "site": site,
+               "fmts": _slim_formats(info)}
+        if direct:
+            rec["direct"] = media
+        else:
+            rec["size"] = int((info or {}).get("filesize")
+                              or (info or {}).get("filesize_approx") or 0)
+        return rec
+
+    # 0) the way that worked last time for this host, straight away
+    if memo.get("how") and memo.get("media"):
+        media = memo["media"]
+        kept = {"title": memo.get("title") or "", "dur": memo.get("dur") or 0}
+        info = await probe(media)
+        if info:
+            log.info("link via remembered %s for %s", memo["how"], host)
+            return pack(info, media, **kept), memo["how"], ["محفوظ"], raw
+        if memo["how"].endswith("+direct") and _plain_ok(media) and _media_ok(media, min_bytes=50000):
+            return pack(None, media, True, **kept), memo["how"], ["محفوظ"], raw
+        log.info("remembered way failed for %s, full cascade", host)
+
+    # 1) yt-dlp on the link itself
+    info = await probe(url)
+    tried.append("yt-dlp")
+    if info:
+        _memo_write(host, {"how": "ytdlp", "media": url,
+                           "title": info.get("title") or "",
+                           "dur": float(info.get("duration") or 0)})
+        return pack(info, url), "ytdlp", tried, raw
+
+    if status is not None:
+        await edit_status(status, "بجرّب طريقة تانية... 🔄")
+
+    # 2) read the page ourselves: bbc api, page tags, iframes, generic sweep
+    try:
+        found = await asyncio.wait_for(
+            asyncio.to_thread(page_routes, url, min(deadline, time.time() + PAGE_BUDGET)),
+            PAGE_BUDGET + 15)
+    except Exception as e:  # noqa: BLE001
+        log.info("page routes failed %s :: %s", url[:80], str(e)[:150])
+        found = {"title": "", "dur": 0, "routes": []}
+
+    if not found["routes"]:
+        tried.append("قراءة الصفحة")
+    for route, media in found["routes"]:
+        if time.time() > deadline:
+            break
+        tried.append(TRIED_AR.get(route, route))
+        info = await probe(media)
+        if info:
+            _memo_write(host, {"how": route, "media": media, "title": found["title"],
+                               "dur": found["dur"]})
+            return pack(info, media, title=found["title"], dur=found["dur"]), route, tried, raw
+        if _plain_ok(media) and _media_ok(media, min_bytes=50000):
+            _memo_write(host, {"how": route + "+direct", "media": media,
+                               "title": found["title"], "dur": found["dur"]})
+            return (pack(None, media, True, title=found["title"], dur=found["dur"]),
+                    route + "+direct", tried, raw)
+    return None, "", tried, raw
 
 
 async def handle_link(update, ctx, url):
     msg = update.effective_message
     site = site_name(url)
     status = await msg.reply_text("بفتح اللينك... 🔗")
+    how = "tiktok"
 
     if TIKTOK_RE.search(url):
         try:
@@ -1171,59 +1580,57 @@ async def handle_link(update, ctx, url):
         if not info:
             await edit_status(status, "مش قادر أفتح اللينك ده.\n" + (err or ""))
             return
-        ctx.user_data["link"] = {"url": url, "direct": info["direct"], "title": info["title"],
-                                 "dur": info["dur"], "site": info["site"]}
-        text = _offer_text(info["title"], info["site"], info["dur"], info["size"])
-        try:
-            await status.edit_text(text, reply_markup=kb_link())
-        except Exception:  # noqa: BLE001
-            await msg.reply_text(text, reply_markup=kb_link())
+        info = {"url": url, "direct": info["direct"], "title": info["title"],
+                "dur": info["dur"], "site": info["site"], "size": info.get("size") or 0,
+                "fmts": []}
+    else:
+        info, how, tried, raw = await resolve_media(url, site, status)
+        if not info:
+            log.warning("link cascade failed %s :: tried=%s :: %s", url, ",".join(tried),
+                        (raw or "")[-400:])
+            reason = ydl_reason(raw, "error", site)
+            if tried:
+                reason += "\nجرّبت: %s." % "، ".join(dict.fromkeys(tried))
+            ck_key = ck_site_key(url)
+            if ck_key:
+                try:
+                    await asyncio.to_thread(_last_link_set, update.effective_user.id, ck_key, url)
+                except Exception:  # noqa: BLE001
+                    pass
+                reason += "\n\nلو عندك جلسة محفوظة: «⚙️ الإعدادات» ← «🔑 دخول المواقع» ← «✅ اختبر»."
+            await edit_status(status, "مش قادر أفتح اللينك ده.\n" + reason)
+            return
+
+    ctx.user_data["link"] = info
+    title = (info.get("title") or "").strip()[:120]
+    dur = float(info.get("dur") or 0)
+    log.info("link ok site=%s how=%s dur=%.1f size=%s title=%s", site, how, dur,
+             info.get("size") or 0, title)
+
+    quals = _quality_menu(info)
+    heights = [q for q in quals if q["k"].startswith("q") and q["k"] != "qw"]
+    if len(heights) <= 1:
+        # no real choice: skip the question and just download it
+        fmts = info.get("fmts") or []
+        audio_only = bool(fmts) and not any(f.get("v") for f in fmts)
+        want = "a" if (not heights and audio_only) else "v"
+        log.info("link single quality site=%s how=%s -> downloading as %s", site, how, want)
+        await do_link_download(update, ctx, want)
         return
 
-    info, state, raw = await ydl_probe(url)
-    if state != "ok":
-        log.warning("link probe failed %s :: %s", url, (raw or "")[-500:])
-        fb = None
-        try:
-            fb = await asyncio.to_thread(page_media, url)
-        except Exception as e:  # noqa: BLE001
-            log.warning("page media fallback failed for %s :: %s", url, str(e)[:200])
-        if fb and fb.get("media"):
-            log.info("page fallback ok site=%s media=%s", site, fb["media"][:120])
-            ctx.user_data["link"] = {"url": fb["media"], "title": fb.get("title") or "",
-                                     "dur": float(fb.get("dur") or 0), "site": site}
-            text = _offer_text(fb.get("title") or "", site, float(fb.get("dur") or 0), 0)
-            try:
-                await status.edit_text(text, reply_markup=kb_link())
-            except Exception:  # noqa: BLE001
-                await msg.reply_text(text, reply_markup=kb_link())
-            return
-        reason = ydl_reason(raw, state, site)
-        ck_key = ck_site_key(url)
-        if ck_key:
-            try:
-                await asyncio.to_thread(_last_link_set, update.effective_user.id, ck_key, url)
-            except Exception:  # noqa: BLE001
-                pass
-            reason += "\n\nلو عندك جلسة محفوظة: «⚙️ الإعدادات» ← «🔑 دخول المواقع» ← «✅ اختبر»."
-        await edit_status(status, "مش قادر أفتح اللينك ده.\n" + reason)
-        return
-    dur = float(info.get("duration") or 0)
-    title = (info.get("title") or "").strip()[:120]
-    size = info.get("filesize") or info.get("filesize_approx") or 0
-    ctx.user_data["link"] = {"url": url, "title": title, "dur": dur, "site": site}
-    log.info("link ok site=%s dur=%.1f size=%s title=%s", site, dur, size, title)
-    text = _offer_text(title, site, dur, size)
+    text = _offer_text(title, site, dur, info.get("size") or 0, ask="اختار الجودة:")
+    kb = kb_quals(quals)
     try:
-        await status.edit_text(text, reply_markup=kb_link())
+        await status.edit_text(text, reply_markup=kb)
     except Exception:  # noqa: BLE001
-        await msg.reply_text(text, reply_markup=kb_link())
+        await msg.reply_text(text, reply_markup=kb)
 
 
 async def _grab(link, want, outdir, stamp, status):
     """Produce one file: the video, or its mp3. Returns (path, arabic_error)."""
     site = link.get("site") or ""
     direct = link.get("direct")
+    q = want[1:] if want.startswith("q") else ""
     path = None
     if direct:
         path = os.path.join(outdir, "lnk_%s.mp4" % stamp)
@@ -1251,7 +1658,7 @@ async def _grab(link, want, outdir, stamp, status):
         if want == "a":
             args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [link["url"]]
         else:
-            args = (["-f", _ydl_format(link["url"], want),
+            args = (["-f", _ydl_format(link["url"], want, q),
                      "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [link["url"]])
         rc, out, killed = await run_ydl(args, YDL_TIMEOUT, on_line)
         made = []
@@ -1300,7 +1707,7 @@ async def do_link_download(update, ctx, want):
 
         info = await probe(path)
         size = os.path.getsize(path)
-        if want == "v" and size > MAX_OUT:
+        if want != "a" and size > MAX_OUT:
             if dur and dur > 240:
                 await edit_status(
                     status,
@@ -8638,6 +9045,11 @@ def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing")
     mode = os.environ.get("MODE", "polling").strip().lower()
+    try:
+        ydl_use_updated()
+    except Exception as e:  # noqa: BLE001
+        log.warning("yt-dlp pick skipped: %s", e)
+    threading.Thread(target=ydl_selfupdate, daemon=True).start()
     public_url = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
     app = (
         Application.builder()
