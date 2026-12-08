@@ -1,12 +1,12 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-08 18:05.
+اتولّد من `python3 tests.py --online` في 2026-12-08 18:08.
 
-## شغال (49)
+## شغال (50)
 
 | الأداة | الدليل |
 | --- | --- |
-| jobs: quality button binding | lnk:375532:q720, legacy kept (0.0s) |
+| jobs: quality button binding | lnk:d7eecd:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
 | ops: log + stats | 24 kinds, 400 rows logged (0.2s) |
@@ -17,8 +17,8 @@
 | tools: media ops | 9/9 media tools (0.3s) |
 | tools: image ops | collage 33468 B, compress 13813 B (0.0s) |
 | tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.1s) |
-| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.4s) |
-| menu suite (selftest) | OK (0.4s) |
+| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.3s) |
+| menu suite (selftest) | OK (0.3s) |
 | sheets: create + list | 1 workbook(s) (0.0s) |
 | sheets: save + reopen | 3 data rows back from disk (0.0s) |
 | sheets: apply edit ops | column added, 2 note(s) (0.0s) |
@@ -29,7 +29,7 @@
 | offers: price watch | 1 watch(es), 0 hit(s) (0.0s) |
 | settings: persistence | toggle round trip, page 8 (0.0s) |
 | settings: youtube panel | 4 buttons, session=none (0.0s) |
-| ocr: arabic + english | فاتورة 2 ~ ‎wh‏ _ ” > النور / اسم الصنف: أرز مصري / ‎Total: 500 EGP‏ (0.5s) |
+| ocr: arabic + english | فاتورة 2 ~ ‎wh‏ _ ” > النور / اسم الصنف: أرز مصري / ‎Total: 500 EGP‏ (0.4s) |
 | pdf: build + merge | 34966 bytes, 2 pages after merge (0.0s) |
 | qr: generate | 709 bytes (0.0s) |
 | media: mp4 -> mp3 | 33583 bytes, 2.0s audio (0.0s) |
@@ -51,12 +51,13 @@
 | engine: pinned, no self-update | pinned 2026.10.21 is what runs (0.0s) |
 | engine: boot leaves it alone | boot read 2026.10.21, 0 files changed (0.4s) |
 | engine: update job tests first | tests run before the push, pin rolled back on a red step (0.0s) |
-| sites: registry files valid | 14 sites, 6 host cases (0.0s) |
+| sites: registry files valid | 15 sites, 6 host cases (0.0s) |
 | sites: bad file skipped | five bad files refused, a good one accepted (0.0s) |
 | sites: lanes + flags honoured | archive: ytdlp only; site flags reach yt-dlp (0.0s) |
 | deen: section fully removed | routes, buttons and the classifier kind are gone; offers still classif (0.0s) |
+| sites: samples match the registry | 9 samples, all in the registry (0.0s) |
 
-## مش متجرب (17)
+## مش متجرب (18)
 
 | الأداة | ليه |
 | --- | --- |
@@ -74,6 +75,7 @@
 | tools: ai image | needs --online |
 | guard: normal page fetch | needs --online |
 | sites: new site through registry | needs --online |
+| sites: samples still resolve | needs --online |
 | lane: yt-dlp | needs --online |
 | lane: page | needs --online |
 | lane: gallery-dl | needs --online |

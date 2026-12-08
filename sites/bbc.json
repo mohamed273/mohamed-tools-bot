@@ -1,0 +1,15 @@
+{
+  "id": "bbc",
+  "name": "بي بي سي",
+  "hosts": [
+    "bbc.com",
+    "bbc.co.uk"
+  ],
+  "lanes": [
+    "page",
+    "ytdlp"
+  ],
+  "cookies": "no",
+  "note": "صفحات الفيديو بتتقرا من الصفحة نفسها",
+  "verified": "2026-12-08"
+}

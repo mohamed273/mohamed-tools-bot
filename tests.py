@@ -808,6 +808,58 @@ def t_deen_removed():
     return "routes, buttons and the classifier kind are gone; offers still classify"
 
 
+def t_samples_in_registry():
+    """Every sample link belongs to a site file, so the check and the registry agree."""
+    import sites as S
+
+    assert len(S.SAMPLES) >= 9, "only %d samples" % len(S.SAMPLES)
+    ids = set(B.SITES.all_sites())
+    for row in S.SAMPLES:
+        assert row["url"].startswith("http"), row
+        assert row["site"] in ids, "%s has no sites/%s.json" % (row["site"], row["site"])
+        found = B.SITES.find(row["url"]) or {}
+        assert found.get("id") == row["site"], \
+            "%s sample resolves to %r" % (row["site"], found.get("id"))
+        assert row.get("verified"), "%s has no verified date" % row["site"]
+    return "%d samples, all in the registry" % len(S.SAMPLES)
+
+
+def t_samples_resolve_online():
+    """The samples that need no session still resolve today, one fresh lookup each."""
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    import sites as S
+
+    orig = B.LINK_MEMO
+    B.LINK_MEMO = os.path.join(B.WORK, "tests", "memo_samples.json")
+    bad, checked = [], 0
+
+    async def one(url, name):
+        return await asyncio.wait_for(B.resolve_media(url, name, None), 45)
+
+    try:
+        for row in S.SAMPLES:
+            if row.get("needs_cookies"):
+                continue
+            try:
+                os.remove(B.LINK_MEMO)      # a fresh lookup, not a remembered host
+            except OSError:
+                pass
+            checked += 1
+            try:
+                info, how, _tried, _raw = asyncio.run(one(row["url"], row["name"]))
+            except Exception as e:  # noqa: BLE001
+                bad.append("%s (%s)" % (row["site"], type(e).__name__))
+                continue
+            if not (info or {}).get("url"):
+                bad.append(row["site"])
+    finally:
+        B.LINK_MEMO = orig
+    assert checked >= 7, "only %d samples were checked" % checked
+    assert not bad, "samples that stopped resolving: %s" % ", ".join(bad)
+    return "%d samples resolved, cookies-only ones skipped" % checked
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1291,6 +1343,8 @@ def main():
     check("sites: lanes + flags honoured", t_registry_lanes_and_args)
     check("sites: new site through registry", t_registry_new_site_online)
     check("deen: section fully removed", t_deen_removed)
+    check("sites: samples match the registry", t_samples_in_registry)
+    check("sites: samples still resolve", t_samples_resolve_online)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)

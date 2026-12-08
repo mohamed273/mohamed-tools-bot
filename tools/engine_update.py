@@ -77,6 +77,7 @@ def main():
         ("install the new pin", [sys.executable, "-m", "pip", "install", "-q", "yt-dlp==" + new]),
         ("selftest", [sys.executable, "selftest.py"]),
         ("functional tests", [sys.executable, "tests.py", "--online"]),
+        ("site samples", [sys.executable, "sites.py"]),
     ]
     for name, cmd in steps:
         print("== %s" % name)
