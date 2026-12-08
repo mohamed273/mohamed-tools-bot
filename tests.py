@@ -747,6 +747,11 @@ def t_registry_sites_valid():
         "https://www.instagram.com/reel/x/": "إنستجرام",
         "https://archive.org/details/BigBuckBunny_124": "أرشيف الإنترنت",
         "https://bsky.app/profile/x/post/y": "بلوسكاي",
+        "https://streamable.com/moo": "ستريمبل",
+        "https://www.capcut.com/template-detail/x/1": "كاب كات",
+        "https://vimeo.com/76979871": "فيميو",
+        "https://player.vimeo.com/video/1": "فيميو",
+        "https://vk.com/video-1_2": "في كيه",
     }
     for url, want in cases.items():
         got = B.site_name(url)

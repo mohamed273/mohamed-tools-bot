@@ -1,0 +1,15 @@
+{
+  "id": "vimeo",
+  "name": "فيميو",
+  "hosts": [
+    "vimeo.com",
+    "player.vimeo.com"
+  ],
+  "lanes": [
+    "page",
+    "ytdlp"
+  ],
+  "cookies": "optional",
+  "note": "صفحة فيميو العادية بتطلب تسجيل دخول، فبناخد الفيديو من صفحة التشغيل",
+  "verified": "2026-12-08"
+}

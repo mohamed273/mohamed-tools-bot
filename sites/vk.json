@@ -1,0 +1,12 @@
+{
+  "id": "vk",
+  "name": "في كيه",
+  "hosts": [
+    "vk.com",
+    "m.vk.com",
+    "vkvideo.ru"
+  ],
+  "cookies": "optional",
+  "note": "فيديوهات في كيه بتنزل من الأداة",
+  "verified": "2026-12-08"
+}

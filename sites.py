@@ -52,6 +52,18 @@ SAMPLES = [
     {"site": "bbc", "name": "بي بي سي (صفحة فيديو)",
      "url": "https://www.bbc.com/news/av/uk-68741324",
      "needs_cookies": False, "verified": VERIFIED, "how": "طريق بي بي سي (الصفحة)"},
+    {"site": "streamable", "name": "ستريمبل",
+     "url": "https://streamable.com/moo",
+     "needs_cookies": False, "verified": VERIFIED, "how": "وسوم الصفحة (mp4 على CDN)"},
+    {"site": "capcut", "name": "كاب كات (قالب)",
+     "url": "https://www.capcut.com/template-detail/The-Best-Duo/7578570587396705589",
+     "needs_cookies": False, "verified": VERIFIED, "how": "وسوم الصفحة (mp4 على CDN)"},
+    {"site": "vimeo", "name": "فيميو",
+     "url": "https://vimeo.com/76979871",
+     "needs_cookies": False, "verified": VERIFIED, "how": "وسوم الصفحة (صفحة التشغيل)"},
+    {"site": "vk", "name": "في كيه",
+     "url": "https://vk.com/video-22822305_456241864",
+     "needs_cookies": False, "verified": VERIFIED, "how": "yt-dlp"},
 ]
 
 
