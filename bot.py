@@ -587,10 +587,31 @@ def _ydl_env():
     env["HOME"] = WORK
     env["XDG_CACHE_HOME"] = os.path.join(WORK, ".cache")
     env["PYTHONUNBUFFERED"] = "1"
+    if _yt_js_on():
+        env["PATH"] = os.path.dirname(_deno_path()) + os.pathsep + env.get("PATH", "")
     if _ydl_state.get("how") == "updated" and os.path.isdir(PYLIBS):
         env["PYTHONPATH"] = PYLIBS + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return env
+
+
+DENO_ENV = os.environ.get("DENO_BIN") or ""
+
+
+def _deno_path():
+    """The JS runtime yt-dlp needs for YouTube's full format list, if the image ships one."""
+    for cand in (DENO_ENV, "/usr/local/bin/deno", "/usr/bin/deno", os.path.join(WORK, "deno")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("deno") or ""
+
+
+def _yt_js_on(uid=None):
+    return bool(_deno_path()) and st_on(uid or _owner_uid() or 0, "ytjs")
+
+
+def _yt_on(uid=None):
+    return st_on(uid or _owner_uid() or 0, "youtube")
 
 
 def _ydl_cmd():
@@ -1043,6 +1064,8 @@ def _is_youtube(url):
 def _ydl_site_args(url):
     """Per-site flags this host needs. YouTube's default client wants a JS runtime we do not ship."""
     if _is_youtube(url):
+        if _yt_js_on():
+            return ["--extractor-args", "youtube:player_client=default,android"]
         return ["--extractor-args", "youtube:player_client=android"]
     return []
 
@@ -1827,6 +1850,11 @@ async def handle_link(update, ctx, url):
     site = site_name(url)
     status = await msg.reply_text("بفتح اللينك... 🔗")
     how = "tiktok"
+
+    if _is_youtube(url) and not await asyncio.to_thread(_yt_on, update.effective_user.id):
+        await edit_status(status, "يوتيوب مقفول في الإعدادات ⚙️\n"
+                                  "افتحه من «▶️ يوتيوب» وارفع جلسة، وبعدها اللينكات هتشتغل.")
+        return
 
     if TIKTOK_RE.search(url):
         try:
@@ -5894,12 +5922,12 @@ async def do_wb_del(update, ctx, slug):
 APP_VERSION = "1.8"
 ST_DIR = os.path.join(WORK, "settings")
 ST_PAGES = (8, 12, 20)
-ST_DEFAULTS = {"watch": True, "group_reply": False,
-               "photo_video": True, "ai": True, "page": 8}
+ST_DEFAULTS = {"watch": True, "group_reply": False, "photo_video": True, "ai": True,
+               "page": 8, "youtube": True, "ytjs": False}
 ST_LABELS = (("watch", "🔔 تنبيه السعر"),
              ("group_reply", "💬 الرد على الجروبات"), ("photo_video", "🎬 الفيديو من الصور"),
              ("ai", "🤖 الذكاء الاصطناعي"))
-ST_KEYS = tuple(k for k, _ in ST_LABELS)
+ST_KEYS = tuple(ST_DEFAULTS)
 
 
 def _st_path(uid):
@@ -6067,7 +6095,8 @@ def kb_set(uid):
         [_btn("%s الفيديو من الصور" % m("photo_video"), "set:t:photo_video"),
          _btn("%s الذكاء الاصطناعي" % m("ai"), "set:t:ai")],
         [_btn("📄 الصفحات: %s" % _ar(d.get("page") or 8), "set:page"),
-         _btn("🗑️ إدارة البيانات", "set:data")],
+         _btn("▶️ يوتيوب", "yt:home")],
+        [_btn("🗑️ إدارة البيانات", "set:data")],
         [_btn("↩️ رجوع", "menu:main")],
     ])
 
@@ -6272,6 +6301,106 @@ async def on_cookie_file(update, ctx):
         await edit_status(status, "مقدرتش أقرا الملف: %s" % res.get("reason"))
 
 
+def yt_text(uid):
+    st = ck_status()
+    have = bool(st["sites"].get("youtube"))
+    on = st_on(uid, "youtube")
+    deno = _deno_path()
+    js_on = bool(deno) and st_on(uid, "ytjs")
+    if deno:
+        js_line = "🧩 محرّك JS على السيرفر: %s" % ("شغال" if js_on else "مقفول")
+    else:
+        js_line = ("🧩 محرّك JS: مش متاح على السيرفر. اتقاس: بيجيب كل الصيغ (لحد 2160p) "
+                   "بس مش بيعدّي تأكيد «مش بوت»، فمش مستاهل وزنه.")
+    lines = [
+        "▶️ يوتيوب", "",
+        "يوتيوب بيسأل السيرفر «تأكد إنك مش بوت». عشان ينزّل من هنا لازم جلسة حسابك "
+        "(ملف كوكيز من متصفحك)، وبعدها كل حاجة بترجع طبيعي.", "",
+        "▶️ يوتيوب: %s" % ("شغال" if on else "مقفول — اللينكات هتترفض من الأول"),
+        "🔑 الجلسة: %s" % ("محفوظة ✅" if have else "مش محفوظة ❌"),
+        js_line, "",
+        "اللي بيحصل دلوقتي لو بعتت لينك يوتيوب:",
+    ]
+    if not on:
+        lines.append("• البوت هيقولك إن يوتيوب مقفول في الإعدادات.")
+    elif have:
+        lines.append("• بينزّل عادي بجلستك.")
+    else:
+        lines.append("• بيجرّب، وبعض الفيديوهات بس هي اللي بتشتغل، والباقي بيقولك نزّله من تليفونك.")
+    return "\n".join(lines)
+
+
+def kb_yt(uid):
+    on = st_on(uid, "youtube")
+    rows = [[_btn("🔑 الجلسة (كوكيز)", "set:ck"), _btn("✅ اختبر يوتيوب", "yt:test")],
+            [_btn("%s يوتيوب" % ("⏸️ اقفل" if on else "▶️ شغّل"), "set:t:youtube")]]
+    if _deno_path():
+        js = st_on(uid, "ytjs")
+        rows.append([_btn("%s محرّك JS" % ("⏸️ اقفل" if js else "▶️ شغّل"), "set:t:ytjs")])
+    rows.append([_btn("↩️ رجوع", "set:main")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def yt_screen(update, ctx, note=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    text = await asyncio.to_thread(yt_text, uid)
+    if note:
+        text = note + "\n\n" + text
+    kb = await asyncio.to_thread(kb_yt, uid)
+    try:
+        if update.callback_query:
+            await msg.edit_text(text, reply_markup=kb)
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    await msg.reply_text(text, reply_markup=kb)
+
+
+def _yt_hint(raw, state):
+    low = (raw or "").lower()
+    if "not a bot" in low or "sign in to confirm" in low:
+        return "يوتيوب رفض السيرفر وطلب تسجيل دخول — ارفع كوكيز يوتيوب من «🔑 الجلسة»."
+    if "requested format is not available" in low:
+        return "يوتيوب رجّع صيغ مش قابلة للتنزيل من غير محرّك JS."
+    if state == "timeout":
+        return "يوتيوب خد وقت طويل ومردّش."
+    return "يوتيوب مش راضي يديني الفيديو دلوقتي."
+
+
+async def yt_test(update, ctx):
+    """One tap: prove whether YouTube downloads right now, with real bytes and seconds."""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    status = await msg.reply_text("بختبر يوتيوب... ⏳ (نص دقيقة بالكتير)")
+    url = CK_TEST["youtube"]
+    t0 = time.time()
+    info, state, raw = await ydl_probe(url)
+    if state != "ok":
+        await edit_status(status, "اختبار يوتيوب ❌\n" + _yt_hint(raw, state))
+        return
+    outdir = os.path.join(WORK, str(uid))
+    os.makedirs(outdir, exist_ok=True)
+    base = os.path.join(outdir, "yttest_%d" % int(time.time()))
+    rc, txt, killed = await run_ydl(
+        ["--no-progress", "-f", _ydl_format(url, "v", "w"),
+         "--max-filesize", str(20 * 1024 * 1024), "-o", base + ".%(ext)s", url], 90)
+    made = [os.path.join(outdir, f) for f in os.listdir(outdir)
+            if f.startswith(os.path.basename(base)) and not f.endswith((".part", ".ytdl"))]
+    made = [f for f in made if os.path.getsize(f) > 0]
+    if not made:
+        await edit_status(status, "اختبار يوتيوب ❌\n" + _yt_hint(txt, "timeout" if killed else "error"))
+        return
+    size = os.path.getsize(made[0])
+    for f in made:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    await edit_status(status, "اختبار يوتيوب ✅\nنزّلت %s في %.1f ثانية — يوتيوب شغال من هنا."
+                      % (_human(size), time.time() - t0))
+
+
 async def on_setting(update, ctx, data):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     uid = update.effective_user.id
@@ -6281,7 +6410,17 @@ async def on_setting(update, ctx, data):
         d = await asyncio.to_thread(st_toggle, uid, parts[2])
         label = dict(ST_LABELS).get(parts[2], parts[2])
         note = "%s %s" % ("شغّلت" if d.get(parts[2]) else "قفلت", label)
+        if parts[2] in ("youtube", "ytjs"):
+            await yt_screen(update, ctx, note)
+            return
         await _show_settings(update, ctx, note)
+        return
+    if act == "yt":
+        sub = parts[2] if len(parts) > 2 else ""
+        if sub == "test":
+            await yt_test(update, ctx)
+            return
+        await yt_screen(update, ctx)
         return
     if act == "page":
         n = await asyncio.to_thread(st_cycle_page, uid)
