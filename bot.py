@@ -5185,7 +5185,7 @@ def fm_index(uid, limit=200):
     root = os.path.join(WORK, str(uid))
     for dirpath, _dirs, files in os.walk(root):
         for f in files:
-            if f.endswith((".part", ".json", ".ytdl")):
+            if f.endswith((".part", ".json", ".jsonl", ".ytdl")):
                 continue
             p = os.path.join(dirpath, f)
             add("scan" if os.sep + "scan" + os.sep in p else "dl", p)

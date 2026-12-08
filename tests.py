@@ -2128,6 +2128,9 @@ def t_download_history():
         assert os.path.exists(B._history_path(uid)), "the age sweep ate his history"
         screen = B.fm_home_text(uid)
         assert "آخر التنزيلات" in screen, "the files screen does not show the history"
+        listed = [r["name"] for r in B.fm_index(uid)]
+        assert "history.jsonl" not in listed, \
+            "the history file itself shows up in his files: %r" % listed
     finally:
         B.WORK = real
         shutil.rmtree(scratch, ignore_errors=True)
