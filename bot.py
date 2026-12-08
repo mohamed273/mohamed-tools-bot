@@ -35,6 +35,8 @@ import site_registry as SITES      # one small file per site, in sites/
 
 from fmt import (ar as _ar, human as _human, num as _num, fmt_num as _fmt_num,
                  rate as _fmt, esc as _esc, cut as _cut)   # one home each
+from ydl import (PL_PROBE_MAX, IMPERSONATE_HINTS, _impersonate_ok,  # noqa: E402
+                     _ydl_cmd)
 from sheets_calc import (_REF_RE, _cell_num, _find_col, _numeric_cols,  # noqa: E402
                           _normalize_ops)
 from keyboards import (  # noqa: E402
@@ -153,7 +155,6 @@ MAX_OUT = 49 * 1024 * 1024         # Bot API send limit is 50 MB
 # A playlist or a channel is read only as far as the cap, so a channel with a
 # thousand videos costs the same as one with ten. PL_PROBE_MAX bounds what the
 # probe extracts; the count the Settings button cycles is in settings_store.
-PL_PROBE_MAX = 25
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "600"))
 VIDEO_MAX_SEC = 300                # refuse long re-encodes on a low-CPU box
 
@@ -531,18 +532,6 @@ def _yt_on(uid=None):
     return st_on(uid or _owner_uid() or 0, "youtube")
 
 
-def _ydl_cmd():
-    return [
-        sys.executable, "-m", "yt_dlp",
-        "--no-warnings", "--no-playlist", "--no-cache-dir", "--geo-bypass",
-        "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
-        "--concurrent-fragments", "1", "--playlist-end", str(PL_PROBE_MAX),
-    ]
-
-
-# --------------------------------------------------------------------------
-# the download engine: exactly what requirements.txt pins, nothing else
-# --------------------------------------------------------------------------
 _ydl_ver_cache = {"ver": None}
 
 
@@ -937,18 +926,6 @@ async def run_ydl(args, timeout, on_line=None):
     return proc.returncode, "\n".join(lines), killed
 
 
-IMPERSONATE_HINTS = ("no video formats", "impersonate", "403", "forbidden",
-                     "not a bot", "sign in to confirm", "unable to extract")
-
-
-def _impersonate_ok():
-    """yt-dlp can pose as a real browser only when a curl_cffi it supports is installed."""
-    try:
-        import curl_cffi  # noqa: F401
-
-        return True
-    except Exception:  # noqa: BLE001
-        return False
 
 
 async def run_ydl_smart(args, timeout, on_line=None, url=""):
