@@ -1695,6 +1695,77 @@ def t_ydl_reason_buckets():
     return "%d failure kinds, each with its own next step" % (len(cases) + 1)
 
 
+class _Resp:
+    """A stand-in response: the probe only reads status, headers and closes."""
+
+    def __init__(self, status=200, headers=None):
+        self.status = status
+        self.headers = headers or {}
+        self.closed = False
+
+    def read(self, n=None):
+        return b""
+
+    def close(self):
+        self.closed = True
+
+
+def t_dlseg_decisions():
+    """The probe reads the server's answer, and the plan only splits when it is safe."""
+    import dlseg as DS
+
+    ok = DS.Target("https://x/f.mp4", size=10 * 1024 * 1024, ranges_ok=True, etag='"abc"')
+    plan = DS.plan(ok, conns=3)
+    assert plan.mode == "parts" and plan.conns == 3, plan
+    spans = DS.parts_for(ok.size, 3)
+    assert DS.covers(ok.size, spans), spans
+    assert sum(e - s + 1 for s, e in spans) == ok.size, spans
+
+    assert DS.plan(ok, conns=1).mode == "single", "parts must be off by default"
+    assert DS.plan(DS.Target("u", size=10 << 20, ranges_ok=False), conns=3).mode == "single"
+    assert DS.plan(DS.Target("u", size=1 << 20, ranges_ok=True), conns=3).mode == "single"
+    assert DS.plan(DS.Target("u", size=60 << 20, ranges_ok=True), conns=3).mode == "single"
+    assert DS.plan(DS.Target("u"), conns=3).mode == "single"
+
+    def head(url, headers=None, method=None, timeout=20):
+        return _Resp(206, {"Accept-Ranges": "bytes", "Content-Range": "bytes 0-0/12345",
+                           "ETag": '"v1"', "Content-Type": "video/mp4"})
+
+    t1 = DS.probe("https://x/f.mp4", fetch=head)
+    assert t1.size == 12345 and t1.ranges_ok, t1
+    assert t1.validator == 'etag:"v1"', t1.validator
+
+    def plain(url, headers=None, method=None, timeout=20):
+        return _Resp(200, {"Content-Length": "500",
+                           "Last-Modified": "Tue, 01 Jan 2030 00:00:00 GMT"})
+
+    t2 = DS.probe("https://x/f.mp4", fetch=plain)
+    assert t2.size == 500 and not t2.ranges_ok, t2
+    assert t2.validator.startswith("lm:"), t2.validator
+
+    calls = []
+
+    def tricky(url, headers=None, method=None, timeout=20):
+        calls.append(method)
+        if method == "HEAD":
+            raise ValueError("HEAD refused")
+        return _Resp(206, {"Content-Range": "bytes 0-0/999", "Accept-Ranges": "bytes"})
+
+    t3 = DS.probe("https://x/f.mp4", fetch=tricky)
+    assert calls == ["HEAD", "GET"], calls
+    assert t3.size == 999 and t3.ranges_ok, t3
+
+    def dead(url, headers=None, method=None, timeout=20):
+        raise ValueError("blocked address")
+
+    t4 = DS.probe("https://x/f.mp4", fetch=dead)
+    assert t4.size == 0 and not t4.ranges_ok, t4
+    assert DS.plan(t4, conns=3).mode == "single"
+
+    assert DS.file_name_for("https://x/a/../../etc/passwd") == "passwd"
+    return "probe + plan: every path decided, parts tile the file exactly"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -1712,6 +1783,7 @@ def main():
     check("boot: cold start builds and registers", t_boot_registers)
     check("backup: makes and restores", t_backup_roundtrip)
     check("link: each failure has its own next step", t_ydl_reason_buckets)
+    check("download: probe and plan", t_dlseg_decisions)
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)

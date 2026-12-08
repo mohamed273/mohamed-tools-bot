@@ -1,15 +1,16 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-08 19:48.
+اتولّد من `python3 tests.py --online` في 2026-12-08 19:50.
 
-## شغال (81)
+## شغال (82)
 
 | الأداة | الدليل |
 | --- | --- |
 | boot: cold start builds and registers | 12 handler(s) registered, every callback resolves (0.0s) |
 | backup: makes and restores | 15 files zipped, 15 restored, cookies excluded (0.0s) |
 | link: each failure has its own next step | 8 failure kinds, each with its own next step (0.0s) |
-| jobs: quality button binding | lnk:1d2556:q720, legacy kept (0.0s) |
+| download: probe and plan | probe + plan: every path decided, parts tile the file exactly (0.0s) |
+| jobs: quality button binding | lnk:b88deb:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
 | ops: log + stats | 25 kinds, 400 rows logged (0.2s) |
@@ -20,11 +21,11 @@
 | tools: media ops | 9/9 media tools (0.4s) |
 | tools: image ops | collage 33468 B, compress 13813 B (0.0s) |
 | tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.1s) |
-| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.3s) |
-| tools: tts | 25776 B, 4.3s arabic speech (1.0s) |
+| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.4s) |
+| tools: tts | 25776 B, 4.3s arabic speech (0.7s) |
 | tools: translate | 'صباح الخير يا صديقي' (0.1s) |
 | tools: ai text | 2 + 2 = 4. (0.3s) |
-| tools: ai image | (768, 768), 48237 B (0.8s) |
+| tools: ai image | (768, 768), 48237 B (0.7s) |
 | menu suite (selftest) | OK (0.4s) |
 | sheets: create + list | 1 workbook(s) (0.0s) |
 | sheets: save + reopen | 3 data rows back from disk (0.0s) |
@@ -55,7 +56,7 @@
 | guard: download lane | download lane refused before writing (0.0s) |
 | guard: redirect hop | redirect to 169.254.169.254 refused (0.5s) |
 | guard: response size cap | 3145728 bytes, capped at 3145728 (0.5s) |
-| guard: normal page fetch | bbc arabic: 594129 chars (0.1s) |
+| guard: normal page fetch | bbc arabic: 596694 chars (0.1s) |
 | files: one list of what he keeps | 6 files, kinds ['archive', 'dl', 'sheet'] (0.0s) |
 | files: rename + delete | renamed, refused empty + duplicate, deleted once (0.1s) |
 | files: delete a sheet | sheet folder removed (0.0s) |
@@ -82,10 +83,10 @@
 | media: file named after the video | title kept, separators stripped, empty and dots fall back (0.0s) |
 | ops: one home for the log | one writer, same objects (0.0s) |
 | playlist: cap + bounded probe | default 5, cycles (3, 5, 10, 20), probe bounded at 25 (0.0s) |
-| playlist: real set resolves | 11 items via pattern, count 11 (21.8s) |
+| playlist: real set resolves | 11 items via pattern, count 11 (20.8s) |
 | http: one way out | no raw urlopen, guard applies, reads capped (0.5s) |
-| lane: yt-dlp | title: Video by instagram (2.0s) |
-| lane: page | 1 route(s) (0.3s) |
+| lane: yt-dlp | title: Video by instagram (1.6s) |
+| lane: page | 1 route(s) (0.4s) |
 | lane: gallery-dl | 10 image(s) in 0.4s (0.4s) |
 
 ## مش متجرب (8)

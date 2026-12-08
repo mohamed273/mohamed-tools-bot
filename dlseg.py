@@ -1,0 +1,184 @@
+"""How a direct link gets downloaded: probe the server, then choose one stream or parts.
+
+Off by default. SEG_CONNS=1 means every direct download keeps the single-stream
+path it has today; SEG_CONNS=2..4 allows that many parts, and only when the
+server advertises byte ranges and the size is worth splitting.
+
+This module only decides. The downloader that acts on the decision lives with
+the rest of the media pipeline in bot.py.
+"""
+import os
+import re
+import urllib.parse
+
+# One stream is the default: the split is only turned on after it is measured
+# on the live host.
+SEG_CONNS = max(1, min(4, int(os.environ.get("SEG_CONNS", "1") or 1)))
+SEG_MIN_BYTES = 4 * 1024 * 1024      # below this, parts cost more than they save
+SEG_MAX_BYTES = 49 * 1024 * 1024     # Telegram will not take a bigger file anyway
+
+_CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
+
+
+class Target:
+    """What the server said about a URL, before anything is downloaded."""
+
+    __slots__ = ("url", "size", "ranges_ok", "etag", "last_modified", "content_type")
+
+    def __init__(self, url, size=0, ranges_ok=False, etag="", last_modified="", content_type=""):
+        self.url = url
+        self.size = int(size or 0)
+        self.ranges_ok = bool(ranges_ok)
+        self.etag = etag or ""
+        self.last_modified = last_modified or ""
+        self.content_type = content_type or ""
+
+    @property
+    def validator(self):
+        """The thing that has to stay the same for a partial file to be worth keeping."""
+        if self.etag and not self.etag.startswith("W/"):
+            return "etag:" + self.etag
+        if self.last_modified:
+            return "lm:" + self.last_modified
+        return "size:%d" % self.size
+
+    def __repr__(self):
+        return "Target(size=%d, ranges=%s, type=%s)" % (self.size, self.ranges_ok, self.content_type)
+
+
+class Plan:
+    """One stream or N parts, and the sentence that explains why."""
+
+    __slots__ = ("mode", "conns", "reason")
+
+    def __init__(self, mode, conns=1, reason=""):
+        self.mode = mode
+        self.conns = int(conns)
+        self.reason = reason
+
+    def __repr__(self):
+        return "Plan(%s, %d, %s)" % (self.mode, self.conns, self.reason)
+
+
+def _header(headers, name):
+    if not headers:
+        return ""
+    try:
+        value = headers.get(name)
+    except AttributeError:
+        return ""
+    return str(value or "")
+
+
+def net_fetch(url, headers=None, method=None, timeout=20):
+    """The real fetcher: net owns the guard, the caps and the errors."""
+    from net import http_fetch
+
+    return http_fetch(url, timeout=timeout, headers=headers, method=method)
+
+
+def probe(url, fetch=None, timeout=20):
+    """Ask the server what it will give us. fetch(url, headers) -> response object.
+
+    A HEAD first, because it costs nothing; if the server answers without the
+    length or refuses HEAD, a one-byte Range GET is tried instead. Anything that
+    raises comes back as an empty Target, which always means one stream.
+    """
+    fetch = fetch or net_fetch
+    target = Target(url)
+    resp = None
+    try:
+        resp = fetch(url, {"Range": "bytes=0-0"}, "HEAD", timeout)
+    except Exception:  # noqa: BLE001
+        resp = None
+    if resp is None:
+        try:
+            resp = fetch(url, {"Range": "bytes=0-0"}, "GET", timeout)
+        except Exception:  # noqa: BLE001
+            return target
+    try:
+        status = int(getattr(resp, "status", 0) or 0)
+        headers = getattr(resp, "headers", None)
+        target.etag = _header(headers, "ETag")
+        target.last_modified = _header(headers, "Last-Modified")
+        target.content_type = _header(headers, "Content-Type")
+        accept = _header(headers, "Accept-Ranges").lower()
+        ctype = _header(headers, "Content-Range")
+        length = _header(headers, "Content-Length")
+        target.ranges_ok = "bytes" in accept
+        if ctype:
+            m = _CONTENT_RANGE.match(ctype.strip())
+            if m:
+                target.ranges_ok = True
+                total = m.group(3)
+                if total.isdigit():
+                    target.size = int(total)
+                elif length.isdigit():
+                    target.size = int(length)
+        elif status == 206 and length.isdigit():
+            # a 206 with no Content-Range: that length is the range, not the file
+            target.size = 0
+        elif length.isdigit():
+            target.size = int(length)
+        if status >= 400:
+            return Target(url, etag=target.etag, last_modified=target.last_modified,
+                          content_type=target.content_type)
+    finally:
+        closer = getattr(resp, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001
+                pass
+    return target
+
+
+def plan(target, conns=None, min_bytes=SEG_MIN_BYTES, max_bytes=SEG_MAX_BYTES):
+    """Decide between one stream and parts. Every reason is one a person could read."""
+    conns = SEG_CONNS if conns is None else max(1, int(conns))
+    if conns <= 1:
+        return Plan("single", 1, "parts are off")
+    if not target or not target.size:
+        return Plan("single", 1, "the server did not say how big it is")
+    if not target.ranges_ok:
+        return Plan("single", 1, "the server does not take byte ranges")
+    if target.size < min_bytes:
+        return Plan("single", 1, "too small to be worth splitting")
+    if target.size > max_bytes:
+        return Plan("single", 1, "bigger than Telegram will take anyway")
+    return Plan("parts", conns, "%d bytes in %d parts" % (target.size, conns))
+
+
+def parts_for(size, conns):
+    """[start, end] pairs that cover 0..size-1 exactly once, end inclusive."""
+    size = int(size)
+    conns = max(1, int(conns))
+    if size <= 0:
+        return []
+    chunk = size // conns
+    out = []
+    start = 0
+    for i in range(conns):
+        end = size - 1 if i == conns - 1 else start + chunk - 1
+        if end >= start:
+            out.append((start, end))
+        start = end + 1
+    return out
+
+
+def covers(size, spans):
+    """True when the spans tile the file with no gap and no overlap."""
+    pos = 0
+    for start, end in spans:
+        if start != pos or end < start:
+            return False
+        pos = end + 1
+    return pos == int(size)
+
+
+def file_name_for(url):
+    """A safe file name from the URL's last path piece."""
+    path = urllib.parse.urlparse(url or "").path
+    name = os.path.basename(path) or "download"
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80]
+    return name or "download"
