@@ -703,6 +703,240 @@ def t_backup_refuses_traversal():
     raise AssertionError("a zip with ../ was restored")
 
 
+# ---------------------------------------------------------------- tool matrix
+SHEET_OPS = [
+    ("dashboard", {"op": "dashboard"}),
+    ("chart", {"op": "chart", "type": "bar"}),
+    ("summary", {"op": "summary"}),
+    ("format", {"op": "format", "table": True}),
+    ("drop_empty", {"op": "drop_empty"}),
+    ("merge_sheets", {"op": "merge_sheets"}),
+    ("macro", {"op": "macro"}),
+    ("sort", {"op": "sort", "by": "السعر", "desc": True}),
+    ("filter", {"op": "filter", "column": "الصنف", "eq": "أرز"}),
+    ("sum", {"op": "sum", "column": "الكمية"}),
+    ("avg", {"op": "avg", "column": "السعر"}),
+    ("count", {"op": "count", "column": "الصنف"}),
+    ("add_column", {"op": "add_column", "name": "القيمة", "formula": "=B2*C2"}),
+    ("delete_column", {"op": "delete_column", "column": "الحد"}),
+    ("rename_column", {"op": "rename_column", "old": "الحد", "new": "الحد الأدنى"}),
+    ("conditional", {"op": "conditional", "column": "الكمية", "below": "5"}),
+    ("reverse", {"op": "reverse"}),
+    ("to_csv", None),   # the op is a marker; the caller writes the csv
+    ("rename_sheet", {"op": "rename_sheet", "new": "مخزن"}),
+]
+
+
+def t_sheet_ops():
+    """Every sheet tool in the menu, run for real on one workbook."""
+    import openpyxl
+
+    done, bad = [], []
+    for name, op in SHEET_OPS:
+        out = os.path.join(TMP, "op_%s.xlsx" % name)
+        try:
+            if op is None:
+                path = B.xl_to_csv(FIX["xlsx"], os.path.join(TMP, "op_to_csv.csv"))
+                with open(path, encoding="utf-8-sig") as fh:
+                    assert "الصنف" in fh.readline(), "csv header lost"
+            else:
+                path, _notes = B.xl_apply(FIX["xlsx"], [op], out)
+                assert os.path.exists(path) and os.path.getsize(path) > 0, "no output file"
+                wb = openpyxl.load_workbook(path)
+                assert wb.sheetnames, "workbook has no sheets"
+            done.append(name)
+        except Exception as e:  # noqa: BLE001
+            bad.append("%s: %s" % (name, str(e)[:70]))
+    assert not bad, "sheet tools failed: %s" % bad
+    return "%d/%d sheet tools" % (len(done), len(SHEET_OPS))
+
+
+def _ff_check(tag, args_fn, ext="mp4", probe_it=True, **kw):
+    out = os.path.join(TMP, "m_%s.%s" % (tag, ext))
+    asyncio.run(B.ff(*args_fn(FIX["mp4"], out, **kw)))
+    size = need(out, "output")
+    if probe_it:
+        info = asyncio.run(B.probe(out))
+        assert (info.get("duration") or info.get("size")), "output is not playable"
+    return size
+
+
+def t_media_ops():
+    """Every video/audio button that does not need Telegram."""
+    done, bad = [], []
+
+    def run(name, fn, *a, **k):
+        try:
+            fn(*a, **k)
+            done.append(name)
+        except Exception as e:  # noqa: BLE001
+            bad.append("%s: %s" % (name, str(e)[:70]))
+
+    run("mp4", _ff_check, "mp4", B.args_mp4)
+    run("compress", _ff_check, "compress", B.args_compress)
+    run("trim", _ff_check, "trim", B.args_trim, start=0, dur=1, kind="v")
+    run("speed", _ff_check, "speed", B.args_speed, factor=1.5)
+    run("mute", _ff_check, "mute", B.args_mute)
+    run("rotate", _ff_check, "rotate", B.args_rotate, deg=90)
+    run("voice", _ff_check, "voice", B.args_voice, ext="ogg")
+    run("convert-mp3", lambda: _ff_check("cvt", lambda i, o: B.convert_cmd(i, o, "mp3", "v"), ext="mp3"))
+
+    def merge():
+        audio = os.path.join(TMP, "m_merge_src.mp3")
+        asyncio.run(B.ff(*B.args_audio(FIX["mp4"], audio)))
+        out = os.path.join(TMP, "m_merged.mp4")
+        asyncio.run(B.ff(*B.args_merge(FIX["mp4"], audio, out)))
+        return need(out, "merged")
+
+    run("merge-audio", merge)
+    assert not bad, "media tools failed: %s" % bad
+    return "%d/%d media tools" % (len(done), 9)
+
+
+def t_image_ops():
+    """Collage and image compression, the two photo buttons that are pure local work."""
+    from PIL import Image
+
+    second = os.path.join(TMP, "second.png")
+    Image.new("RGB", (600, 400), "navy").save(second)
+    collage = os.path.join(TMP, "collage.jpg")
+    B.make_collage([FIX["png"], second], collage)
+    csize = need(collage, "collage")
+    small = os.path.join(TMP, "small.jpg")
+    B.img_compress(FIX["png"], small)
+    ssize = need(small, "compressed image")
+    im = Image.open(small)
+    assert max(im.size) <= 1600, "compressed image is %s" % (im.size,)
+    return "collage %d B, compress %d B" % (csize, ssize)
+
+
+def t_pdf_ops():
+    """PDF tools: pages -> images, merge, sheet -> pdf, text extraction."""
+    pdf = os.path.join(TMP, "one.pdf")
+    B.scan_make_pdf([FIX["png"]], pdf)
+    outdir = os.path.join(TMP, "pdfimg")
+    os.makedirs(outdir, exist_ok=True)
+    imgs = B.pdf_to_images(pdf, outdir, dpi=100, max_pages=2)
+    assert imgs, "pdf_to_images returned nothing"
+    xlpdf = os.path.join(TMP, "sheet.pdf")
+    B.xl_to_pdf(FIX["xlsx"], xlpdf)
+    assert B.pdf_pages(xlpdf) >= 1, "sheet to pdf made no pages"
+    text = B.pdf_text(pdf)
+    assert isinstance(text, str), "pdf_text returned %r" % type(text)
+    return "%d page image(s), sheet pdf %d B" % (len(imgs), os.path.getsize(xlpdf))
+
+
+def t_misc_tools():
+    """Calculator, archive, and the table-from-image reader."""
+    title, body = B.calc_text("12*3+4")
+    assert "40" in "%s %s" % (title, body), "calculator said %r" % (body[:80],)
+    saved = B.archive_save(FIX["png"], UID, "arch_test.png")
+    assert os.path.exists(saved), "archive did not keep the file"
+    assert "arch_test.png" in B.archive_list(UID), "archive list missed the file"
+    csv = os.path.join(TMP, "table.csv")
+    try:
+        B.table_from_image(FIX["png"], csv)
+        got = need(csv, "table csv")
+        note = "%d B csv" % got
+    except SkipTest:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise AssertionError("table_from_image: %s" % str(e)[:90])
+    return "calc 40, archive ok, %s" % note
+
+
+def t_net_tts():
+    """Text to speech through edge-tts: the voice file he actually gets."""
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    out = os.path.join(TMP, "tts.mp3")
+    asyncio.run(B.tts("مرحبا بيك يا محمد، البوت شغال", "ar-EG-SalmaNeural", out))
+    size = need(out, "tts mp3")
+    info = asyncio.run(B.probe(out))
+    assert float(info.get("duration") or 0) > 1, "tts produced %.1fs" % float(info.get("duration") or 0)
+    return "%d B, %.1fs arabic speech" % (size, float(info["duration"]))
+
+
+def t_net_translate():
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    out, src = B.translate_text("good morning my friend", "ar")
+    assert out and any("\u0600" <= ch <= "\u06ff" for ch in out), "not arabic: %r" % out[:60]
+    return "%r" % out[:50]
+
+
+def t_net_ai():
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    try:
+        answer = B.ai_ask("Answer in one short sentence.", "What is 2+2?")
+    except Exception as e:  # noqa: BLE001
+        if "limit" in str(e).lower():
+            raise SkipTest("model endpoint rate limit right now")
+        raise
+    assert answer and len(answer.strip()) > 1, "empty answer"
+    return answer.strip().splitlines()[0][:60]
+
+
+def t_net_image():
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    out = os.path.join(TMP, "gen.png")
+    try:
+        B.gen_image("a red apple on a wooden table", out)
+    except Exception as e:  # noqa: BLE001
+        # the free image providers rate-limit; that is not a broken button
+        if "limit" in str(e).lower():
+            raise SkipTest("image provider rate limit right now")
+        raise
+    size = need(out, "generated image")
+    from PIL import Image
+
+    im = Image.open(out)
+    assert min(im.size) >= 256, "generated image is %s" % (im.size,)
+    return "%s, %d B" % (im.size, size)
+
+
+UNTESTED = [
+    ("ai", "سكريبت / تلخيص / خطاب / كلام / إدارة قناة / فيديو من نص", "the model call itself is covered by ai_ask; these four need Telegram text state"),
+    ("ai", "ترجمة صورة / وصف صورة", "needs Telegram photo context (translate_text is covered)"),
+    ("photos", "اكتب على الصورة", "needs Telegram photo context"),
+    ("photos", "اطلع إطارات", "needs the album context (frame grab itself is covered)"),
+    ("video", "فيديو من صور", "needs the album context"),
+    ("deen", "قرآن وأذكار الجروبات", "needs a group message"),
+    ("settings", "دخول المواقع (cookies) واختباره", "needs his browser and a logged-in session"),
+    ("settings", "مسح المتابعات / الجروبات / الشيتات / إعادة الضبط", "destructive: needs his tap, not a test"),
+    ("links", "تنزيل فعلي من يوتيوب/ريديت/فيسبوك", "needs his cookie file"),
+]
+
+
+def write_tools_md(path):
+    """The table main asked for: what works, what is untested, what is broken."""
+    works = [r for r in ROWS if r[1] == "PASS"]
+    broken = [r for r in ROWS if r[1] == "FAIL"]
+    skipped = [r for r in ROWS if r[1] == "SKIP"]
+    lines = ["# أدوات البوت — إيه الشغال وإيه لأ", "",
+             "اتولّد من `python3 tests.py --online` في %s." % time.strftime("%Y-%m-%d %H:%M"),
+             "", "## شغال (%d)" % len(works), "", "| الأداة | الدليل |", "| --- | --- |"]
+    for name, _res, dur, detail in works:
+        lines.append("| %s | %s (%s) |" % (name, str(detail).replace("|", "/")[:70], dur))
+    lines += ["", "## مش متجرب (%d)" % (len(UNTESTED) + len(skipped)), "",
+              "| الأداة | ليه |", "| --- | --- |"]
+    for group, tool, why in UNTESTED:
+        lines.append("| %s — %s | %s |" % (group, tool, why))
+    for name, _res, _dur, detail in skipped:
+        lines.append("| %s | %s |" % (name, detail))
+    lines += ["", "## مكسور (%d)" % len(broken), ""]
+    if broken:
+        for name, _res, _dur, detail in broken:
+            lines.append("- %s — %s" % (name, detail))
+    else:
+        lines.append("مفيش حاجة مكسورة في آخر تشغيل.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return len(works), len(UNTESTED) + len(skipped), len(broken)
+
+
 # ---------------------------------------------------------------- menu suite
 def t_selftest():
     rc = subprocess.run([sys.executable, os.path.join(HERE, "selftest.py")],
@@ -732,6 +966,15 @@ def main():
     check("storage: route stated", t_storage_route)
     check("storage: backup roundtrip", t_backup_roundtrip)
     check("storage: backup refuses traversal", t_backup_refuses_traversal)
+    check("tools: sheet ops", t_sheet_ops)
+    check("tools: media ops", t_media_ops)
+    check("tools: image ops", t_image_ops)
+    check("tools: pdf ops", t_pdf_ops)
+    check("tools: calc + archive + table", t_misc_tools)
+    check("tools: tts", t_net_tts)
+    check("tools: translate", t_net_translate)
+    check("tools: ai text", t_net_ai)
+    check("tools: ai image", t_net_image)
     check("menu suite (selftest)", t_selftest)
     check("sheets: create + list", t_wb_create)
     check("sheets: save + reopen", t_wb_save_and_open)
@@ -782,6 +1025,12 @@ def main():
     print("-" * (width + 60))
     for name, res, dur, detail in ROWS:
         print("%s | %-4s | %-6s | %s" % (name.ljust(width), res, dur, detail))
+    try:
+        w, u, b = write_tools_md(os.path.join(HERE, "TOOLS.md"))
+        print("TOOLS.md: %d working, %d untested, %d broken" % (w, u, b))
+    except Exception as e:  # noqa: BLE001
+        print("TOOLS.md not written: %s" % e)
+
     bad = [r for r in ROWS if r[1] == "FAIL"]
     skip = [r for r in ROWS if r[1] == "SKIP"]
     print("\n%d checks: %d pass, %d fail, %d skip%s"

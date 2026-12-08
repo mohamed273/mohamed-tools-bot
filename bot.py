@@ -3504,6 +3504,34 @@ def _rates(base):
     return rates
 
 
+def _calc_eval(expr):
+    """Plain arithmetic only: numbers, + - * / % ** and parentheses. Nothing else runs."""
+    import ast
+    import operator
+
+    expr = (expr.replace("×", "*").replace("÷", "/").replace("^", "**")
+            .replace("٫", ".").replace(",", "").strip())
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+           ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod,
+           ast.USub: operator.neg, ast.UAdd: operator.pos}
+
+    def walk(node):
+        if isinstance(node, ast.Expression):
+            return walk(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            left, right = walk(node.left), walk(node.right)
+            if isinstance(node.op, ast.Pow) and (abs(right) > 64 or abs(left) > 1e6):
+                raise ValueError("too big")
+            return ops[type(node.op)](left, right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](walk(node.operand))
+        raise ValueError("not arithmetic")
+
+    return walk(ast.parse(expr, mode="eval"))
+
+
 def calc_text(raw):
     """Currency, units, temperature, or a word count. Returns (title, body)."""
     text = _norm(raw)
@@ -3537,6 +3565,14 @@ def calc_text(raw):
                     out = amount * group[u1] / group[u2]
                     return "وحدات", "%s %s = %s %s" % (
                         _fmt(amount), UNIT_AR.get(u1, u1), _fmt(out), UNIT_AR.get(u2, u2))
+
+    if re.fullmatch(r"[0-9\s+\-*/().,%^×÷]+", text) and re.search(r"[+\-*/^×÷%]", text) \
+            and re.search(r"\d", text):
+        try:
+            value = _calc_eval(text)
+            return "حساب", "%s = %s" % (text.strip(), _fmt(value))
+        except Exception:  # noqa: BLE001
+            pass
 
     words = [w for w in re.split(r"\s+", text) if w]
     lines = [ln for ln in text.splitlines() if ln.strip()]
