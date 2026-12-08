@@ -4473,6 +4473,14 @@ def mz_read(uid):
     return {"path": path, "header_row": hdr_row, "cols": cols, "items": items}
 
 
+def mz_storage_note():
+    """Say plainly where the sheet lives and whether it survives a restart."""
+    if os.path.abspath(MZ_DIR).startswith("/data"):
+        return "📁 متخزن على القرص الدائم (/data) — بيفضل بعد الريستارت والريدبلوي."
+    return ("📁 متخزن في %s — المجلد ده مؤقت على الهوست، ممكن يتمسح مع ريستارت، "
+            "فخد نسخة عندك بـ«نزّل الشيت»." % MZ_DIR)
+
+
 def mz_summary_text(uid):
     data = mz_read(uid)
     if data is None:
@@ -4483,24 +4491,30 @@ def mz_summary_text(uid):
     items = data["items"]
     if not items:
         return "الشيت فاضي — مفيش أصناف."
-    low = [i for i in items if i["min"] is not None and (i["qty"] or 0) < i["min"]]
-    out = [i for i in items if not i["qty"]]
+    low = [i for i in items if i["min"] is not None and i["qty"] is not None
+           and i["qty"] < i["min"]]
+    out = [i for i in items if i["qty"] == 0]
+    unknown = [i for i in items if i["qty"] is None]
     lines = ["🏪 المخزن — %s صنف" % _ar(len(items))]
     if low:
         lines.append("⚠️ %s صنف تحت الحد" % _ar(len(low)))
     else:
-        lines.append("✅ كله فوق الحد الأدنى")
+        lines.append("✅ مفيش صنف تحت الحد")
     if out:
         lines.append("❌ %s صنف خلص خالص" % _ar(len(out)))
+    if unknown:
+        lines.append("❔ %s صنف من غير كمية مسجلة" % _ar(len(unknown)))
     lines.append("")
     for i in items[:8]:
+        qty = "مش مسجل" if i["qty"] is None else _fmt_num(i["qty"])
         if i["min"] is not None:
-            lines.append("• %s: %s (الحد %s)" % (i["name"][:28], _fmt_num(i["qty"] or 0),
-                                                 _fmt_num(i["min"])))
+            lines.append("• %s: %s (الحد %s)" % (i["name"][:28], qty, _fmt_num(i["min"])))
         else:
-            lines.append("• %s: %s" % (i["name"][:28], _fmt_num(i["qty"] or 0)))
+            lines.append("• %s: %s" % (i["name"][:28], qty))
     if len(items) > 8:
         lines.append("... و%s صنف كمان. دوس «الناقص» تشوف اللي محتاج تشتريه." % _ar(len(items) - 8))
+    lines.append("")
+    lines.append(mz_storage_note())
     return "\n".join(lines)
 
 
@@ -4510,22 +4524,64 @@ def mz_shortage_text(uid):
         return ""
     if data.get("error") == "header":
         return "مش لاقي أعمدة الاسم والكمية في الشيت."
-    need = []
+    need, unknown = [], []
     for i in data["items"]:
         if i["min"] is None:
             continue
-        have = i["qty"] or 0
-        if have < i["min"]:
-            need.append((i["min"] - have, i))
-    if not need:
+        if i["qty"] is None:
+            unknown.append(i)
+            continue
+        if i["qty"] < i["min"]:
+            need.append((i["min"] - i["qty"], i))
+    if not need and not unknown:
         return "✅ مفيش حاجة ناقصة — كل الأصناف فوق الحد الأدنى."
-    need.sort(key=lambda x: -x[0])
-    lines = ["🛒 اللي محتاج تشتريه (%s صنف):" % _ar(len(need)), ""]
-    for gap, i in need[:15]:
-        lines.append("• %s — ناقص %s (عندك %s، الحد %s)"
-                     % (i["name"][:26], _fmt_num(gap), _fmt_num(i["qty"] or 0),
-                        _fmt_num(i["min"])))
+    lines = []
+    if need:
+        need.sort(key=lambda x: -x[0])
+        lines.append("🛒 اللي محتاج تشتريه (%s صنف):" % _ar(len(need)))
+        lines.append("")
+        for gap, i in need[:15]:
+            lines.append("• %s — ناقص %s (عندك %s، الحد %s)"
+                         % (i["name"][:26], _fmt_num(gap), _fmt_num(i["qty"]),
+                            _fmt_num(i["min"])))
+    else:
+        lines.append("✅ مفيش نقص في الأصناف اللي كميتها مسجلة.")
+    if unknown:
+        lines.append("")
+        lines.append("❔ كميتها مش مسجلة، فمش بحسبها ناقصة: "
+                     + "، ".join(i["name"][:22] for i in unknown[:8]))
     return "\n".join(lines)
+
+
+def _name_key(text):
+    """One comparable string per item name, single letters kept."""
+    t = _norm_ar(text or "").lower()
+    t = (t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+         .replace("ى", "ي").replace("ة", "ه"))
+    return re.sub(r"[^\w\u0600-\u06FF]+", "", t)
+
+
+def mz_find_item(items, name):
+    want = _name_key(name)
+    if not want:
+        return None
+    for i in items:
+        if _name_key(i["name"]) == want:
+            return i
+    cands = [i for i in items
+             if len(want) >= 3 and (_name_key(i["name"]).startswith(want)
+                                    or want in _name_key(i["name"]))]
+    if len(cands) == 1:
+        return cands[0]
+    if len(cands) > 1:
+        return None  # ambiguous: ask him to be exact rather than guess
+    wt = _tokens(name)
+    scored = []
+    for i in items:
+        tt = _tokens(i["name"])
+        if wt and tt and len(wt & tt) / float(len(wt)) >= 0.6:
+            scored.append(i)
+    return scored[0] if len(scored) == 1 else None
 
 
 def mz_set_qty(uid, name, qty):
@@ -4534,15 +4590,7 @@ def mz_set_qty(uid, name, qty):
         return None, ""
     if data.get("error") == "header":
         return None, ""
-    want = _tokens(name)
-    hit = None
-    for i in data["items"]:
-        toks = _tokens(i["name"])
-        if not toks or not want:
-            continue
-        if want <= toks or toks <= want or (want & toks and len(want & toks) / float(len(want)) >= 0.6):
-            hit = i
-            break
+    hit = mz_find_item(data["items"], name)
     if not hit:
         return None, ""
     from openpyxl import load_workbook
