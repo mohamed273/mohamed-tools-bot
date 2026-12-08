@@ -411,7 +411,11 @@ CMDS_TEXT = (
     "• ضيف قناة https://t.me/اسم — تضيف قناة\n"
     "• شيل قناة الاسم — تشيل قناة\n"
     "• حدّث القنوات — تقرا القنوات دلوقتي\n"
-    "• المخزن — حالة شيت المخزن المحفوظ\n"
+    "• الشيتاتي — كل شيتاتك المحفوظة\n"
+    "• افتح شيت الاسم — تختار الشيت المفتوح\n"
+    "• شيت جديد الاسم — شيت جديد فاضي\n"
+    "• امسح شيت الاسم — تشيل شيت\n"
+    "• المخزن — حالة الشيت المفتوح\n"
     "• الناقص — اللي محتاج تشتريه\n"
     "• رز = 5 — تظبط كمية صنف\n"
     "• القرآن — منشورات دينية من الجروبات والقنوات\n"
@@ -1299,19 +1303,19 @@ def kb_main():
 
 def kb_menu_makhzan():
     return InlineKeyboardMarkup([
-        [_btn("✍️ عدّل الشيت", "xl:ask")],
+        [_btn("✍️ عدّل الشيت", "xl:ask"), _btn("📚 الشيتات", "mz:list")],
         [_btn("🎛️ داش بورد", "xl:dash"), _btn("📊 رسم بياني", "xl:chart")],
-        [_btn("🎨 نسّق الشيت", "xl:fmt"), _btn("🧮 جدول ملخص", "xl:sum")],
-        [_btn("🏪 المخزن", "mz:stock"), _btn("➕ كمان", "menu:makhzan2")],
+        [_btn("🧮 جدول ملخص", "xl:sum"), _btn("🏪 المخزن", "mz:stock")],
+        [_btn("➕ كمان", "menu:makhzan2")],
         [_btn("↩️ رجوع", "menu:main")],
     ])
 
 
 def kb_menu_makhzan2():
     return InlineKeyboardMarkup([
-        [_btn("📊 اسأل الشيت", "ai:sheet"), _btn("👀 اعرض الجدول", "xl:view")],
+        [_btn("📊 اسأل الشيت", "ai:sheet"), _btn("🎨 نسّق الشيت", "xl:fmt")],
         [_btn("🧹 نضّف الصفوف", "xl:clean"), _btn("🗂️ ادمج الشيتات", "xl:merge")],
-        [_btn("📄 حوّله نص", "xl:csv"), _btn("📄 حوّله مستند", "xl:pdf")],
+        [_btn("👀 اعرض الجدول", "xl:view")],
         [_btn("📜 ماكرو", "xl:macro")],
         [_btn("↩️ رجوع", "menu:makhzan")],
     ])
@@ -2920,22 +2924,36 @@ async def on_xlsx(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         log.warning("xlsx open failed: %s", e)
         await edit_status(status, "الملف ده مش مقروء كإكسل. لو قديم جداً جرّب تحفظه xlsx من إكسل.")
         return
-    ctx.user_data["xlsx"] = path
-    if ctx.user_data.get("await") == "mzset":
-        ctx.user_data["await"] = None
-        inv = mz_inv_path(update.effective_user.id)
-        try:
-            shutil.copyfile(path, inv)
-        except Exception as e:  # noqa: BLE001
-            log.warning("inventory save failed: %s", e)
-        summary = await asyncio.to_thread(mz_summary_text, update.effective_user.id)
-        await edit_status(status, "حفظت شيت المخزن ✅\n\n" + (summary or ""))
-        await msg.reply_text("من هنا ورايح: «المخزن» يعرضلك الحالة، و«الناقص» يقولك تشتري إيه.",
-                             reply_markup=kb_mz())
-        return
+    base = os.path.splitext(os.path.basename(name))[0].replace("_", " ").strip() or "شيت"
+    wb = None
+    try:
+        wb = await asyncio.to_thread(wb_save, update.effective_user.id, path, base)
+    except Exception as e:  # noqa: BLE001
+        log.warning("workbook save failed: %s", e)
+    if wb:
+        ctx.user_data["xlsx"] = wb["path"]
+        ctx.user_data["wb"] = wb["slug"]
+        path = wb["path"]
+    else:
+        ctx.user_data["xlsx"] = path
+        ctx.user_data["wb"] = None
+    waiting_inventory = ctx.user_data.get("await") == "mzset"
     ctx.user_data["await"] = None
+    if waiting_inventory and wb:
+        summary = await asyncio.to_thread(mz_summary_text, update.effective_user.id)
+        await edit_status(status, "حفظت الشيت باسم «%s» وبقى هو المفتوح ✅\n\n%s"
+                          % (wb["name"], summary or ""))
+        await msg.reply_text("من هنا ورايح: «المخزن» يعرضلك الحالة، و«الناقص» يقولك تشتري إيه. "
+                             "وعندك «الشيتاتي» لأي شيت تاني.", reply_markup=kb_sheets())
+        return
     info = "، ".join("%s (%d×%d)" % (t, r, c) for t, r, c in sheets[:4])
-    await edit_status(status, "وصل ✅ %s\n%s" % (info, preview[:1200]))
+    if wb:
+        total = len(await asyncio.to_thread(wb_all, update.effective_user.id))
+        head = "وصل ✅ %s\nحفظته باسم «%s» وبقى هو المفتوح (عندك %s شيت — «الشيتاتي» تشوفهم)." % (
+            info, wb["name"], _ar(total))
+    else:
+        head = "وصل ✅ %s" % info
+    await edit_status(status, "%s\n%s" % (head, preview[:1200]))
     await msg.reply_text(
         "اكتب اللي عايز تعدله بالعربي، زي:\n"
         "• ضيف عمود الإجمالي = الكمية * السعر\n"
@@ -2982,6 +3000,14 @@ async def do_xl_edit(update, ctx, text):
         log.exception("xl apply failed")
         await edit_status(status, "حصلت مشكلة وأنا بعدّل الملف. جرّب تعديل أبسط.")
         return
+    slug = ctx.user_data.get("wb")
+    if slug:
+        try:
+            kept = await asyncio.to_thread(wb_touch, update.effective_user.id, slug, out)
+            if kept:
+                out = kept
+        except Exception as e:  # noqa: BLE001
+            log.warning("workbook write-back failed: %s", e)
     ctx.user_data["xlsx"] = out
     summary = "\n".join("• " + n for n in notes) or "مفيش تغيير واضح"
     await edit_status(status, "تم ✅\n" + summary[:900])
@@ -4432,8 +4458,319 @@ def _mz_dir(uid):
     return d
 
 
+WB_DIRNAME = "sheets"
+
+
+def _wb_root(uid):
+    d = os.path.join(_mz_dir(uid), WB_DIRNAME)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _wb_slug(name):
+    import hashlib
+
+    clean = re.sub(r"\s+", " ", (name or "").strip()).casefold()
+    return "s-" + hashlib.md5(clean.encode("utf-8")).hexdigest()[:10]
+
+
+def _wb_meta_path(d):
+    return os.path.join(d, "meta.json")
+
+
+def _wb_migrate(uid, root):
+    """The old single-file inventory becomes a workbook called «المخزن»."""
+    legacy = os.path.join(_mz_dir(uid), "inventory.xlsx")
+    try:
+        if os.path.exists(legacy) and not os.listdir(root):
+            d = os.path.join(root, _wb_slug("المخزن"))
+            os.makedirs(d, exist_ok=True)
+            shutil.move(legacy, os.path.join(d, "book.xlsx"))
+            with open(_wb_meta_path(d), "w", encoding="utf-8") as fh:
+                json.dump({"name": "المخزن", "created": time.time(),
+                           "touched": time.time()}, fh, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        log.warning("workbook migration failed: %s", e)
+
+
+def wb_all(uid):
+    root = _wb_root(uid)
+    _wb_migrate(uid, root)
+    out = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        names = []
+    for slug in names:
+        d = os.path.join(root, slug)
+        path = os.path.join(d, "book.xlsx")
+        if not os.path.isdir(d) or not os.path.exists(path):
+            continue
+        try:
+            with open(_wb_meta_path(d), encoding="utf-8") as fh:
+                meta = json.load(fh) or {}
+        except Exception:  # noqa: BLE001
+            meta = {}
+        out.append({"slug": slug, "name": meta.get("name") or slug, "path": path,
+                    "touched": float(meta.get("touched") or os.path.getmtime(path)),
+                    "created": float(meta.get("created") or os.path.getmtime(path))})
+    out.sort(key=lambda w: -w["touched"])
+    return out
+
+
+def _wb_active_slug(uid):
+    try:
+        with open(os.path.join(_mz_dir(uid), "active.json"), encoding="utf-8") as fh:
+            return (json.load(fh) or {}).get("slug")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _wb_set_active(uid, slug):
+    try:
+        with open(os.path.join(_mz_dir(uid), "active.json"), "w", encoding="utf-8") as fh:
+            json.dump({"slug": slug}, fh, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        log.warning("active save failed: %s", e)
+
+
+def wb_active(uid):
+    sheets = wb_all(uid)
+    if not sheets:
+        return None
+    slug = _wb_active_slug(uid)
+    for w in sheets:
+        if w["slug"] == slug:
+            return w
+    _wb_set_active(uid, sheets[0]["slug"])
+    return sheets[0]
+
+
+def _wb_write_meta(d, name, created):
+    with open(_wb_meta_path(d), "w", encoding="utf-8") as fh:
+        json.dump({"name": name, "created": created, "touched": time.time()},
+                  fh, ensure_ascii=False)
+
+
+def wb_save(uid, src, name):
+    """Copy an uploaded file into its own folder and make it the open sheet."""
+    root = _wb_root(uid)
+    name = re.sub(r"\s+", " ", (name or "").strip())[:60] or "شيت"
+    slug = _wb_slug(name)
+    d = os.path.join(root, slug)
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, "book.xlsx")
+    shutil.copyfile(src, dst)
+    created = time.time()
+    try:
+        with open(_wb_meta_path(d), encoding="utf-8") as fh:
+            created = float((json.load(fh) or {}).get("created") or created)
+    except Exception:  # noqa: BLE001
+        pass
+    _wb_write_meta(d, name, created)
+    _wb_set_active(uid, slug)
+    return {"slug": slug, "name": name, "path": dst, "touched": time.time(),
+            "created": created}
+
+
+def wb_touch(uid, slug, src=None):
+    """Keep an edited copy inside the workbook's own folder."""
+    d = os.path.join(_wb_root(uid), slug)
+    if not os.path.isdir(d):
+        return None
+    dst = os.path.join(d, "book.xlsx")
+    if src and os.path.abspath(src) != os.path.abspath(dst):
+        shutil.copyfile(src, dst)
+    try:
+        with open(_wb_meta_path(d), encoding="utf-8") as fh:
+            meta = json.load(fh) or {}
+    except Exception:  # noqa: BLE001
+        meta = {"name": slug, "created": time.time()}
+    _wb_write_meta(d, meta.get("name") or slug, float(meta.get("created") or time.time()))
+    return dst
+
+
+def wb_create(uid, name):
+    from openpyxl import Workbook
+
+    root = _wb_root(uid)
+    name = re.sub(r"\s+", " ", (name or "").strip())[:60] or "شيت جديد"
+    slug = _wb_slug(name)
+    d = os.path.join(root, slug)
+    os.makedirs(d, exist_ok=True)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["اسم الصنف", "الكمية", "الحد الأدنى"])
+    path = os.path.join(d, "book.xlsx")
+    wb.save(path)
+    _wb_write_meta(d, name, time.time())
+    _wb_set_active(uid, slug)
+    return {"slug": slug, "name": name, "path": path, "touched": time.time(),
+            "created": time.time()}
+
+
+def wb_delete(uid, slug):
+    d = os.path.join(_wb_root(uid), slug)
+    if not os.path.isdir(d):
+        return False
+    shutil.rmtree(d, ignore_errors=True)
+    if _wb_active_slug(uid) == slug:
+        rest = wb_all(uid)
+        if rest:
+            _wb_set_active(uid, rest[0]["slug"])
+    return True
+
+
+def wb_find(uid, name):
+    want = _name_key(name)
+    if not want:
+        return None
+    sheets = wb_all(uid)
+    for w in sheets:
+        if _name_key(w["name"]) == want:
+            return w
+    cands = [w for w in sheets
+             if want in _name_key(w["name"]) or _name_key(w["name"]) in want]
+    return cands[0] if len(cands) == 1 else None
+
+
+def wb_rows(path):
+    try:
+        from openpyxl import load_workbook
+
+        wb = load_workbook(path, read_only=True, data_only=True)
+        ws = wb[wb.sheetnames[0]]
+        n = max(0, int(ws.max_row or 1) - 1)
+        wb.close()
+        return n
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def wb_list_text(uid):
+    sheets = wb_all(uid)
+    if not sheets:
+        return ("مفيش شيتات محفوظة.\nابعت ملف إكسل وأنا أحفظه باسمه، "
+                "أو اكتب «شيت جديد مخزن المحل».")
+    act = wb_active(uid)
+    lines = ["📚 شيتاتك (%s):" % _ar(len(sheets)), ""]
+    for n, w in enumerate(sheets, 1):
+        star = "★" if act and w["slug"] == act["slug"] else " " 
+        when = time.strftime("%d/%m %H:%M", time.localtime(w["touched"]))
+        lines.append("%s %s. %s — %s صف — آخر تعديل %s"
+                     % (star, _ar(n), w["name"], _ar(wb_rows(w["path"])), when))
+    lines.append("")
+    lines.append("★ = الشيت المفتوح دلوقتي.")
+    lines.append("تفتح واحد: «افتح شيت الاسم» · جديد: «شيت جديد الاسم» · تشيله: «امسح شيت الاسم».")
+    lines.append(mz_storage_note())
+    return "\n".join(lines)
+
+
+def kb_sheets():
+    return InlineKeyboardMarkup([
+        [_btn("🛒 الناقص", "mz:buy"), _btn("✏️ حدّث كمية", "mz:set")],
+        [_btn("📥 نزّل الشيت", "mz:file"), _btn("📄 حوّله نص", "xl:csv")],
+        [_btn("📄 حوّله مستند", "xl:pdf")],
+        [_btn("🆕 شيت جديد", "mz:new"), _btn("🗑️ امسح الشيت", "mz:delask")],
+        [_btn("↩️ رجوع", "menu:makhzan")],
+    ])
+
+
+def kb_wb_del(slug):
+    return InlineKeyboardMarkup([
+        [_btn("✅ أيوه امسحه", "wb:del:" + slug), _btn("❌ لا", "wb:cancel")],
+    ])
+
+
+async def do_wb_list(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    text = await asyncio.to_thread(wb_list_text, update.effective_user.id)
+    act = await asyncio.to_thread(wb_active, update.effective_user.id)
+    if act:
+        ctx.user_data["xlsx"] = act["path"]
+        ctx.user_data["wb"] = act["slug"]
+    await msg.reply_text(text, reply_markup=kb_sheets())
+
+
+async def do_wb_open(update, ctx, name):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    w = await asyncio.to_thread(wb_find, uid, name)
+    if not w:
+        await msg.reply_text("مفيش شيت بالاسم ده. اكتب «الشيتاتي» تشوف الأسماء.",
+                             reply_markup=kb_sheets())
+        return
+    await asyncio.to_thread(_wb_set_active, uid, w["slug"])
+    ctx.user_data["xlsx"] = w["path"]
+    ctx.user_data["wb"] = w["slug"]
+    await msg.reply_text("بقى المفتوح: «%s» — %s صف.\nكل تعديل أو سؤال أو حساب نقص هيبقى على الشيت ده."
+                         % (w["name"], _ar(await asyncio.to_thread(wb_rows, w["path"]))),
+                         reply_markup=kb_sheets())
+
+
+async def do_wb_new(update, ctx, name=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    if not name:
+        ctx.user_data["await"] = "wbname"
+        await msg.reply_text("اكتب اسم الشيت الجديد، زي: «شيت جديد مخزن المحل»")
+        return
+    uid = update.effective_user.id
+    if await asyncio.to_thread(wb_find, uid, name):
+        await msg.reply_text("فيه شيت بالاسم ده بالفعل. اختار اسم تاني.",
+                             reply_markup=kb_sheets())
+        return
+    w = await asyncio.to_thread(wb_create, uid, name)
+    ctx.user_data["xlsx"] = w["path"]
+    ctx.user_data["wb"] = w["slug"]
+    await msg.reply_text("عملت شيت جديد «%s» وبقى هو المفتوح.\n"
+                         "جواه صف عناوين: اسم الصنف | الكمية | الحد الأدنى — املا الأصناف أو ابعت ملفك."
+                         % w["name"], reply_markup=kb_sheets())
+
+
+async def do_wb_del_ask(update, ctx, name=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    w = await asyncio.to_thread(wb_find, uid, name) if name else await asyncio.to_thread(wb_active, uid)
+    if not w:
+        await msg.reply_text("مفيش شيت بالاسم ده. اكتب «الشيتاتي» تشوف الأسماء.",
+                             reply_markup=kb_sheets())
+        return
+    await msg.reply_text("متأكد تمسح «%s»؟ اللي جواه هيروح." % w["name"],
+                         reply_markup=kb_wb_del(w["slug"]))
+
+
+async def do_wb_del(update, ctx, slug):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    name = slug
+    for w in await asyncio.to_thread(wb_all, uid):
+        if w["slug"] == slug:
+            name = w["name"]
+    ok = await asyncio.to_thread(wb_delete, uid, slug)
+    if ctx.user_data.get("wb") == slug:
+        ctx.user_data["wb"] = None
+        ctx.user_data["xlsx"] = None
+    if not ok:
+        await msg.reply_text("الشيت ده مش موجود أصلاً.", reply_markup=kb_sheets())
+        return
+    await msg.reply_text("مسحت «%s».\n\n%s" % (name, await asyncio.to_thread(wb_list_text, uid)),
+                         reply_markup=kb_sheets())
+
+
 def mz_inv_path(uid):
-    return os.path.join(_mz_dir(uid), "inventory.xlsx")
+    """The open workbook: inventory maths always applies to that one sheet."""
+    w = wb_active(uid)
+    if w is None:
+        try:
+            w = wb_create(uid, "المخزن")
+        except Exception as e:  # noqa: BLE001
+            log.warning("default workbook failed: %s", e)
+            return ""
+    return w["path"]
+
+
+
 
 
 def mz_read(uid):
@@ -4495,7 +4832,9 @@ def mz_summary_text(uid):
            and i["qty"] < i["min"]]
     out = [i for i in items if i["qty"] == 0]
     unknown = [i for i in items if i["qty"] is None]
-    lines = ["🏪 المخزن — %s صنف" % _ar(len(items))]
+    w = wb_active(uid)
+    title = ("«%s»" % w["name"]) if w else "المخزن"
+    lines = ["🏪 %s — %s صنف" % (title, _ar(len(items)))]
     if low:
         lines.append("⚠️ %s صنف تحت الحد" % _ar(len(low)))
     else:
@@ -4533,12 +4872,14 @@ def mz_shortage_text(uid):
             continue
         if i["qty"] < i["min"]:
             need.append((i["min"] - i["qty"], i))
+    w = wb_active(uid)
+    title = ("«%s»" % w["name"]) if w else "المخزن"
     if not need and not unknown:
-        return "✅ مفيش حاجة ناقصة — كل الأصناف فوق الحد الأدنى."
+        return "✅ %s: مفيش حاجة ناقصة — كل الأصناف فوق الحد الأدنى." % title
     lines = []
     if need:
         need.sort(key=lambda x: -x[0])
-        lines.append("🛒 اللي محتاج تشتريه (%s صنف):" % _ar(len(need)))
+        lines.append("🛒 اللي محتاج تشتريه من %s (%s صنف):" % (title, _ar(len(need))))
         lines.append("")
         for gap, i in need[:15]:
             lines.append("• %s — ناقص %s (عندك %s، الحد %s)"
@@ -4656,7 +4997,7 @@ def xl_to_pdf(path, out, max_rows=60, max_cols=8):
 def kb_mz():
     return InlineKeyboardMarkup([
         [_btn("🛒 الناقص", "mz:buy"), _btn("✏️ حدّث كمية", "mz:set")],
-        [_btn("📥 نزّل الشيت", "mz:file"), _btn("🗑️ ابدأ من جديد", "mz:reset")],
+        [_btn("📥 نزّل الشيت", "mz:file"), _btn("🗑️ امسح الشيت", "mz:delask")],
         [_btn("↩️ رجوع", "menu:makhzan")],
     ])
 
@@ -4709,13 +5050,17 @@ async def do_mz_set(update, ctx, text=None):
 
 async def do_mz_file(update, ctx):
     msg = update.callback_query.message if update.callback_query else update.effective_message
-    path = mz_inv_path(update.effective_user.id)
-    if not os.path.exists(path):
+    uid = update.effective_user.id
+    path = mz_inv_path(uid)
+    act = await asyncio.to_thread(wb_active, uid)
+    if not path or not os.path.exists(path):
         await msg.reply_text("مفيش شيت محفوظ لسه.", reply_markup=kb_mz())
         return
+    fname = ((act or {}).get("name") or "شيت") + ".xlsx"
     with open(path, "rb") as fh:
-        await msg.reply_document(document=fh, filename="مخزني.xlsx",
-                                 caption="ده شيت المخزن المحفوظ عندي.", reply_markup=kb_mz())
+        await msg.reply_document(document=fh, filename=fname,
+                                 caption="ده «%s» — نسخة عندك." % fname[:-5],
+                                 reply_markup=kb_mz())
 
 
 async def do_mz_reset(update, ctx):
@@ -6493,8 +6838,28 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(HELP_TEXT, reply_markup=kb_menu_help())
         return
 
+    if data.startswith("wb:"):
+        act = data.split(":")[1]
+        if act == "cancel":
+            await msg.reply_text("تمام، سيبته.", reply_markup=kb_sheets())
+            return
+        if act == "del":
+            await do_wb_del(update, ctx, data.split(":", 2)[2])
+            return
+        await msg.reply_text("الزرار ده مش متاح.")
+        return
+
     if data.startswith("mz:"):
         act = data.split(":")[1]
+        if act == "list":
+            await do_wb_list(update, ctx)
+            return
+        if act == "new":
+            await do_wb_new(update, ctx, None)
+            return
+        if act == "delask":
+            await do_wb_del_ask(update, ctx, None)
+            return
         if act == "stock":
             await do_mz_stock(update, ctx)
             return
@@ -6507,8 +6872,8 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if act == "file":
             await do_mz_file(update, ctx)
             return
-        if act == "reset":
-            await do_mz_reset(update, ctx)
+        if act in ("reset", "delask"):
+            await do_wb_del_ask(update, ctx, None)
             return
         await msg.reply_text("الزرار ده مش متاح.")
         return
@@ -6975,6 +7340,21 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if low.startswith("قارن"):
         await do_compare(update, ctx, low[4:].strip())
         return
+    if word in ("الشيتاتي", "شيتاتي", "الشيتات", "شيتات"):
+        await do_wb_list(update, ctx)
+        return
+    for pref in ("افتح شيت", "افتح الشيت", "فتح شيت"):
+        if low.startswith(pref):
+            await do_wb_open(update, ctx, low[len(pref):].strip())
+            return
+    for pref in ("شيت جديد", "اعمل شيت", "شيت جديد باسم"):
+        if low.startswith(pref):
+            await do_wb_new(update, ctx, low[len(pref):].strip() or None)
+            return
+    for pref in ("امسح شيت", "احذف شيت", "شيل شيت", "امسح الشيت"):
+        if low.startswith(pref):
+            await do_wb_del_ask(update, ctx, low[len(pref):].strip() or None)
+            return
     if word in ("المخزن", "مخزوني", "مخزنى", "شغل المخزن"):
         await do_mz_stock(update, ctx)
         return
@@ -7071,6 +7451,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if awaiting == "mzqty":
         ctx.user_data["await"] = None
         await do_mz_set(update, ctx, text)
+        return
+
+    if awaiting == "wbname":
+        ctx.user_data["await"] = None
+        await do_wb_new(update, ctx, text)
         return
 
     if awaiting == "cmp":
