@@ -74,7 +74,8 @@ try:
 except Exception as _e:  # noqa: BLE001
     print("boot report failed: %r" % (_e,), flush=True)
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
+                      InputMediaPhoto, Update)
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -600,7 +601,7 @@ def _ydl_env():
 def _ydl_cmd():
     return [
         sys.executable, "-m", "yt_dlp",
-        "--no-warnings", "--no-playlist", "--no-cache-dir",
+        "--no-warnings", "--no-playlist", "--no-cache-dir", "--geo-bypass",
         "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
         "--concurrent-fragments", "1",
     ]
@@ -1255,7 +1256,8 @@ MEDIA_SKIP = ("thumbnail", "thumb_", "/thumbs/", "sprite", "poster", "preview.mp
               "adsystem", "doubleclick", "googlesyndication", "imasdk", "adserver",
               "pixel.", "/1x1", "blank.", "placeholder", "sample.mp4", "dummy.",
               # interface sounds and icons that sites ship as .mp4/.mp3
-              "rsrc.php", "/rsrc/", "cdninstagram.com/rsrc", "fbcdn.net/rsrc")
+              "rsrc.php", "/rsrc/", "cdninstagram.com/rsrc", "fbcdn.net/rsrc",
+              "thumb.", "/thumb/")
 MEDIA_SCORE = (("mp4", 4), ("webm", 3), ("m4v", 3), ("mov", 3), ("m3u8", 2), ("mp3", 1), ("m4a", 1))
 IFRAME_RE = re.compile(r'<iframe[^>]+src=["\']([^"\']+)["\']', re.I)
 PLAYER_HINT = ("youtube.com/embed/", "youtube-nocookie.com/embed/", "player.vimeo.com/",
@@ -1339,6 +1341,8 @@ def _media_ok(url, timeout=6, min_bytes=150000):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             clen = int(r.headers.get("Content-Length") or 0)
+    except urllib.error.HTTPError as e:
+        return False if 400 <= e.code < 500 else True   # a 4xx is a dead link, not a maybe
     except Exception:  # noqa: BLE001
         return True          # can't tell: let yt-dlp try it
     if ctype.startswith(("video/", "audio/", "application/vnd.apple.mpegurl",
@@ -1429,6 +1433,8 @@ def page_routes(url, deadline=None):
     for u in _media_candidates(page, url)[:3]:
         if time.time() > deadline:
             break
+        if u.lower().split("?")[0].endswith((".mp3", ".m4a")):
+            continue                      # an audio file is not the video he asked for
         if _media_ok(u):
             add("generic", u)
             break
@@ -1482,8 +1488,55 @@ def _plain_ok(media):
     return not media.lower().split("?")[0].endswith(".m3u8")
 
 
+GALLERY_MAX = 10
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")
+VID_EXT = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ts")
+
+
+def _is_image(u):
+    return u.lower().split("?")[0].endswith(IMG_EXT)
+
+
+def _is_video(u):
+    return u.lower().split("?")[0].endswith(VID_EXT) or ".m3u8" in u.lower()
+
+
+async def gallery_resolve(url, timeout=45):
+    """gallery-dl prints the file URLs for image and gallery sites; yt-dlp does not do those."""
+    t0 = time.time()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "gallery_dl", "-g", "--range", "1-%d" % GALLERY_MAX, url,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            env=_ydl_env(), limit=4 * 1024 * 1024)
+    except Exception as e:  # noqa: BLE001
+        log.info("gallery-dl could not start: %s", str(e)[:150])
+        return [], 0.0
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        log.info("gallery-dl timed out on %s", url[:80])
+        return [], time.time() - t0
+    urls = []
+    for line in (out or b"").decode("utf-8", "replace").splitlines():
+        hit = re.search(r"https?://\S+", line)
+        if not hit:
+            continue
+        u = hit.group(0).rstrip("\"',)")
+        if u in urls or u.rstrip("/") == url.rstrip("/"):
+            continue
+        if not _is_image(u) and not _is_video(u):
+            continue
+        urls.append(u)
+    return urls[:GALLERY_MAX], time.time() - t0
+
+
 async def resolve_media(url, site, status=None):
-    """The unattended cascade. Returns (link_dict, how, tried_list, raw_output)."""
+    """The unattended cascade. Returns (link_dict, how, tried, raw_output)."""
     host = _host_of(url)
     tried = []
     raw = ""
@@ -1517,18 +1570,40 @@ async def resolve_media(url, site, status=None):
     if memo.get("how") and memo.get("media"):
         media = memo["media"]
         kept = {"title": memo.get("title") or "", "dur": memo.get("dur") or 0}
+        t0 = time.time()
         info = await probe(media)
+        tried.append(("محفوظ", time.time() - t0))
         if info:
             log.info("link via remembered %s for %s", memo["how"], host)
-            return pack(info, media, **kept), memo["how"], ["محفوظ"], raw
+            return pack(info, media, **kept), memo["how"], tried, raw
         if memo["how"].endswith("+direct") and _plain_ok(media) and _media_ok(media, min_bytes=50000):
-            return pack(None, media, True, **kept), memo["how"], ["محفوظ"], raw
+            return pack(None, media, True, **kept), memo["how"], tried, raw
         log.info("remembered way failed for %s, full cascade", host)
 
-    # 1) yt-dlp on the link itself
-    info = await probe(url)
-    tried.append("yt-dlp")
+    # 1) three lanes at once: yt-dlp, the page itself, gallery-dl. Fastest useful one wins.
+    async def lane_ydl():
+        t0 = time.time()
+        return await probe(url), time.time() - t0
+
+    async def lane_page():
+        t0 = time.time()
+        try:
+            got = await asyncio.to_thread(page_routes, url,
+                                          min(deadline, time.time() + PAGE_BUDGET))
+        except Exception as e:  # noqa: BLE001
+            log.info("page routes failed %s :: %s", url[:80], str(e)[:150])
+            got = {"title": "", "dur": 0, "routes": []}
+        return got, time.time() - t0
+
+    t_ydl = asyncio.create_task(lane_ydl())
+    t_page = asyncio.create_task(lane_page())
+    t_gal = asyncio.create_task(gallery_resolve(url))
+
+    info, secs = await t_ydl
+    tried.append(("yt-dlp", secs))
     if info:
+        for t in (t_page, t_gal):
+            t.cancel()
         _memo_write(host, {"how": "ytdlp", "media": url,
                            "title": info.get("title") or "",
                            "dur": float(info.get("duration") or 0)})
@@ -1537,22 +1612,15 @@ async def resolve_media(url, site, status=None):
     if status is not None:
         await edit_status(status, "بجرّب طريقة تانية... 🔄")
 
-    # 2) read the page ourselves: bbc api, page tags, iframes, generic sweep
-    try:
-        found = await asyncio.wait_for(
-            asyncio.to_thread(page_routes, url, min(deadline, time.time() + PAGE_BUDGET)),
-            PAGE_BUDGET + 15)
-    except Exception as e:  # noqa: BLE001
-        log.info("page routes failed %s :: %s", url[:80], str(e)[:150])
-        found = {"title": "", "dur": 0, "routes": []}
-
-    if not found["routes"]:
-        tried.append("قراءة الصفحة")
+    # 2) what the page said about itself
+    found, secs = await t_page
+    tried.append(("الصفحة", secs))
     for route, media in found["routes"]:
         if time.time() > deadline:
             break
-        tried.append(TRIED_AR.get(route, route))
+        t0 = time.time()
         info = await probe(media)
+        tried.append((TRIED_AR.get(route, route), time.time() - t0))
         if info:
             _memo_write(host, {"how": route, "media": media, "title": found["title"],
                                "dur": found["dur"]})
@@ -1562,7 +1630,88 @@ async def resolve_media(url, site, status=None):
                                "title": found["title"], "dur": found["dur"]})
             return (pack(None, media, True, title=found["title"], dur=found["dur"]),
                     route + "+direct", tried, raw)
+
+    # 3) gallery-dl: image posts and galleries yt-dlp has no extractor for
+    try:
+        gal, secs = await asyncio.wait_for(t_gal, 2.5)
+    except Exception:  # noqa: BLE001
+        t_gal.cancel()
+        gal, secs = [], 2.5
+    tried.append(("gallery-dl", secs))
+    if gal:
+        images = [u for u in gal if _is_image(u)]
+        videos = [u for u in gal if not _is_image(u)
+                  and not u.lower().split("?")[0].endswith(".m3u8")]
+        title = found["title"] or ""
+        if images and not videos:
+            log.info("gallery-dl gave %d files for %s", len(images), url[:80])
+            return ({"url": images[0], "title": title, "dur": 0, "site": site,
+                     "fmts": [], "gallery": images}, "gallery", tried, raw)
+        media = (videos or gal)[0]
+        t0 = time.time()
+        info = await probe(media)
+        tried.append(("gallery-dl", time.time() - t0))
+        if info:
+            return pack(info, media, title=title), "gallery", tried, raw
+        if _plain_ok(media) and _media_ok(media, min_bytes=50000):
+            return pack(None, media, True, title=title), "gallery+direct", tried, raw
     return None, "", tried, raw
+
+
+class _Quiet:
+    """A status object that swallows progress updates."""
+
+    async def edit_text(self, *a, **k):
+        return None
+
+
+async def send_gallery(update, ctx, link, status):
+    """Image posts: download the files ourselves and send them as one album."""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    urls = (link.get("gallery") or [])[:GALLERY_MAX]
+    title = (link.get("title") or "").strip()[:80]
+    await edit_status(status, "بنزّل %s ملف... ⏳" % _ar(len(urls)))
+    outdir = os.path.join(WORK, str(update.effective_user.id), "gal")
+    os.makedirs(outdir, exist_ok=True)
+    stamp = int(time.time())
+    quiet = _Quiet()
+    paths = []
+    for i, u in enumerate(urls):
+        ext = os.path.splitext(u.split("?")[0])[1].lower() or ".jpg"
+        path = os.path.join(outdir, "g_%s_%d%s" % (stamp, i, ext))
+        try:
+            await download_direct(u, path, status if i == 0 else quiet)
+            if os.path.getsize(path) > 0:
+                paths.append(path)
+        except Exception as e:  # noqa: BLE001
+            log.info("gallery item failed %s :: %s", u[:90], str(e)[:120])
+    if not paths:
+        await edit_status(status, "لقيت اللينكات بس التنزيل فشل. جرّب تاني.")
+        return
+    await edit_status(status, "بنرفع على تيليجرام... 📤")
+    handles = []
+    try:
+        if len(paths) == 1:
+            with open(paths[0], "rb") as fh:
+                await msg.reply_photo(fh, caption=("🖼️ " + title) if title else "🖼️")
+        else:
+            media = []
+            for p in paths[:10]:
+                fh = open(p, "rb")
+                handles.append(fh)
+                media.append(InputMediaPhoto(fh))
+            await msg.reply_media_group(media)
+    except Exception as e:  # noqa: BLE001
+        log.warning("gallery upload failed: %s", str(e)[:200])
+        await edit_status(status, "نزّلت %s ملف بس الرفع على تيليجرام فشل." % _ar(len(paths)))
+        return
+    finally:
+        for fh in handles:
+            try:
+                fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+    await edit_status(status, "خلص ✅ %s ملف" % _ar(len(paths)))
 
 
 async def handle_link(update, ctx, url):
@@ -1586,11 +1735,17 @@ async def handle_link(update, ctx, url):
     else:
         info, how, tried, raw = await resolve_media(url, site, status)
         if not info:
-            log.warning("link cascade failed %s :: tried=%s :: %s", url, ",".join(tried),
-                        (raw or "")[-400:])
+            log.warning("link cascade failed %s :: tried=%s :: %s", url,
+                        ",".join(n for n, _ in tried), (raw or "")[-400:])
             reason = ydl_reason(raw, "error", site)
             if tried:
-                reason += "\nجرّبت: %s." % "، ".join(dict.fromkeys(tried))
+                seen, fastest = set(), []
+                for n, t in sorted(tried, key=lambda x: x[1]):
+                    if n in seen:
+                        continue
+                    seen.add(n)
+                    fastest.append("%s %.1f ث" % (n, t))
+                reason += "\nجرّبت: %s." % "، ".join(fastest[:3])
             ck_key = ck_site_key(url)
             if ck_key:
                 try:
@@ -1602,6 +1757,10 @@ async def handle_link(update, ctx, url):
             return
 
     ctx.user_data["link"] = info
+    if info.get("gallery"):
+        log.info("link gallery site=%s how=%s files=%d", site, how, len(info["gallery"]))
+        await send_gallery(update, ctx, info, status)
+        return
     title = (info.get("title") or "").strip()[:120]
     dur = float(info.get("dur") or 0)
     log.info("link ok site=%s how=%s dur=%.1f size=%s title=%s", site, how, dur,
@@ -1707,6 +1866,9 @@ async def do_link_download(update, ctx, want):
 
         info = await probe(path)
         size = os.path.getsize(path)
+        if want != "a" and not (info.get("width") or info.get("height")):
+            log.info("downloaded file has no video stream, sending it as audio")
+            want = "a"
         if want != "a" and size > MAX_OUT:
             if dur and dur > 240:
                 await edit_status(
