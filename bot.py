@@ -1546,6 +1546,16 @@ async def resolve_media(url, site, status=None):
     if not lanes:                      # a site file that lists nothing usable: do not stall
         lanes[asyncio.create_task(lane_ydl())] = "yt-dlp"
     started = {t: time.time() for t in lanes}
+    held = [n for n in ("الصفحة", "gallery-dl") if n not in lanes.values()]
+
+    def start_held():
+        """The site file said these lanes cannot help. A crashed yt-dlp says otherwise."""
+        while held and time.time() < deadline - 1.5:
+            name = held.pop(0)
+            t = asyncio.create_task(lane_page() if name == "الصفحة" else lane_gallery())
+            lanes[t] = name
+            started[t] = time.time()
+            log.info("lane %s added after yt-dlp gave nothing for %s", name, host)
     try:
         while lanes:
             left = deadline - time.time()
@@ -1564,6 +1574,8 @@ async def resolve_media(url, site, status=None):
                     continue
                 except Exception as e:  # noqa: BLE001
                     log.info("lane %s failed on %s :: %s", name, url[:70], str(e)[:120])
+                    if name == "yt-dlp":
+                        start_held()
                     continue
                 if got:
                     for other in lanes:
@@ -1572,6 +1584,8 @@ async def resolve_media(url, site, status=None):
                     log.info("lane %s won for %s in %.2fs (cancelled %d other lane(s))",
                              how, host, time.time() - started[t], len(lanes))
                     return link, how, tried, raw
+                if name == "yt-dlp":
+                    start_held()
     finally:
         for t in lanes:
             t.cancel()

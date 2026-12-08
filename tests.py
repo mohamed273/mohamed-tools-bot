@@ -27,6 +27,7 @@ import ffargs as FF  # noqa: E402
 import storage as ST  # noqa: E402
 import keyboards as KB  # noqa: E402
 import sheets_calc as SC  # noqa: E402
+import failures as F  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -674,6 +675,13 @@ def _pin_ytdlp():
     return ""
 
 
+def _same_engine(a, b):
+    """2026.12.6 and 2026.12.06 are one release written two ways."""
+    def parts(v):
+        return [int(p) if p.isdigit() else p for p in str(v or "").split(".")]
+    return parts(a) == parts(b)
+
+
 def t_engine_pinned():
     """The engine that runs is the one requirements.txt pins, and nothing installs at runtime."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
@@ -685,7 +693,8 @@ def t_engine_pinned():
     pin = _pin_ytdlp()
     assert pin, "yt-dlp is not pinned exactly in requirements.txt"
     running = B.ydl_version()
-    assert running == pin, "running yt-dlp %r but requirements pins %r" % (running, pin)
+    assert _same_engine(running, pin), \
+        "running yt-dlp %r but requirements pins %r" % (running, pin)
     return "pinned %s is what runs" % pin
 
 
@@ -2137,6 +2146,129 @@ def t_download_history():
     return "3 attempts newest last, query stripped, survives the sweep, shows on the files screen"
 
 
+def _crash_page_server():
+    """A page whose only stream is named in JSON-LD, plus the file itself."""
+    import http.server
+
+    body = (b'<html><head><title>page</title>'
+            b'<script type="application/ld+json">'
+            b'{"@type":"VideoObject","name":"Clip","contentUrl":"/stream/clip.mp4"}'
+            b'</script></head><body></body></html>')
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/v/test-123":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    return _local_server(H)
+
+
+CRASH_TEXT = ("ERROR: [xhamster] test-123: An extractor error has occurred. "
+              "(caused by KeyError('videoModel'))")
+
+
+def _stub_lanes(port, page_works):
+    """yt-dlp crashes on the page, exactly as it did on his link; the stream itself is fine."""
+    saved = {"probe": B.ydl_probe, "gallery": B.gallery_resolve, "ok": B._media_ok,
+             "nets": N.PRIVATE_NETS, "lanes": B.SITES.lanes_for}
+    calls = {"gallery": 0}
+
+    async def probe(target, *a, **k):
+        if "/stream/" in target:
+            return ({"title": "Clip", "duration": 5, "formats": []}, "ok", "")
+        if page_works:
+            return ({"title": "Clip", "duration": 5, "formats": []}, "ok", "")
+        raise RuntimeError(CRASH_TEXT)
+
+    async def gallery(url, timeout=0, **k):
+        calls["gallery"] += 1
+        return ([], 0.0)
+
+    B.ydl_probe = probe
+    B.gallery_resolve = gallery
+    B._media_ok = lambda u, **k: True
+    N.PRIVATE_NETS = _loopback_allowed()
+    return saved, calls
+
+
+def _restore_lanes(saved):
+    B.ydl_probe = saved["probe"]
+    B.gallery_resolve = saved["gallery"]
+    B._media_ok = saved["ok"]
+    N.PRIVATE_NETS = saved["nets"]
+    B.SITES.lanes_for = saved["lanes"]
+
+
+def t_extractor_crash_falls_through():
+    """A yt-dlp extractor crash is not the end: the page lane still gets the file."""
+    srv, port = _crash_page_server()
+    saved, _calls = _stub_lanes(port, page_works=False)
+    try:
+        url = "http://127.0.0.1:%d/v/test-123" % port
+        info, how, tried, raw = asyncio.run(
+            asyncio.wait_for(B.resolve_media(url, "xhamster", None), 60))
+        assert info, "the cascade gave up on a yt-dlp crash: tried=%s" % (tried,)
+        assert str(info.get("url") or "").endswith("/stream/clip.mp4"), info
+        assert how != "ytdlp", "it did not come through the page lane: %r" % (how,)
+        assert any(n == "yt-dlp" for n, _ in tried), tried
+    finally:
+        _restore_lanes(saved)
+        srv.shutdown()
+    return "yt-dlp crashed, the page lane still resolved the file"
+
+
+def t_crashed_ytdlp_opens_the_held_lanes():
+    """A site file that says yt-dlp only is not a wall: a crash opens the page lane."""
+    srv, port = _crash_page_server()
+    saved, calls = _stub_lanes(port, page_works=False)
+    url = "http://127.0.0.1:%d/v/test-123" % port
+    try:
+        B.SITES.lanes_for = lambda u: ["ytdlp"]
+        info, how, _tried, _raw = asyncio.run(
+            asyncio.wait_for(B.resolve_media(url, "xhamster", None), 60))
+        assert info, "a yt-dlp-only site file left him with nothing when the tool crashed"
+        assert how != "ytdlp", how
+
+        calls["gallery"] = 0
+        B.ydl_probe = saved["probe"]
+        async def fine(target, *a, **k):
+            return ({"title": "Clip", "duration": 5, "formats": []}, "ok", "")
+        B.ydl_probe = fine
+        info2, how2, _t2, _r2 = asyncio.run(
+            asyncio.wait_for(B.resolve_media(url + "?again=1", "xhamster", None), 60))
+        assert info2 and how2 == "ytdlp", (info2, how2)
+        assert calls["gallery"] == 0, "the held lanes ran even though yt-dlp worked"
+    finally:
+        _restore_lanes(saved)
+        srv.shutdown()
+    return "crash opened the held page lane; a working yt-dlp keeps it closed"
+
+
+def t_extractor_crash_is_named():
+    """The text he forwards from a yt-dlp crash gets its own code, not F-99."""
+    code, sentence = F.explain(CRASH_TEXT)
+    assert code == "F-14", "a yt-dlp extractor crash still reports %s" % code
+    assert "تحديث" in sentence, "the sentence does not say the tool needs updating: %r" % sentence
+    for raw in ("An extractor error has occurred.", "KeyError: 'videoModel'",
+                "Traceback (most recent call last):"):
+        assert F.classify(raw) == "F-14", "unmapped: %r -> %s" % (raw, F.classify(raw))
+    assert F.classify("") == "F-99", "an empty error lost the generic code"
+    assert F.classify("something nobody has seen") == "F-99", "F-99 must stay for the unmapped"
+    assert F.classify("Private video") == "F-01", "a known reason was shadowed"
+    return "extractor crash -> F-14 with the update sentence, F-99 kept for the rest"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2224,6 +2356,9 @@ def main():
     check("deen: section fully removed", t_deen_removed)
     check("sites: samples match the registry", t_samples_in_registry)
     check("sites: samples still resolve", t_samples_resolve_online)
+    check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
+    check("cascade: a crash opens the held lanes", t_crashed_ytdlp_opens_the_held_lanes)
+    check("failures: a crash is named F-14", t_extractor_crash_is_named)
     check("sites: one real download", t_real_download_online)
     check("cache: one entry per link", t_cache_keyed_by_url)
     check("cache: ttl, cap, clear", t_cache_ttl_and_cap)

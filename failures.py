@@ -34,6 +34,11 @@ TABLE = (
     ("F-12", "too-big", ("max-filesize", "larger than max", "file is bigger", "too large")),
     ("F-13", "tool-missing", ("could not start", "no module named", "ffmpeg", "ffprobe",
                               "not installed")),
+    # The tool itself crashed on the page: the site changed under it. Kept last so a more
+    # specific row above wins when the text names a real reason.
+    ("F-14", "site-changed", ("an extractor error has occurred", "extractor error",
+                               "traceback (most recent call last)", "keyerror", "typeerror",
+                               "attributeerror", "indexerror")),
 )
 
 SENTENCES = {
@@ -50,6 +55,8 @@ SENTENCES = {
     "F-11": "النت أو الموقع قطع في النص. جرّب تاني بعد شوية.",
     "F-12": "الملف أكبر من الحد المسموح على السيرفر. جرّب جودة أقل أو ملف أصغر.",
     "F-13": "أداة التنزيل مش متاحة على السيرفر دلوقتي. جرّب تاني بعد شوية.",
+    "F-14": "الموقع غيّر حاجة في صفحته، والأداة اللي بتنزّل محتاجة تحديث. جرّب تاني بعد شوية، "
+            "ولو نفس الحكاية دوس «📋 انسخ التفاصيل» وابعتلي النص وأنا أظبطها.",
     GENERIC: "حصل خطأ مش معروف عندي. دوس «📋 انسخ التفاصيل» وابعتلي النص ده وأنا أشوفه.",
 }
 
