@@ -2444,7 +2444,7 @@ def kb_pdf():
 
 MENU_KBS = {
     "main": kb_main, "makhzan": kb_menu_makhzan, "makhzan2": kb_menu_makhzan2,
-"ai": kb_menu_ai, "ai2": kb_menu_ai2,
+    "ai": kb_menu_ai, "ai2": kb_menu_ai2,
     "files": kb_menu_files, "video": kb_menu_video, "video2": kb_menu_video2,
     "audio": kb_menu_audio, "photos": kb_menu_photos, "docs": kb_menu_docs,
     "tools": kb_menu_tools, "deen": kb_menu_deen, "help": kb_menu_help,
