@@ -1674,6 +1674,27 @@ def t_boot_registers():
     return "%d handler(s) registered, every callback resolves" % len(handlers)
 
 
+def t_ydl_reason_buckets():
+    """Each kind of link failure gets its own Arabic next step, not one catch-all."""
+    cases = [
+        ("ERROR: [youtube] abc: Private video. Sign in if you've been granted access",
+         "error", "مش متاح من عند الموقع"),
+        ("ERROR: Unable to extract player response; the video is private", "error",
+         "مش متاح من عند الموقع"),
+        ("ERROR: HTTP Error 429: Too Many Requests", "error", "استنى شوية"),
+        ("ERROR: This video is DRM protected (widevine)", "error", "DRM"),
+        ("ERROR: Sign in to confirm you're not a bot", "error", "تسجيل دخول"),
+        ("ERROR: Unsupported URL: https://example.com/x", "error", "مش مدعوم"),
+        ("ERROR: [generic] no video found", "error", "جرّب لينك تاني"),
+    ]
+    for raw, state, want in cases:
+        got = B.ydl_reason(raw, state, "يوتيوب")
+        assert want in got, "for %r expected %r, got %r" % (raw[:40], want, got[:80])
+        assert len(got) > 20, "message too short: %r" % got
+    assert "وقت طويل" in B.ydl_reason("", "timeout", "الموقع")
+    return "%d failure kinds, each with its own next step" % (len(cases) + 1)
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -1690,6 +1711,7 @@ def main():
 
     check("boot: cold start builds and registers", t_boot_registers)
     check("backup: makes and restores", t_backup_roundtrip)
+    check("link: each failure has its own next step", t_ydl_reason_buckets)
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)

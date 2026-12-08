@@ -747,7 +747,13 @@ def ck_page_done(res):
 
 
 def ydl_reason(raw, state, site=""):
-    """One Arabic sentence a person can act on. Never the raw exception text."""
+    """One Arabic sentence a person can act on. Never the raw exception text.
+
+    Order matters: a final answer from the site (private, removed, geo, age,
+    members-only) is checked before the "we could not read the page" buckets,
+    so a video that is simply gone is not reported as "the site changed".
+    Idea taken from the Download Craft review; the wording is ours.
+    """
     low = (raw or "").lower()
     where = site or "الموقع"
     if state == "timeout":
@@ -755,6 +761,22 @@ def ydl_reason(raw, state, site=""):
     if "sign in to confirm" in low or "not a bot" in low:
         return ("%s رافض السيرفر ده لأنه بيطلب تسجيل دخول. الحل: نزّل الفيديو على تليفونك "
                 "وابعتهولي ملف، وأنا هعمل عليه كل حاجة." % where)
+    # the site's own final answer: no retry will change it
+    if ("private video" in low or "is private" in low or "has been removed" in low
+            or "been deleted" in low or "no longer available" in low
+            or "video unavailable" in low or "copyright" in low
+            or "not available in your country" in low or "geo-restricted" in low
+            or "geo restricted" in low or "age-restricted" in low
+            or "age restricted" in low or "members-only" in low or "members only" in low):
+        return ("الفيديو ده مش متاح من عند الموقع نفسه (خاص، أو محذوف، أو ممنوع في بلد السيرفر، "
+                "أو للمشتركين بس). لو معاك نسخة على تليفونك ابعتهالي وأنا أشتغل عليها.")
+    if "drm" in low or "widevine" in low or "playready" in low or "fairplay" in low \
+            or "encrypted media" in low:
+        return ("الفيديو محمي بحقوق رقمية (DRM)، يعني مش بينزل أصلاً. "
+                "لو معاك نسخة على تليفونك ابعتهالي وأنا أقصّها وأحوّلها زي أي فيديو.")
+    if ("429" in low or "too many requests" in low or "rate limit" in low
+            or "throttl" in low or "try again later" in low):
+        return ("%s رافض الطلبات الكتير دلوقتي. استنى شوية وجرّب تاني، أو ابعت اللينك بعدين." % where)
     if "unexpected response" in low or "403" in low or "forbidden" in low or "blocked" in low:
         return ("%s بيحجب السيرفرات المجانية. جرّب لينك تاني، أو نزّله على تليفونك "
                 "وابعتهولي الملف." % where)
@@ -763,12 +785,12 @@ def ydl_reason(raw, state, site=""):
             or "login required" in low or "authentication" in low:
         return ("%s بيدي المحتوى للمسجلين بس، فمش هينفع من غير تسجيل دخول من السيرفر. "
                 "نزّله على تليفونك وابعتهولي الملف وأنا أشتغل عليه عادي." % where)
-    if "unable to extract" in low or "cannot parse data" in low:
-        return ("%s غيّر صفحته والأداة محتاجة تحديث عشان تقراها. "
-                "نزّله على تليفونك وابعتهولي الملف." % where)
     if "unsupported url" in low:
         return ("الموقع ده مش مدعوم للتنزيل المباشر 🙏 نزّله من تليفونك وابعتهولي الملف، "
                 "وأنا أقصّه وأضغطه وأحوّله زي أي فيديو.\nاللي شغال باللينك على طول: %s." % LINK_OK)
+    if "unable to extract" in low or "cannot parse data" in low or "unable to download webpage" in low:
+        return ("%s غيّر صفحته والأداة محتاجة تحديث عشان تقراها. "
+                "نزّله على تليفونك وابعتهولي الملف." % where)
     if "private" in low or "unavailable" in low or "removed" in low or "not available" in low:
         return "الفيديو مش متاح (خاص، محذوف، أو ممنوع في المنطقة)."
     if "requested format is not available" in low:
