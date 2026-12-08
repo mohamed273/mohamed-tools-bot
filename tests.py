@@ -1870,6 +1870,57 @@ def t_dlseg_parts():
     return "3 parts byte-identical, a 200 and a short read both refused"
 
 
+def t_dlseg_resume():
+    """A partial file is only continued when it belongs to this exact file."""
+    import dlseg as DS
+
+    payload = bytes(range(256)) * 400           # 102400 bytes
+    size = len(payload)
+    path = os.path.join(TMP, "resume.bin")
+    target = DS.Target("https://x/f.bin", size=size, ranges_ok=True, etag='"v9"')
+
+    half = size // 2
+    with open(path, "wb") as fh:
+        fh.write(payload[:half])
+    DS.write_journal(path, "https://x/f.bin", target)
+    journal = DS.read_journal(path)
+    assert DS.resume_usable(journal, target, half), "a matching partial must be usable"
+    assert not DS.resume_usable(journal, DS.Target("https://x/f.bin", size=size,
+                                                   ranges_ok=True, etag='"other"'), half), \
+        "a different file must not be resumed into"
+    assert not DS.resume_usable(journal, DS.Target("https://x/f.bin", size=size + 1,
+                                                   ranges_ok=True, etag='"v9"'), half), \
+        "a changed size must not be resumed into"
+    assert not DS.resume_usable(journal, DS.Target("https://x/f.bin", size=size,
+                                                   ranges_ok=False, etag='"v9"'), half), \
+        "a server without ranges must not be resumed from"
+    assert not DS.resume_usable(journal, target, size), "a complete file needs no resume"
+
+    asked = []
+
+    def tail(url, headers=None, method=None, timeout=20, limit=None):
+        rng = (headers or {}).get("Range", "")
+        assert rng.startswith("bytes=%d-" % half), rng
+        asked.append(rng)
+        return _SliceResp(payload, half, size - 1)
+
+    state = {"got": 0, "total": size}
+    assert DS.download_resume("https://x/f.bin", path, target, state, fetch=tail) is True
+    with open(path, "rb") as fh:
+        assert fh.read() == payload, "the resumed file does not match"
+    assert state["got"] == size, state
+    assert not os.path.exists(DS.journal_path(path)), "the journal outlived a finished file"
+
+    def whole(url, headers=None, method=None, timeout=20, limit=None):
+        return _SliceResp(payload, 0, size - 1, status=200)
+
+    with open(path, "wb") as fh:
+        fh.write(payload[:half])
+    assert DS.download_resume("https://x/f.bin", path, target, {"got": 0, "total": size},
+                              fetch=whole) is False, "a 200 is not a resume"
+    return "resume only on a matching validator, and only from a 206"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -1890,6 +1941,7 @@ def main():
     check("link: the details block keeps no secret", t_failure_redaction)
     check("download: probe and plan", t_dlseg_decisions)
     check("download: parts land byte for byte", t_dlseg_parts)
+    check("download: resume only its own partial", t_dlseg_resume)
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)

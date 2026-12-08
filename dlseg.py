@@ -8,6 +8,7 @@ This module only decides. The downloader that acts on the decision lives with
 the rest of the media pipeline in bot.py.
 """
 import os
+import json
 import re
 import threading
 import urllib.parse
@@ -254,3 +255,89 @@ def download_parts(url, path, target, conns, state=None, fetch=None, chunk=64 * 
         return os.path.getsize(path) == target.size
     except OSError:
         return False
+
+
+def journal_path(path):
+    return str(path) + ".resume.json"
+
+
+def write_journal(path, url, target):
+    """Remember what this partial belongs to, so a retry can trust it."""
+    try:
+        with open(journal_path(path), "w", encoding="utf-8") as fh:
+            json.dump({"url": url, "validator": target.validator, "size": target.size}, fh)
+    except OSError:
+        pass
+
+
+def read_journal(path):
+    try:
+        with open(journal_path(path), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clear_journal(path):
+    for p in (journal_path(path),):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def resume_usable(journal, target, have):
+    """True only when the partial on disk belongs to this exact file."""
+    if not journal or not target or not target.ranges_ok:
+        return False
+    if not target.size or not have or have <= 0 or have >= target.size:
+        return False
+    if int(journal.get("size") or 0) != target.size:
+        return False
+    return str(journal.get("validator") or "") == target.validator
+
+
+def download_resume(url, path, target, state=None, fetch=None, chunk=64 * 1024):
+    """Continue a partial file from where it stopped. True only when it is complete."""
+    fetch = fetch or net_fetch
+    state = state if state is not None else {"got": 0, "total": target.size}
+    try:
+        have = os.path.getsize(path)
+    except OSError:
+        return False
+    if not have or have >= target.size:
+        return False
+    state["total"] = target.size
+    state["got"] = have
+    try:
+        resp = fetch(url, {"Range": "bytes=%d-" % have}, "GET", 60,
+                     limit=target.size - have + 1)
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        if int(getattr(resp, "status", 0) or 0) != 206:
+            return False
+        with open(path, "ab") as fh:
+            while True:
+                data = resp.read(chunk)
+                if not data:
+                    break
+                fh.write(data)
+                state["got"] = state.get("got", 0) + len(data)
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        closer = getattr(resp, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        done = os.path.getsize(path) == target.size
+    except OSError:
+        return False
+    if done:
+        clear_journal(path)
+    return done

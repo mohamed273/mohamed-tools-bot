@@ -844,8 +844,24 @@ async def download_direct(url, path, status):
                 state["got"] = 0
                 state["total"] = 0
         if not os.path.exists(path) or os.path.getsize(path) == 0:
-            await asyncio.wait_for(asyncio.to_thread(_download_to, url, path, state),
-                                   timeout=DL_TIMEOUT)
+            have = os.path.getsize(path) if os.path.exists(path) else 0
+            if have and dlseg.resume_usable(dlseg.read_journal(path), target, have):
+                log.info("resuming a partial download at %d bytes: %s", have, url[:90])
+                done = await asyncio.wait_for(
+                    asyncio.to_thread(dlseg.download_resume, url, path, target, state),
+                    timeout=DL_TIMEOUT)
+                if not done:
+                    log.warning("resume failed, starting the file again: %s", url[:90])
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    state["got"] = 0
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                dlseg.write_journal(path, url, target)
+                await asyncio.wait_for(asyncio.to_thread(_download_to, url, path, state),
+                                       timeout=DL_TIMEOUT)
+                dlseg.clear_journal(path)
     except asyncio.TimeoutError:
         raise TimeoutError("download took too long")
     finally:

@@ -1,8 +1,8 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-08 19:54.
+اتولّد من `python3 tests.py --online` في 2026-12-08 19:56.
 
-## شغال (84)
+## شغال (85)
 
 | الأداة | الدليل |
 | --- | --- |
@@ -12,10 +12,11 @@
 | link: the details block keeps no secret | code + host + build kept, query and cookies stripped, button wired (0.0s) |
 | download: probe and plan | probe + plan: every path decided, parts tile the file exactly (0.0s) |
 | download: parts land byte for byte | 3 parts byte-identical, a 200 and a short read both refused (0.0s) |
-| jobs: quality button binding | lnk:c81d99:q720, legacy kept (0.0s) |
+| download: resume only its own partial | resume only on a matching validator, and only from a 206 (0.0s) |
+| jobs: quality button binding | lnk:350d9a:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
-| ops: log + stats | 25 kinds, 400 rows logged (0.3s) |
+| ops: log + stats | 25 kinds, 400 rows logged (0.2s) |
 | storage: route stated | 💾 التخزين: مساحة مؤقتة (/tmp/botwork) — ممكن يتمسح مع أي ريستارت (0.0s) |
 | storage: backup roundtrip | 15 files zipped, 15 restored, cookies excluded (0.0s) |
 | storage: backup refuses traversal | ../ refused (0.0s) |
@@ -24,10 +25,10 @@
 | tools: image ops | collage 33468 B, compress 13813 B (0.0s) |
 | tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.1s) |
 | tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.4s) |
-| tools: tts | 25776 B, 4.3s arabic speech (0.8s) |
+| tools: tts | 25776 B, 4.3s arabic speech (0.7s) |
 | tools: translate | 'صباح الخير يا صديقي' (0.1s) |
 | tools: ai text | 2 + 2 = 4. (0.3s) |
-| tools: ai image | (768, 768), 48237 B (0.7s) |
+| tools: ai image | (768, 768), 48237 B (0.8s) |
 | menu suite (selftest) | OK (0.4s) |
 | sheets: create + list | 1 workbook(s) (0.0s) |
 | sheets: save + reopen | 3 data rows back from disk (0.0s) |
@@ -45,7 +46,7 @@
 | ui: one home for the keyboards | 51 builders moved, 5 stayed (0.0s) |
 | sheets: one home for the reading helpers | helpers moved, sheet still read (0.0s) |
 | links: json-ld stream found | extension-less contentUrl found through json-ld (0.5s) |
-| ocr: arabic + english | فاتورة 2 ~ ‎wh‏ _ ” > النور / اسم الصنف: أرز مصري / ‎Total: 500 EGP‏ (0.5s) |
+| ocr: arabic + english | فاتورة 2 ~ ‎wh‏ _ ” > النور / اسم الصنف: أرز مصري / ‎Total: 500 EGP‏ (0.6s) |
 | pdf: build + merge | 34966 bytes, 2 pages after merge (0.0s) |
 | qr: generate | 709 bytes (0.0s) |
 | media: mp4 -> mp3 | 33583 bytes, 2.0s audio (0.0s) |
@@ -58,7 +59,7 @@
 | guard: download lane | download lane refused before writing (0.0s) |
 | guard: redirect hop | redirect to 169.254.169.254 refused (0.5s) |
 | guard: response size cap | 3145728 bytes, capped at 3145728 (0.5s) |
-| guard: normal page fetch | bbc arabic: 594129 chars (0.1s) |
+| guard: normal page fetch | bbc arabic: 596694 chars (0.1s) |
 | files: one list of what he keeps | 6 files, kinds ['archive', 'dl', 'sheet'] (0.0s) |
 | files: rename + delete | renamed, refused empty + duplicate, deleted once (0.1s) |
 | files: delete a sheet | sheet folder removed (0.0s) |
@@ -74,20 +75,20 @@
 | sites: new site through registry | أرشيف الإنترنت via ytdlp (lanes tried: ['محفوظ']) (0.6s) |
 | deen: section fully removed | routes, buttons and the classifier kind are gone; offers still classif (0.0s) |
 | sites: samples match the registry | 9 samples, all in the registry (0.0s) |
-| sites: samples still resolve | 8 samples resolved, cookies-only ones skipped (18.6s) |
+| sites: samples still resolve | 8 samples resolved, cookies-only ones skipped (19.4s) |
 | cache: one entry per link | one entry per link, old host rows dropped (0.0s) |
 | cache: ttl, cap, clear | ttl drops old rows, cap keeps 200, clear empties it (0.1s) |
 | cache: shown and clearable | stats line + a confirm-guarded clear button (0.0s) |
-| resources: numbers in stats | ram 174 MB of 256, bot folder 17 MB (0.0s) |
+| resources: numbers in stats | ram 173 MB of 256, bot folder 17 MB (0.0s) |
 | resources: warn once | one per crossing, re-armed after it drops (0.0s) |
 | resources: message + next step | one message, with the files screen as the next step (0.0s) |
 | helpers: one parser, one escaper | one _num, one _esc, sheet stats clean (0.0s) |
 | media: file named after the video | title kept, separators stripped, empty and dots fall back (0.0s) |
 | ops: one home for the log | one writer, same objects (0.0s) |
 | playlist: cap + bounded probe | default 5, cycles (3, 5, 10, 20), probe bounded at 25 (0.0s) |
-| playlist: real set resolves | 11 items via pattern, count 11 (21.4s) |
+| playlist: real set resolves | 11 items via pattern, count 11 (22.8s) |
 | http: one way out | no raw urlopen, guard applies, reads capped (0.5s) |
-| lane: yt-dlp | title: Video by instagram (1.5s) |
+| lane: yt-dlp | title: Video by instagram (1.4s) |
 | lane: page | 1 route(s) (0.3s) |
 | lane: gallery-dl | 10 image(s) in 0.4s (0.4s) |
 
