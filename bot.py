@@ -2180,8 +2180,28 @@ def _tess_bin():
     return None
 
 
+OCR_MISSING_AR = ("قراءة النص من الصور مش شغالة على السيرفر دلوقتي (أداة الـ OCR مش متسطّبة) 🙏\n"
+                  "مش مشكلة في صورتك — ابعتلي النص مكتوب وأنا أكمّل عليه.")
+
+
+def ocr_ready():
+    return _tess_bin() is not None
+
+
+def _system_tessdata():
+    """The image ships ara+eng with tesseract; use that before downloading anything."""
+    for base in (os.environ.get("TESSDATA_PREFIX"), "/usr/share/tesseract-ocr/5/tessdata",
+                 "/usr/share/tesseract-ocr/4.00/tessdata", "/usr/share/tessdata"):
+        if base and os.path.exists(os.path.join(base, "ara.traineddata")):
+            return base
+    return ""
+
+
 def _ensure_tessdata():
-    """Arabic is not in the image; fetch it over 443 into /data and point tesseract at it."""
+    """Arabic data comes from the image when it is there, else over 443 into /data."""
+    have = _system_tessdata()
+    if have:
+        return have
     base = os.environ.get("TESSDATA_PREFIX") or os.path.join(WORK, "tessdata")
     os.makedirs(base, exist_ok=True)
     import urllib.request
@@ -2221,6 +2241,7 @@ def scan_ocr(path, tessdata):
 
     binary = _tess_bin()
     if not binary:
+        log.error("OCR asked for but tesseract is not installed in this image")
         raise RuntimeError("tesseract is not installed on this host")
     pytesseract.pytesseract.tesseract_cmd = binary
     env_prefix = os.environ.get("TESSDATA_PREFIX")
@@ -2335,6 +2356,9 @@ async def do_scan_text(update, ctx):
     pile = ctx.user_data.get("scan") or []
     if not pile:
         await msg.reply_text("ابعتلي صورة الورقة الأول.")
+        return
+    if not await asyncio.to_thread(ocr_ready):
+        await msg.reply_text(OCR_MISSING_AR)
         return
     status = await msg.reply_text("بقرا الكلام من الصور... 🔤 (ممكن ياخد شوية)")
     tessdata = await asyncio.to_thread(_ensure_tessdata)
@@ -3025,6 +3049,7 @@ def table_from_image(path, out_csv, lang="eng"):
 
     binary = _tess_bin()
     if not binary:
+        log.error("table OCR asked for but tesseract is not installed in this image")
         raise RuntimeError("tesseract is not installed on this host")
     pytesseract.pytesseract.tesseract_cmd = binary
     Image = _pil()
@@ -3296,6 +3321,9 @@ async def do_img_translate(update, ctx):
     pile = _pile(ctx)
     if not pile:
         await msg.reply_text("ابعتلي صورة فيها كلام الأول.")
+        return
+    if not await asyncio.to_thread(ocr_ready):
+        await msg.reply_text(OCR_MISSING_AR)
         return
     status = await msg.reply_text("بقرا الكلام من الصورة... 🔤")
     try:
