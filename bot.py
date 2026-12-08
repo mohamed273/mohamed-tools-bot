@@ -984,6 +984,24 @@ def ck_page_done(res):
     return CK_PAGE % body
 
 
+async def _drain(proc, deadline):
+    """Consume the rest of a pipe in bounded chunks. None means the deadline hit."""
+    total = 0
+    while True:
+        left = deadline - time.time()
+        if left <= 0:
+            return None
+        try:
+            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=min(left, 30))
+        except asyncio.TimeoutError:
+            continue
+        except ValueError:  # never expected for a bounded read, but never fatal
+            continue
+        if not chunk:
+            return total
+        total += len(chunk)
+
+
 async def run_ydl(args, timeout, on_line=None):
     """Run yt-dlp, stream its output, and never leave a stray process behind."""
     log.info("yt-dlp %s", " ".join(str(a) for a in args)[:300])
@@ -1011,7 +1029,16 @@ async def run_ydl(args, timeout, on_line=None):
                 raw = await asyncio.wait_for(proc.stdout.readline(), timeout=min(left, 30))
             except asyncio.TimeoutError:
                 continue
-            except ValueError:  # a line longer than the buffer: stop reading, keep what we have
+            except ValueError:
+                # A single line longer than the buffer. Stop using readline, but keep
+                # consuming the pipe: if we walk away the child fills the OS pipe
+                # buffer, blocks on write and never exits, so proc.wait() hangs.
+                skipped = await _drain(proc, deadline)
+                if skipped is None:
+                    killed = True
+                    proc.kill()
+                else:
+                    lines.append("[skipped %d bytes: output line too long]" % skipped)
                 break
             if not raw:
                 break
@@ -1025,7 +1052,11 @@ async def run_ydl(args, timeout, on_line=None):
                     await on_line(line)
                 except Exception:  # noqa: BLE001
                     pass
-        await proc.wait()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=max(1.0, min(10.0, deadline - time.time() + 1.0)))
+        except asyncio.TimeoutError:  # the child will not exit on its own
+            killed = True
+            proc.kill()
     finally:
         if proc.returncode is None:
             proc.kill()
