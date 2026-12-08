@@ -796,11 +796,13 @@ def tiktok_resolve(url):
     return info, None
 
 
-def _download_to(url, path, state):
+def _download_to(url, path, state, stop=None):
     with open_url(url, timeout=60) as resp, open(path, "wb") as fh:
         total = int(resp.headers.get("Content-Length") or 0)
         state["total"] = total
         while True:
+            if stop is not None and stop():
+                raise dlseg.Stopped("cancelled")
             chunk = resp.read(256 * 1024)
             if not chunk:
                 break
@@ -824,7 +826,79 @@ async def _watch_progress(state, status):
             pass
 
 
-async def download_direct(url, path, status):
+# --------------------------------------------------------------------------
+# his own download history: what he asked for, how it went, and where it landed
+# --------------------------------------------------------------------------
+DL_HISTORY_KEEP = 200
+
+
+def _plain_url(u):
+    """The link without its query or fragment, so no token or secret lands in a file."""
+    try:
+        p = urllib.parse.urlsplit(u or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    if not p.netloc:
+        return (u or "")[:200]
+    return ("%s://%s%s" % (p.scheme or "https", p.netloc, p.path))[:200]
+
+
+def _history_path(uid):
+    return os.path.join(WORK, str(uid), "history.jsonl")
+
+
+def dl_history_add(uid, link, state, path="", size=0, note=""):
+    """One line per attempt, in his own folder. Never raises: a diary cannot fail a download."""
+    if not uid:
+        return
+    link = link or {}
+    row = {"t": int(time.time()), "state": str(state)[:12],
+           "title": (link.get("title") or "")[:90], "url": _plain_url(link.get("url")),
+           "site": (link.get("site") or "")[:20],
+           "file": os.path.basename(path or "")[:60], "size": int(size or 0),
+           "note": str(note or "")[:60]}
+    target = _history_path(uid)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if os.path.getsize(target) > 96 * 1024:
+            with open(target, encoding="utf-8") as fh:
+                keep = fh.readlines()[-DL_HISTORY_KEEP:]
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.writelines(keep)
+    except Exception as e:  # noqa: BLE001
+        log.warning("history write failed: %s", str(e)[:120])
+
+
+def dl_history_read(uid, limit=5):
+    """The last few attempts, newest last."""
+    out = []
+    try:
+        with open(_history_path(uid), encoding="utf-8") as fh:
+            for line in fh.readlines()[-max(1, int(limit)):]:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return out
+
+
+def _drop_partial(path):
+    """A cancelled download leaves nothing behind: no half file, no resume note."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    try:
+        dlseg.clear_journal(path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def download_direct(url, path, status, stop=None):
     """Stream a resolved media URL to disk, updating the message as it goes.
 
     With SEG_CONNS above 1 and a server that advertises byte ranges, the file is
@@ -844,8 +918,12 @@ async def download_direct(url, path, status):
             log.info("direct download in %d parts (%s): %s", plan.conns, plan.reason, url[:90])
             state["total"] = target.size
             ok = await asyncio.wait_for(
-                asyncio.to_thread(dlseg.download_parts, url, path, target, plan.conns, state),
+                asyncio.to_thread(dlseg.download_parts, url, path, target, plan.conns,
+                                  state, stop=stop),
                 timeout=DL_TIMEOUT)
+            if stop is not None and stop():
+                _drop_partial(path)
+                raise dlseg.Stopped("cancelled")
             if not ok:
                 log.warning("part download failed, one stream instead: %s", url[:90])
                 try:
@@ -859,8 +937,12 @@ async def download_direct(url, path, status):
             if have and dlseg.resume_usable(dlseg.read_journal(path), target, have):
                 log.info("resuming a partial download at %d bytes: %s", have, url[:90])
                 done = await asyncio.wait_for(
-                    asyncio.to_thread(dlseg.download_resume, url, path, target, state),
+                    asyncio.to_thread(dlseg.download_resume, url, path, target, state,
+                                      stop=stop),
                     timeout=DL_TIMEOUT)
+                if stop is not None and stop():
+                    _drop_partial(path)
+                    raise dlseg.Stopped("cancelled")
                 if not done:
                     log.warning("resume failed, starting the file again: %s", url[:90])
                     try:
@@ -870,8 +952,13 @@ async def download_direct(url, path, status):
                     state["got"] = 0
             if not os.path.exists(path) or os.path.getsize(path) == 0:
                 dlseg.write_journal(path, url, target)
-                await asyncio.wait_for(asyncio.to_thread(_download_to, url, path, state),
-                                       timeout=DL_TIMEOUT)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(_download_to, url, path, state, stop),
+                        timeout=DL_TIMEOUT)
+                except dlseg.Stopped:
+                    _drop_partial(path)
+                    raise
                 dlseg.clear_journal(path)
     except asyncio.TimeoutError:
         raise TimeoutError("download took too long")
@@ -1726,7 +1813,7 @@ async def do_playlist(update, ctx, want, jid=None):
         job_unmark(uid, jid)
 
 
-async def _grab(link, want, outdir, stamp, status):
+async def _grab(link, want, outdir, stamp, status, stop=None):
     """Produce one file: the video, or its mp3. Returns (path, arabic_error)."""
     site = link.get("site") or ""
     direct = link.get("direct")
@@ -1735,7 +1822,9 @@ async def _grab(link, want, outdir, stamp, status):
     if direct:
         path = os.path.join(outdir, "lnk_%s.mp4" % stamp)
         try:
-            await download_direct(direct, path, status)
+            await download_direct(direct, path, status, stop)
+        except dlseg.Stopped:
+            raise
         except Exception as e:  # noqa: BLE001
             log.warning("direct download failed %s :: %s", link.get("url"), str(e)[:300])
             return None, "التنزيل قطع. جرّب تاني."
@@ -2021,8 +2110,15 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
     dur = float(link.get("dur") or 0)
     title = (link.get("title") or "").strip()
     site = link.get("site") or ""
-    path, err = await _grab(link, want, outdir, stamp, status)
+    stop = lambda: bool(job.get("cancelled"))
+    try:
+        path, err = await _grab(link, want, outdir, stamp, status, stop)
+    except dlseg.Stopped:
+        dl_history_add(job.get("uid"), link, "cancelled")
+        await edit_status(status, "اتلغى ✖️ — مفيش حاجة اتحفظت.")
+        return
     if not path:
+        dl_history_add(job.get("uid"), link, "failed", note=(err or "")[:40])
         await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
         return
 
@@ -2039,7 +2135,12 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
                 "على السيرفر عشان أضغطه.\nبنزّل الصوت بدالها..." % (mb(size), hms(dur)),
             )
             stamp = int(time.time())
-            path, err = await _grab(link, "a", outdir, stamp, status)
+            try:
+                path, err = await _grab(link, "a", outdir, stamp, status, stop)
+            except dlseg.Stopped:
+                dl_history_add(job.get("uid"), link, "cancelled")
+                await edit_status(status, "اتلغى ✖️ — مفيش حاجة اتحفظت.")
+                return
             if not path:
                 await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
                 return
@@ -2065,6 +2166,7 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
             "نزّلته بس حجمه %s وأكبر من حد تيليجرام (50 ميجا) حتى بعد الضغط.\n"
             "اختار 🎵 صوت MP3 وأنا أبعتهالك." % mb(size),
         )
+        dl_history_add(job.get("uid"), link, "failed", path=path, size=size, note="big")
         return
 
     await edit_status(status, "بنرفع على تيليجرام... 📤")
@@ -2087,7 +2189,9 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
     except Exception as e:  # noqa: BLE001
         log.exception("upload failed")
         await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل. جرّب تاني.")
+        dl_history_add(job.get("uid"), link, "failed", path=path, size=size, note="upload")
         return
+    dl_history_add(job.get("uid"), link, "done", path=path, size=size)
     await edit_status(status, "خلص ✅")
 
 
@@ -5170,6 +5274,16 @@ def fm_home_text(uid):
         if mine:
             lines.append("• %s: %s ملف · %s" % (label, _ar(len(mine)),
                                                 _human(sum(r["size"] for r in mine))))
+    hist = dl_history_read(uid, 5)
+    if hist:
+        lines.append("")
+        lines.append("آخر التنزيلات:")
+        for row in reversed(hist):
+            mark = {"done": "✅", "failed": "⚠️", "cancelled": "✖️"}.get(row.get("state"), "•")
+            what = row.get("title") or row.get("site") or row.get("url") or "لينك"
+            lines.append("%s %s · %s" % (
+                mark, _cut(what, 42),
+                time.strftime("%d/%m %H:%M", time.localtime(row.get("t") or 0))))
     info = storage_info()
     if info.get("free"):
         lines.append("")

@@ -1,35 +1,37 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-09 00:09.
+اتولّد من `python3 tests.py --online` في 2026-12-09 00:15.
 
-## شغال (86)
+## شغال (89)
 
 | الأداة | الدليل |
 | --- | --- |
 | boot: cold start builds and registers | 14 handler(s) registered, every callback resolves (0.0s) |
-| backup: makes and restores | 15 files zipped, 15 restored, cookies excluded (0.1s) |
+| backup: makes and restores | 15 files zipped, 15 restored, cookies excluded (0.0s) |
 | link: each failure has its own code | 18 failure kinds, 14 codes, one sentence each (0.0s) |
 | link: the details block keeps no secret | code + host + build kept, query and cookies stripped, button wired (0.0s) |
 | download: probe and plan | probe + plan: every path decided, parts tile the file exactly (0.0s) |
 | download: parts land byte for byte | 3 parts byte-identical, a 200 and a short read both refused (0.0s) |
 | download: resume only its own partial | resume only on a matching validator, and only from a 206 (0.0s) |
-| jobs: quality button binding | lnk:149359:q720, legacy kept (0.0s) |
+| jobs: quality button binding | lnk:843224:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
+| jobs: cancel stops the copy | stream, parts and resume all stop; the partial and its note are gone (0.0s) |
+| jobs: download history | 3 attempts newest last, query stripped, survives the sweep, shows on t (0.0s) |
 | jobs: old folders swept by age | 1 old folder swept (2048 bytes); live, fresh, odd and archive kept (0.0s) |
-| ops: log + stats | 27 kinds, 400 rows logged (0.4s) |
+| ops: log + stats | 27 kinds, 400 rows logged (0.3s) |
 | storage: route stated | 💾 التخزين: مساحة مؤقتة (/tmp/botwork) — ممكن يتمسح مع أي ريستارت (0.0s) |
 | storage: backup roundtrip | 15 files zipped, 15 restored, cookies excluded (0.0s) |
 | storage: backup refuses traversal | ../ refused (0.0s) |
 | tools: sheet ops | 19/19 sheet tools (0.2s) |
 | tools: media ops | 9/9 media tools (0.5s) |
 | tools: image ops | collage 33468 B, compress 13813 B (0.0s) |
-| tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.2s) |
-| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.6s) |
+| tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.1s) |
+| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.4s) |
 | tools: tts | 25776 B, 4.3s arabic speech (0.7s) |
 | tools: translate | 'صباح الخير يا صديقي' (0.1s) |
 | tools: ai text | 2 + 2 = 4. (0.3s) |
-| tools: ai image | (768, 768), 48237 B (0.8s) |
+| tools: ai image | (1024, 1024), 95041 B (20.9s) |
 | menu suite (selftest) | OK (0.5s) |
 | sheets: create + list | 1 workbook(s) (0.0s) |
 | sheets: save + reopen | 3 data rows back from disk (0.0s) |
@@ -60,7 +62,7 @@
 | guard: download lane | download lane refused before writing (0.0s) |
 | guard: redirect hop | redirect to 169.254.169.254 refused (0.5s) |
 | guard: response size cap | 3145728 bytes, capped at 3145728 (0.5s) |
-| guard: normal page fetch | bbc arabic: 591607 chars (0.1s) |
+| guard: normal page fetch | bbc arabic: 594167 chars (0.1s) |
 | files: one list of what he keeps | 6 files, kinds ['archive', 'dl', 'sheet'] (0.0s) |
 | files: rename + delete | renamed, refused empty + duplicate, deleted once (0.1s) |
 | files: delete a sheet | sheet folder removed (0.0s) |
@@ -73,25 +75,26 @@
 | sites: registry files valid | 19 sites, 11 host cases (0.0s) |
 | sites: bad file skipped | five bad files refused, a good one accepted (0.0s) |
 | sites: lanes + flags honoured | archive: ytdlp only; site flags reach yt-dlp (0.0s) |
-| sites: new site through registry | أرشيف الإنترنت via ytdlp (lanes tried: ['محفوظ']) (0.7s) |
+| sites: new site through registry | أرشيف الإنترنت via ytdlp (lanes tried: ['yt-dlp']) (0.8s) |
 | deen: section fully removed | routes, buttons and the classifier kind are gone; offers still classif (0.0s) |
 | sites: samples match the registry | 13 samples, all in the registry (0.0s) |
-| sites: samples still resolve | 12 samples resolved, cookies-only ones skipped (36.1s) |
+| sites: samples still resolve | 12 samples resolved, cookies-only ones skipped (32.4s) |
+| sites: one real download | one real file downloaded: mp4, 0.61 MB (2.0s) |
 | cache: one entry per link | one entry per link, old host rows dropped (0.0s) |
 | cache: ttl, cap, clear | ttl drops old rows, cap keeps 200, clear empties it (0.1s) |
 | cache: shown and clearable | stats line + a confirm-guarded clear button (0.0s) |
-| resources: numbers in stats | ram 176 MB of 256, bot folder 17 MB (0.0s) |
+| resources: numbers in stats | ram 178 MB of 256, bot folder 17 MB (0.0s) |
 | resources: warn once | one per crossing, re-armed after it drops (0.0s) |
 | resources: message + next step | one message, with the files screen as the next step (0.0s) |
 | helpers: one parser, one escaper | one _num, one _esc, sheet stats clean (0.0s) |
 | media: file named after the video | title kept, separators stripped, empty and dots fall back (0.0s) |
 | ops: one home for the log | one writer, same objects (0.0s) |
 | playlist: cap + bounded probe | default 5, cycles (3, 5, 10, 20), probe bounded at 25 (0.0s) |
-| playlist: real set resolves | 11 items via pattern, count 11 (22.9s) |
+| playlist: real set resolves | 11 items via pattern, count 11 (22.1s) |
 | http: one way out | no raw urlopen, guard applies, reads capped (0.5s) |
-| lane: yt-dlp | title: Video by instagram (2.4s) |
+| lane: yt-dlp | title: Video by instagram (1.4s) |
 | lane: page | 1 route(s) (0.3s) |
-| lane: gallery-dl | 10 image(s) in 1.0s (1.0s) |
+| lane: gallery-dl | 10 image(s) in 0.9s (0.9s) |
 
 ## مش متجرب (8)
 

@@ -876,6 +876,37 @@ def t_samples_resolve_online():
     return "%d samples resolved, cookies-only ones skipped" % checked
 
 
+def t_real_download_online():
+    """One real file end to end: resolve it, fetch the bytes, land them on disk.
+
+    The sample checks prove a link still resolves; this proves the download path
+    behind it works against a real server, which is the thing local tests cannot.
+    """
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    import sites as S
+
+    row = next((r for r in S.SAMPLES if r.get("site") == "capcut"), None)
+    assert row, "the capcut sample is missing from the registry samples"
+    outdir = os.path.join(B.WORK, "tests", "real")
+    shutil.rmtree(outdir, ignore_errors=True)
+    os.makedirs(outdir)
+
+    async def go():
+        info, _how, _t, _r = await asyncio.wait_for(
+            B.resolve_media(row["url"], row["name"], None), 60)
+        assert (info or {}).get("url"), "nothing resolved for %s" % row["site"]
+        return await asyncio.wait_for(
+            B._grab(info, "v", outdir, int(time.time() * 1000), B._Quiet()), 150)
+
+    path, err = asyncio.run(go())
+    assert path and os.path.exists(path), "the download made no file: %s" % (err or "")[:80]
+    size = os.path.getsize(path)
+    assert size > 50000, "the file is too small to be the real video: %d bytes" % size
+    shutil.rmtree(outdir, ignore_errors=True)
+    return "one real file downloaded: %s, %.2f MB" % (path.rsplit(".", 1)[-1], size / 1e6)
+
+
 def t_cache_keyed_by_url():
     """Two links on the same site never share a cached result, and old host rows are dropped."""
     orig = B.LINK_MEMO
@@ -1970,6 +2001,139 @@ def t_old_job_dirs_swept():
     return "1 old folder swept (%d bytes); live, fresh, odd and archive kept" % freed
 
 
+def t_cancel_stops_the_copy():
+    """Cancelling a direct download stops the bytes in flight, not just the task."""
+    import dlseg as D
+
+    root = os.path.join(B.WORK, "tests", "cancel")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    size = 8 * 1024 * 1024
+    blob = b"x" * (64 * 1024)
+
+    class Resp:
+        status = 206
+
+        def __init__(self, want):
+            self.left = want
+
+        def read(self, n):
+            n = min(n, self.left)
+            if n <= 0:
+                return b""
+            self.left -= n
+            return blob[:n]
+
+        def close(self):
+            pass
+
+    def fetch(url, headers, method, timeout, limit=None):
+        a, b = headers["Range"].split("=")[1].split("-")
+        start = int(a)
+        end = int(b) if b else size - 1
+        return Resp(end - start + 1)
+
+    # one stream: the copy loop must notice the flag between chunks
+    class One:
+        headers = {"Content-Length": str(size)}
+
+        def __init__(self):
+            self.left = size
+
+        def read(self, n):
+            n = min(n, self.left)
+            if n <= 0:
+                return b""
+            self.left -= n
+            return blob[:n]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    out = os.path.join(root, "one.bin")
+    real_open = B.open_url
+    B.open_url = lambda url, timeout=60: One()
+    state = {"got": 0, "total": 0}
+    try:
+        B._download_to("http://example.com/f.bin", out, state,
+                       lambda: state["got"] > 512 * 1024)
+    except D.Stopped:
+        pass
+    except Exception as e:  # noqa: BLE001
+        raise AssertionError("the copy raised %s instead of stopping" % type(e).__name__)
+    else:
+        raise AssertionError("the copy ran to the end after a cancel")
+    finally:
+        B.open_url = real_open
+    assert 0 < state["got"] < size, "copied %d of %d bytes" % (state["got"], size)
+
+    # parts: same flag, reported as a failure rather than a finished file
+    tgt = D.Target("http://example.com/f.bin", size, True)
+    part_out = os.path.join(root, "parts.bin")
+    pstate = {"got": 0, "total": 0}
+    ok = D.download_parts(tgt.url, part_out, tgt, 2, pstate, fetch=fetch,
+                          stop=lambda: pstate["got"] > 512 * 1024)
+    assert not ok, "a cancelled part download reported success"
+    assert pstate["got"] < size, "the parts copied the whole file after a cancel"
+
+    # resume: the same flag, and it raises so the caller does not start over
+    res_out = os.path.join(root, "resume.bin")
+    with open(res_out, "wb") as fh:
+        fh.write(b"x" * (size // 2))
+    D.write_journal(res_out, tgt.url, tgt)
+    rstate = {"got": size // 2, "total": size}
+    try:
+        D.download_resume(tgt.url, res_out, tgt, rstate, fetch=fetch,
+                          stop=lambda: True)
+    except D.Stopped:
+        pass
+    else:
+        raise AssertionError("a cancelled resume did not raise")
+
+    # and the helper that cleans up after it takes both the file and the note
+    B._drop_partial(res_out)
+    assert not os.path.exists(res_out), "the partial file survived the cancel"
+    assert not os.path.exists(D.journal_path(res_out)), "the resume note survived"
+    shutil.rmtree(root, ignore_errors=True)
+    return "stream, parts and resume all stop; the partial and its note are gone"
+
+
+def t_download_history():
+    """Every attempt lands in his own history, without the link's secrets."""
+    uid = 900001
+    scratch = os.path.join(B.WORK, "tests", "hist")
+    shutil.rmtree(scratch, ignore_errors=True)
+    os.makedirs(scratch)
+    real = B.WORK
+    B.WORK = scratch
+    try:
+        link = {"url": "https://www.youtube.com/watch?v=abc&token=SECRET123",
+                "title": "فيديو تجريبي", "site": "youtube"}
+        B.dl_history_add(uid, link, "failed", note="timeout")
+        B.dl_history_add(uid, dict(link, title="تاني"), "done", path="/x/y.mp4", size=1234)
+        B.dl_history_add(uid, dict(link, title="تالت"), "cancelled")
+        rows = B.dl_history_read(uid, 5)
+        assert len(rows) == 3, "history kept %d rows" % len(rows)
+        assert [r["state"] for r in rows] == ["failed", "done", "cancelled"], rows
+        assert rows[1]["size"] == 1234 and rows[1]["file"] == "y.mp4", rows[1]
+        with open(B._history_path(uid), encoding="utf-8") as fh:
+            raw = fh.read()
+        assert "SECRET123" not in raw and "token=" not in raw, \
+            "the link's query string leaked into the history"
+        assert "youtube.com/watch" in rows[0]["url"], "the plain link was lost: %r" % rows[0]["url"]
+        _removed, _freed = B.sweep_old_jobs(keep_hours=1, now=time.time() + 90 * 86400)
+        assert os.path.exists(B._history_path(uid)), "the age sweep ate his history"
+        screen = B.fm_home_text(uid)
+        assert "آخر التنزيلات" in screen, "the files screen does not show the history"
+    finally:
+        B.WORK = real
+        shutil.rmtree(scratch, ignore_errors=True)
+    return "3 attempts newest last, query stripped, survives the sweep, shows on the files screen"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -1994,6 +2158,8 @@ def main():
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)
+    check("jobs: cancel stops the copy", t_cancel_stops_the_copy)
+    check("jobs: download history", t_download_history)
     check("jobs: old folders swept by age", t_old_job_dirs_swept)
     check("ops: log + stats", t_ops_log)
     check("storage: route stated", t_storage_route)
@@ -2055,6 +2221,7 @@ def main():
     check("deen: section fully removed", t_deen_removed)
     check("sites: samples match the registry", t_samples_in_registry)
     check("sites: samples still resolve", t_samples_resolve_online)
+    check("sites: one real download", t_real_download_online)
     check("cache: one entry per link", t_cache_keyed_by_url)
     check("cache: ttl, cap, clear", t_cache_ttl_and_cap)
     check("cache: shown and clearable", t_cache_visible_and_clearable)

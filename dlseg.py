@@ -16,6 +16,10 @@ import urllib.parse
 # One stream is the default: the split is only turned on after it is measured
 # on the live host.
 SEG_CONNS = max(1, min(4, int(os.environ.get("SEG_CONNS", "1") or 1)))
+
+
+class Stopped(Exception):
+    """The caller asked the download to stop. The partial file is thrown away, not kept."""
 SEG_MIN_BYTES = 4 * 1024 * 1024      # below this, parts cost more than they save
 SEG_MAX_BYTES = 49 * 1024 * 1024     # Telegram will not take a bigger file anyway
 
@@ -187,7 +191,8 @@ def file_name_for(url):
     return name or "download"
 
 
-def download_parts(url, path, target, conns, state=None, fetch=None, chunk=64 * 1024):
+def download_parts(url, path, target, conns, state=None, fetch=None, chunk=64 * 1024,
+                   stop=None):
     """Fetch the file in parts into one preallocated file.
 
     Returns True only when every part reported 206 and the file is exactly the
@@ -211,6 +216,9 @@ def download_parts(url, path, target, conns, state=None, fetch=None, chunk=64 * 
     def worker(start, end):
         want = end - start + 1
         got = 0
+        if stop is not None and stop():
+            problems.append("cancelled")
+            return
         try:
             resp = fetch(url, {"Range": "bytes=%d-%d" % (start, end)}, "GET", 60,
                          limit=want + 1)
@@ -225,6 +233,9 @@ def download_parts(url, path, target, conns, state=None, fetch=None, chunk=64 * 
             with open(path, "r+b") as fh:
                 fh.seek(start)
                 while got < want:
+                    if stop is not None and stop():
+                        problems.append("cancelled")
+                        return
                     data = resp.read(min(chunk, want - got))
                     if not data:
                         break
@@ -298,7 +309,7 @@ def resume_usable(journal, target, have):
     return str(journal.get("validator") or "") == target.validator
 
 
-def download_resume(url, path, target, state=None, fetch=None, chunk=64 * 1024):
+def download_resume(url, path, target, state=None, fetch=None, chunk=64 * 1024, stop=None):
     """Continue a partial file from where it stopped. True only when it is complete."""
     fetch = fetch or net_fetch
     state = state if state is not None else {"got": 0, "total": target.size}
@@ -320,11 +331,15 @@ def download_resume(url, path, target, state=None, fetch=None, chunk=64 * 1024):
             return False
         with open(path, "ab") as fh:
             while True:
+                if stop is not None and stop():
+                    raise Stopped("cancelled")
                 data = resp.read(chunk)
                 if not data:
                     break
                 fh.write(data)
                 state["got"] = state.get("got", 0) + len(data)
+    except Stopped:
+        raise
     except Exception:  # noqa: BLE001
         return False
     finally:
