@@ -3,11 +3,16 @@
 Moved out of bot.py without changes. Pure functions over openpyxl sheets; the
 editing engine and the Arabic screens stay in bot.py.
 """
+import logging
 import re
+import time
 
 from openpyxl.utils import column_index_from_string
 
 from fmt import num as _num, fmt_num as _fmt_num
+from oplog import ops_log
+
+log = logging.getLogger("bot")
 
 _REF_RE = re.compile(r"\$?([A-Z]{1,3})\$?(\d{1,6})")
 
@@ -314,3 +319,478 @@ def sheet_stats(path, max_rows=250, max_cols=12):
                                 "، ".join("%s=%s" % (k, _fmt_num(v))
                                           for k, v in sorted(groups.items(), key=lambda x: -x[1]))))
     return "\n".join(lines)
+
+
+XL_NUM_FMT = "#,##0.##"
+
+
+def _col_letter(i):
+    from openpyxl.utils import get_column_letter
+
+    return get_column_letter(i)
+
+
+def xl_apply(path, ops, out_path):
+    """Apply a list of ops to a copy of the workbook. Returns (path, notes)."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    notes = []
+    for op in _normalize_ops(ops):
+        kind = str(op.get("op") or "").lower()
+        ws = _default_sheet(wb)
+        if op.get("sheet") and op["sheet"] in wb.sheetnames:
+            ws = wb[op["sheet"]]
+
+        if kind in ("add_column", "add_col", "calc"):
+            name = str(op.get("name") or op.get("column") or "عمود جديد").strip()
+            col = ws.max_column + 1
+            ws.cell(row=1, column=col, value=name)
+            expr = op.get("formula") or op.get("expr") or ""
+            fixed = op.get("value")
+            for r in range(2, ws.max_row + 1):
+                if all(ws.cell(row=r, column=c2).value in (None, "")
+                       for c2 in range(1, col)):
+                    continue
+                if expr:
+                    ws.cell(row=r, column=col, value=_formula_for(ws, expr, r))
+                elif fixed is not None:
+                    ws.cell(row=r, column=col, value=fixed)
+            notes.append("ضفت عمود «%s» في %s" % (name, ws.title))
+
+        elif kind in ("rename_column", "rename_col"):
+            old = op.get("old") or op.get("from")
+            new = str(op.get("new") or op.get("to") or "").strip()
+            c = _find_col(ws, str(old or ""))
+            if not c or not new:
+                notes.append("مش لاقي العمود «%s»" % old)
+                continue
+            ws.cell(row=1, column=c, value=new)
+            notes.append("غيّرت اسم «%s» لـ «%s»" % (old, new))
+
+        elif kind in ("delete_column", "delete_col", "drop_col"):
+            c = _find_col(ws, str(op.get("column") or op.get("name") or ""))
+            if not c:
+                notes.append("مش لاقي العمود اللي عايز تمسحه")
+                continue
+            ws.delete_cols(c)
+            notes.append("مسحت العمود «%s»" % (op.get("column") or op.get("name")))
+
+        elif kind == "sort":
+            c = _find_col(ws, str(op.get("by") or op.get("column") or ""))
+            if not c:
+                notes.append("مش لاقي عمود الترتيب")
+                continue
+            desc = bool(op.get("desc"))
+            body = [(r, [ws.cell(row=r, column=c2).value
+                         for c2 in range(1, ws.max_column + 1)])
+                    for r in range(2, ws.max_row + 1)]
+            filled, blanks = [], []
+            for item in body:
+                if _cell_num(ws, item[0], c) is None and item[1][c - 1] in (None, ""):
+                    blanks.append(item)
+                else:
+                    filled.append(item)
+
+            def sort_key(item, c=c):
+                num = _cell_num(ws, item[0], c)
+                if num is not None:
+                    return (0, 0, num, "")
+                return (1, 0, 0.0, str(item[1][c - 1] or ""))
+
+            filled.sort(key=sort_key, reverse=desc)
+            ordered = filled + blanks
+            for i, (orig, row) in enumerate(ordered, start=2):
+                delta = i - orig
+                for j, v in enumerate(row, start=1):
+                    _set(ws, i, j, _shift_formula(v, delta))
+            notes.append("رتبت حسب «%s» (%s)" % (op.get("by") or op.get("column"),
+                                                 "تنازلي" if desc else "تصاعدي"))
+
+        elif kind in ("filter", "filter_rows"):
+            c = _find_col(ws, str(op.get("column") or ""))
+            if not c:
+                notes.append("مش لاقي عمود الفلترة")
+                continue
+            want = op.get("eq", op.get("value"))
+            contains = op.get("contains")
+            gt, lt = op.get("gt"), op.get("lt")
+            keep = [list(ws.iter_rows(min_row=1, max_row=1, values_only=True))[0]]
+            dropped = 0
+            for r in ws.iter_rows(min_row=2, values_only=True):
+                cell = r[c - 1]
+                ok = True
+                if contains is not None:
+                    ok = str(contains) in str(cell or "")
+                elif gt is not None or lt is not None:
+                    num = _num(cell)
+                    ok = num is not None
+                    if ok and gt is not None:
+                        ok = num > _num(gt)
+                    if ok and lt is not None:
+                        ok = num < _num(lt)
+                elif want is not None:
+                    ok = str(cell or "").strip() == str(want).strip()
+                if op.get("invert"):
+                    ok = not ok
+                if ok:
+                    keep.append(list(r))
+                else:
+                    dropped += 1
+            for r in range(ws.max_row, 1, -1):
+                ws.delete_rows(r)
+            for i, row in enumerate(keep, start=1):
+                for j, v in enumerate(row, start=1):
+                    _set(ws, i, j, v)
+            notes.append("فلترت «%s» — سبت %d صف وشلت %d" % (op.get("column"), len(keep) - 1, dropped))
+
+        elif kind in ("sum", "avg", "count", "aggregate"):
+            c = _find_col(ws, str(op.get("column") or ""))
+            if not c:
+                notes.append("مش لاقي العمود اللي أحسبه")
+                continue
+            func = str(op.get("func") or kind).lower()
+            vals = [_cell_num(ws, r, c) for r in range(2, ws.max_row + 1)]
+            vals = [v for v in vals if v is not None]
+            total = sum(vals) if func in ("sum", "total") else (sum(vals) / len(vals) if vals and func == "avg" else len(vals))
+            r = ws.max_row + 2
+            label = {"sum": "المجموع", "total": "المجموع", "avg": "المتوسط", "count": "العدد"}.get(func, func)
+            ws.cell(row=r, column=max(1, c - 1), value="%s %s" % (label, op.get("column")))
+            ws.cell(row=r, column=c, value=round(total, 4) if isinstance(total, float) else total)
+            notes.append("%s «%s» = %s" % (label, op.get("column"), round(total, 2) if isinstance(total, float) else total))
+
+        elif kind in ("reverse", "reverse_rows"):
+            body = [(r, [ws.cell(row=r, column=c2).value
+                         for c2 in range(1, ws.max_column + 1)])
+                    for r in range(2, ws.max_row + 1)]
+            body.reverse()
+            for i, (orig, row) in enumerate(body, start=2):
+                delta = i - orig
+                for j, v in enumerate(row, start=1):
+                    _set(ws, i, j, _shift_formula(v, delta))
+            notes.append("عكست ترتيب الصفوف")
+
+        elif kind in ("drop_empty", "clean"):
+            removed = 0
+            for r in range(ws.max_row, 1, -1):
+                empty = True
+                for c2 in range(1, ws.max_column + 1):
+                    v = ws.cell(row=r, column=c2).value
+                    if v in (None, ""):
+                        continue
+                    if isinstance(v, str) and v.startswith("=") and _cell_num(ws, r, c2) is None:
+                        continue
+                    empty = False
+                    break
+                if empty:
+                    ws.delete_rows(r)
+                    removed += 1
+            notes.append("شلت %d صف فاضي" % removed)
+
+        elif kind in ("merge_sheets", "merge"):
+            target = ws
+            for other in wb.worksheets:
+                if other.title == target.title:
+                    continue
+                for r in other.iter_rows(min_row=2, values_only=True):
+                    if all(v in (None, "") for v in r):
+                        continue
+                    target.append(list(r))
+            for other in list(wb.worksheets):
+                if other.title != target.title:
+                    wb.remove(other)
+            notes.append("دمجت الشيتات في «%s»" % target.title)
+
+        elif kind in ("rename_sheet", "sheet_name"):
+            new = str(op.get("new") or op.get("name") or "").strip()
+            if new:
+                ws.title = new[:31]
+                notes.append("غيّرت اسم الشيت لـ «%s»" % ws.title)
+
+        elif kind == "chart":
+            ctype = str(op.get("type") or "bar").lower()
+            ctype = {"أعمدة": "bar", "خط": "line", "دائري": "pie", "pie": "pie",
+                     "line": "line", "bar": "bar"}.get(ctype, ctype)
+            vcol = _find_col(ws, str(op.get("values") or op.get("value") or "")) or (
+                _numeric_cols(ws) or [ws.max_column])[0]
+            ccol = _find_col(ws, str(op.get("category") or op.get("by") or "")) or (
+                _text_cols(ws) or [1])[0]
+            if _add_chart(ws, ctype, ccol, vcol, op.get("title") or "رسم بياني"):
+                notes.append("عملت رسم %s لعمود «%s»" % (
+                    {"bar": "أعمدة", "line": "خط", "pie": "دائري"}.get(ctype, ctype),
+                    ws.cell(row=1, column=vcol).value or vcol))
+            else:
+                notes.append("الشيت فاضي، مفيش بيانات أرسمها")
+
+        elif kind == "dashboard":
+            vcol = _find_col(ws, str(op.get("values") or "")) if op.get("values") else None
+            ccol = _find_col(ws, str(op.get("category") or "")) if op.get("category") else None
+            sh = _dashboard(wb, ws, vcol, ccol,
+                            _find_col(ws, str(op.get("top") or "")) if op.get("top") else None)
+            notes.append("عملت لوحة «%s» فيها أرقام ورسمين" % sh.title)
+
+        elif kind in ("format", "formatting"):
+            _format_sheet(ws, header=op.get("header", True), freeze=op.get("freeze", True),
+                          widths=op.get("widths", True), numfmt=op.get("numfmt", True),
+                          table=bool(op.get("table")))
+            notes.append("نسقت الشيت (هيدر بولد، عرض أعمدة، تثبيت الهيدر)")
+
+        elif kind in ("conditional", "highlight"):
+            col = _find_col(ws, str(op.get("column") or ""))
+            if not col:
+                notes.append("مش لاقي العمود اللي ألوّنه")
+                continue
+            rng = _conditional(ws, col, op.get("below"), op.get("above"), bool(op.get("below_avg")))
+            notes.append("لوّنت الخلايا في «%s» (%s)" % (op.get("column"), rng))
+
+        elif kind in ("summary", "sumif"):
+            kcol = _find_col(ws, str(op.get("key") or op.get("group") or op.get("column") or ""))
+            vcol = _find_col(ws, str(op.get("values") or op.get("value") or ""))
+            if not kcol:
+                notes.append("مش لاقي عمود التجميع")
+                continue
+            if not vcol:
+                nums = _numeric_cols(ws)
+                vcol = nums[0] if nums else kcol
+            sh = _summary_block(wb, ws, kcol, vcol, str(op.get("func") or "sum"))
+            notes.append("عملت شيت «%s» بمعادلات SUMIF" % sh.title)
+
+        elif kind == "macro":
+            notes.append("ماكرو VBA جاهز كملف .bas")
+
+        elif kind == "to_csv":
+            pass  # handled by the caller
+
+        else:
+            notes.append("عملية مش معروفة: %s" % kind)
+
+    wb.save(out_path)
+    try:
+        done = sorted({str(o.get("op") or "op") for o in (ops or []) if isinstance(o, dict)})
+        if done:
+            ops_log("sheet:%s" % ",".join(done)[:36], True, 0, "ops")
+    except Exception:  # noqa: BLE001
+        pass
+    return out_path, notes
+
+
+def _add_chart(ws, kind, cat_col, val_col, title, anchor="H2", target=None):
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+
+    last = ws.max_row
+    if last < 2:
+        return None
+    data = Reference(ws, min_col=val_col, min_row=1, max_row=last)
+    cats = Reference(ws, min_col=cat_col, min_row=2, max_row=last)
+    cls = {"bar": BarChart, "line": LineChart, "pie": PieChart}.get(kind, BarChart)
+    chart = cls()
+    chart.title = title or "رسم"
+    chart.add_data(data, titles_from_data=True)
+    chart.set_categories(cats)
+    chart.height = 8
+    chart.width = 16
+    (target or ws).add_chart(chart, anchor)
+    return chart
+
+
+def _conditional(ws, col, below=None, above=None, below_avg=False):
+    from openpyxl.formatting.rule import CellIsRule, FormulaRule
+    from openpyxl.styles import PatternFill
+    from openpyxl.utils import get_column_letter
+
+    letter = get_column_letter(col)
+    rng = "%s2:%s%d" % (letter, letter, ws.max_row)
+    red = PatternFill("solid", start_color="FFC7CE", end_color="FFC7CE")
+    green = PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE")
+    yellow = PatternFill("solid", start_color="FFEB9C", end_color="FFEB9C")
+    if below is not None:
+        ws.conditional_formatting.add(rng, CellIsRule(operator="lessThan", formula=[str(below)], fill=red))
+    if above is not None:
+        ws.conditional_formatting.add(rng, CellIsRule(operator="greaterThan", formula=[str(above)], fill=green))
+    if below_avg:
+        ws.conditional_formatting.add(
+            rng, FormulaRule(formula=["$%s2<AVERAGE($%s$2:$%s$%d)" % (letter, letter, letter, ws.max_row)],
+                             fill=yellow))
+    return rng
+
+
+def _dashboard(wb, ws, value_col=None, cat_col=None, top_col=None):
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    name = "لوحة"
+    n = 2
+    while name in wb.sheetnames:
+        name = "لوحة %d" % n
+        n += 1
+    sh = wb.create_sheet(name, 0)
+    sh.merge_cells("B2:H2")
+    title = sh["B2"]
+    title.value = "لوحة %s" % ws.title
+    title.font = Font(bold=True, size=20, color="FFFFFF")
+    title.fill = PatternFill("solid", start_color="1F4E79")
+    title.alignment = Alignment(horizontal="center", vertical="center")
+    sh.row_dimensions[2].height = 34
+
+    nums = _numeric_cols(ws)
+    texts = _text_cols(ws)
+    value_col = value_col or (nums[0] if nums else None)
+    cat_col = cat_col or (texts[0] if texts else 1)
+    top_col = top_col or value_col
+
+    sh["B4"] = "الصفوف"
+    sh["C4"] = ws.max_row - 1
+    row = 5
+    for c in nums[:3]:
+        name = ws.cell(row=1, column=c).value or "عمود"
+        sh.cell(row=row, column=2, value="مجموع %s" % name)
+        sh.cell(row=row, column=3, value="=SUM('%s'!%s2:%s%d)" % (
+            ws.title, _col_letter(c), _col_letter(c), ws.max_row))
+        sh.cell(row=row + 1, column=2, value="متوسط %s" % name)
+        sh.cell(row=row + 1, column=3, value="=AVERAGE('%s'!%s2:%s%d)" % (
+            ws.title, _col_letter(c), _col_letter(c), ws.max_row))
+        row += 2
+    for r in range(4, row):
+        sh.cell(row=r, column=2).font = Font(bold=True)
+        sh.cell(row=r, column=3).number_format = XL_NUM_FMT
+
+    if value_col and ws.max_row > 1:
+        label = ws.cell(row=1, column=value_col).value or ""
+        _add_chart(ws, "bar", cat_col, value_col, "مقارنة %s" % label, anchor="H4", target=sh)
+        _add_chart(ws, "pie", cat_col, value_col, "توزيع %s" % label, anchor="H24", target=sh)
+
+    if top_col and ws.max_row > 2:
+        pairs = []
+        for r in range(2, ws.max_row + 1):
+            v = _cell_num(ws, r, top_col)
+            if v is not None:
+                pairs.append((v, [ws.cell(row=r, column=c).value for c in range(1, min(4, ws.max_column) + 1)]))
+        pairs.sort(reverse=True)
+        sh.cell(row=row + 2, column=2, value="أكبر 5 صفوف").font = Font(bold=True)
+        for i, (_, vals) in enumerate(pairs[:5], start=row + 3):
+            for j, v in enumerate(vals, start=2):
+                sh.cell(row=i, column=j, value=v)
+
+    for col, width in (("B", 22), ("C", 14), ("D", 12), ("E", 14)):
+        sh.column_dimensions[col].width = width
+    sh.sheet_view.showGridLines = False
+    return sh
+
+
+def _default_sheet(wb):
+    """The data sheet: skip the sheets we generated ourselves."""
+    for ws in wb.worksheets:
+        if not ws.title.startswith("لوحة") and not ws.title.startswith("ملخص"):
+            return ws
+    return wb.worksheets[0]
+
+
+def _format_sheet(ws, header=True, freeze=True, widths=True, numfmt=True, table=False):
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    if header and ws.max_row >= 1:
+        fill = PatternFill("solid", start_color="1F4E79")
+        for c in range(1, ws.max_column + 1):
+            cell = ws.cell(row=1, column=c)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    if freeze:
+        ws.freeze_panes = "A2"
+    if widths:
+        for c in range(1, ws.max_column + 1):
+            longest = 8
+            for r in range(1, min(ws.max_row, 200) + 1):
+                v = ws.cell(row=r, column=c).value
+                if v is not None:
+                    longest = max(longest, min(40, len(str(v)) + 2))
+            ws.column_dimensions[get_column_letter(c)].width = longest
+    if numfmt:
+        for c in _numeric_cols(ws):
+            for r in range(2, ws.max_row + 1):
+                ws.cell(row=r, column=c).number_format = XL_NUM_FMT
+    if table and ws.max_row > 1:
+        from openpyxl.worksheet.table import Table, TableStyleInfo
+
+        ref = "A1:%s%d" % (get_column_letter(ws.max_column), ws.max_row)
+        try:
+            t = Table(displayName="Tbl%d" % int(time.time() % 100000), ref=ref)
+            t.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+            ws.add_table(t)
+        except Exception as e:  # noqa: BLE001
+            log.warning("table style skipped: %s", e)
+
+
+def _formula_for(ws, expr, row):
+    """=الكمية * السعر  ->  =B2*C2, using the header row to find each column."""
+    expr = expr.strip().lstrip("=").strip()
+    pairs = []
+    for c in range(1, ws.max_column + 1):
+        h = ws.cell(row=1, column=c).value
+        if h is None:
+            continue
+        hs = str(h).strip()
+        if hs and hs in expr:
+            pairs.append((hs, _col_letter(c) + str(row)))
+    for hs, ref in sorted(pairs, key=lambda p: -len(p[0])):
+        expr = expr.replace(hs, ref)
+    return "=" + expr
+
+
+def _set(ws, row, col, value):
+    ws.cell(row=row, column=col).value = value
+
+
+def _shift_formula(text, delta):
+    if not isinstance(text, str) or not text.startswith("=") or not delta:
+        return text
+
+    def bump(m):
+        return m.group(1) + str(int(m.group(2)) + delta)
+
+    return _REF_RE.sub(bump, text)
+
+
+def _summary_block(wb, ws, key_col, val_col, func="sum"):
+    from openpyxl.utils import get_column_letter
+
+    name = "ملخص"
+    n = 2
+    while name in wb.sheetnames:
+        name = "ملخص %d" % n
+        n += 1
+    out = wb.create_sheet(name)
+    kh = ws.cell(row=1, column=key_col).value or "المفتاح"
+    vh = ws.cell(row=1, column=val_col).value or "القيمة"
+    out.append(["%s" % kh, "%s %s" % ("مجموع" if func == "sum" else "عدد", vh)])
+    seen = []
+    for r in range(2, ws.max_row + 1):
+        k = ws.cell(row=r, column=key_col).value
+        if k in (None, "") or k in seen:
+            continue
+        seen.append(k)
+    kref = "$%s$2:$%s$%d" % (get_column_letter(key_col), get_column_letter(key_col), ws.max_row)
+    vref = "$%s$2:$%s$%d" % (get_column_letter(val_col), get_column_letter(val_col), ws.max_row)
+    for i, k in enumerate(seen, start=2):
+        out.cell(row=i, column=1, value=k)
+        if func == "sum":
+            out.cell(row=i, column=2, value="=SUMIF(%s,A%d,%s)" % (kref, i, vref))
+        else:
+            out.cell(row=i, column=2, value="=COUNTIF(%s,A%d)" % (kref, i))
+    from openpyxl.styles import Font
+
+    total = len(seen) + 2
+    out.cell(row=total, column=1, value="الإجمالي").font = Font(bold=True)
+    out.cell(row=total, column=2, value="=SUM(B2:B%d)" % (total - 1)).font = Font(bold=True)
+    _format_sheet(out)
+    return out
+
+
+def _text_cols(ws, limit=3):
+    cols = []
+    for c in range(1, ws.max_column + 1):
+        vals = [ws.cell(row=r, column=c).value for r in range(2, min(ws.max_row, 60) + 1)]
+        vals = [v for v in vals if v not in (None, "")]
+        if vals and all(_num(v) is None for v in vals):
+            cols.append(c)
+    return cols[:limit]
