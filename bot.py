@@ -591,6 +591,288 @@ def _ydl_cookies():
     return []
 
 
+# --------------------------------------------------------------------------
+# site logins: one cookies.txt that yt-dlp uses for reddit / facebook
+# --------------------------------------------------------------------------
+CK_FILE = os.path.join(WORK, "cookies.txt")
+CK_MAX = 2 * 1024 * 1024
+CK_SITES = {"reddit": ("reddit.com", "ريديت"), "facebook": ("facebook.com", "فيسبوك")}
+CK_TEST = {"reddit": "https://www.reddit.com/r/videos/comments/6rrwyj/that_small_heart_attack/",
+           "facebook": "https://www.facebook.com/radiokicksfm/videos/3676516585958356/"}
+LASTLINK = os.path.join(WORK, "lastlink.json")
+_SEC = {}
+_SEC_LOCK = threading.Lock()
+SEC_TTL = 20 * 60
+
+
+def ck_path():
+    return os.environ.get("COOKIES_FILE") or CK_FILE
+
+
+def _ck_lines(text):
+    """Netscape cookies.txt or a browser json export -> list of tab lines."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if text[:1] in ("{", "["):
+        try:
+            data = json.loads(text)
+        except Exception:  # noqa: BLE001
+            return []
+        items = data if isinstance(data, list) else (data.get("cookies") or [])
+        out = []
+        for c in items:
+            if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
+                continue
+            dom = str(c["domain"])
+            try:
+                exp = int(float(c.get("expirationDate") or c.get("expires") or 0))
+            except (TypeError, ValueError):
+                exp = 0
+            out.append("\t".join([dom, "TRUE" if dom.startswith(".") else "FALSE",
+                                  str(c.get("path") or "/"),
+                                  "TRUE" if c.get("secure") else "FALSE",
+                                  str(exp), str(c["name"]), str(c.get("value") or "")]))
+        return out
+    out = []
+    for line in text.splitlines():
+        line = line.rstrip("\r\n")
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            parts = line.split()
+        if len(parts) >= 7:
+            out.append("\t".join(parts[:7]))
+    return out
+
+
+def ck_install(text):
+    """Merge cookie lines into the single file yt-dlp reads."""
+    lines = _ck_lines(text)
+    if not lines:
+        return {"ok": False, "reason": "مفيش كوكيز مفهومة في النص ده.", "added": 0}
+    existing = {}
+    path = ck_path()
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 7:
+                        existing[(parts[0], parts[2], parts[5])] = "\t".join(parts)
+        except OSError as e:
+            log.warning("cookie read failed: %s", e)
+    added = 0
+    for line in lines:
+        parts = line.split("\t")
+        key = (parts[0], parts[2], parts[5])
+        if key not in existing:
+            added += 1
+        existing[key] = line
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("# Netscape HTTP Cookie File\n")
+            fh.write("# written by the bot for yt-dlp - keep private\n\n")
+            for line in existing.values():
+                fh.write(line + "\n")
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError as e:
+        log.warning("cookie save failed: %s", e)
+        return {"ok": False, "reason": "مش قادر أحفظ الملف على السيرفر.", "added": 0}
+    return {"ok": True, "added": added, "total": len(existing), "status": ck_status()}
+
+
+def ck_status():
+    path = ck_path()
+    st = {"exists": False, "size": 0, "when": 0, "sites": {}, "total": 0}
+    if not os.path.isfile(path):
+        return st
+    try:
+        st["size"] = os.path.getsize(path)
+        st["when"] = os.path.getmtime(path)
+        doms = set()
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("#") or "\t" not in line:
+                    continue
+                doms.add(line.split("\t")[0].lstrip(".").lower())
+                st["total"] += 1
+        for key, (dom, _n) in CK_SITES.items():
+            st["sites"][key] = any(dom in d for d in doms)
+        st["exists"] = st["total"] > 0
+    except OSError as e:
+        log.warning("cookie status failed: %s", e)
+    return st
+
+
+def ck_delete():
+    try:
+        if os.path.isfile(ck_path()):
+            os.remove(ck_path())
+        return True
+    except OSError as e:
+        log.warning("cookie delete failed: %s", e)
+        return False
+
+
+def _sec_new(uid):
+    tok = os.urandom(16).hex()
+    with _SEC_LOCK:
+        now = time.time()
+        for k, v in list(_SEC.items()):
+            if v[1] < now:
+                _SEC.pop(k, None)
+        _SEC[tok] = (int(uid), now + SEC_TTL)
+    return tok
+
+
+def _sec_check(tok):
+    with _SEC_LOCK:
+        item = _SEC.get(tok)
+        if not item or item[1] < time.time():
+            return None
+        return item[0]
+
+
+def _sec_take(tok):
+    with _SEC_LOCK:
+        item = _SEC.get(tok)
+        if not item:
+            return None
+        if item[1] < time.time():
+            _SEC.pop(tok, None)
+            return None
+        return item[0]
+
+
+def public_base():
+    return (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+            or os.environ.get("APP_URL") or "").rstrip("/")
+
+
+APP_URL_FILE = os.path.join(WORK, "app_url.txt")
+
+
+def app_base():
+    """The bot's own https address: from the host env, or the one he typed once."""
+    base = public_base()
+    if base:
+        return base
+    try:
+        with open(APP_URL_FILE, encoding="utf-8") as fh:
+            return fh.read().strip().rstrip("/")
+    except OSError:
+        return ""
+
+
+def set_app_base(url):
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if not url.startswith("http"):
+        url = "https://" + url
+    if not re.match(r"^https?://[\w.-]+(:\d+)?(/.*)?$", url):
+        return ""
+    try:
+        tmp = APP_URL_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(url)
+        os.replace(tmp, APP_URL_FILE)
+    except OSError as e:
+        log.warning("app url save failed: %s", e)
+        return ""
+    return url
+
+
+def _last_link(uid):
+    try:
+        with open(LASTLINK, encoding="utf-8") as fh:
+            return (json.load(fh) or {}).get(str(uid)) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _last_link_set(uid, site_key, url):
+    data = _last_link(uid)
+    data[site_key] = url
+    all_data = {}
+    try:
+        with open(LASTLINK, encoding="utf-8") as fh:
+            all_data = json.load(fh) or {}
+    except Exception:  # noqa: BLE001
+        all_data = {}
+    all_data[str(uid)] = data
+    try:
+        tmp = LASTLINK + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(all_data, fh, ensure_ascii=False)
+        os.replace(tmp, LASTLINK)
+    except OSError:
+        pass
+
+
+def ck_site_key(url):
+    host = _host_of(url)
+    for key, (dom, _n) in CK_SITES.items():
+        if dom in host:
+            return key
+    return ""
+
+
+CK_PAGE = """<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>دخول المواقع</title>
+<style>
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto;background:#101418;color:#e8eef4;margin:0;padding:18px}
+h2{font-size:20px;margin:4px 0 6px}
+p{color:#a8b4c0;font-size:14px;line-height:1.7}
+textarea{width:100%%;box-sizing:border-box;height:200px;background:#0b0f13;color:#e8eef4;
+border:1px solid #2a3441;border-radius:10px;padding:12px;font-size:13px;direction:ltr;text-align:left}
+button{width:100%%;margin-top:14px;padding:16px;font-size:18px;font-weight:700;border:0;
+border-radius:12px;background:#2ecc71;color:#06210f}
+small{color:#7c8794;display:block;margin-top:14px;line-height:1.7}
+.ok{background:#12341f;border:1px solid #2ecc71;border-radius:12px;padding:16px;font-size:16px}
+.bad{background:#341212;border:1px solid #e74c3c;border-radius:12px;padding:16px;font-size:16px}
+</style></head><body>%s</body></html>"""
+
+
+def ck_page_form(tok):
+    body = ('<h2>🔑 دخول المواقع</h2>'
+            '<p>الصق محتوى ملف <b>cookies.txt</b> هنا، وبعدين دوس حفظ. '
+            'الملف بيوصل للسيرفر مباشرة ومش بيظهر في الشات.</p>'
+            '<form method="post" action="/secret/%s">'
+            '<textarea name="cookies" autocomplete="off" spellcheck="false" '
+            'placeholder=".reddit.com&#9;TRUE&#9;/&#9;TRUE&#9;1790000000&#9;reddit_session&#9;..." required></textarea>'
+            '<button type="submit">حفظ</button></form>'
+            '<small>اللينك ده بيشتغل مرة واحدة وبينتهي بعد ٢٠ دقيقة. '
+            'لو قفلته، ارجع للبوت واطلب لينك جديد.</small>' % tok)
+    return CK_PAGE % body
+
+
+def ck_page_done(res):
+    if res.get("ok"):
+        st = res.get("status") or {}
+        bits = []
+        for key, (_dom, name) in CK_SITES.items():
+            bits.append("%s %s" % (name, "✅" if (st.get("sites") or {}).get(key) else "❌"))
+        body = ('<div class="ok">تم الحفظ ✅<br><br>%s<br><br>'
+                'ارجع للبوت ودوس «✅ اختبر».</div>' % " · ".join(bits))
+    else:
+        body = '<div class="bad">ماحصلش حفظ: %s</div>' % (res.get("reason") or "حاول تاني")
+    return CK_PAGE % body
+
+
 async def run_ydl(args, timeout, on_line=None):
     """Run yt-dlp, stream its output, and never leave a stray process behind."""
     log.info("yt-dlp %s", " ".join(str(a) for a in args)[:300])
@@ -840,7 +1122,15 @@ async def handle_link(update, ctx, url):
     info, state, raw = await ydl_probe(url)
     if state != "ok":
         log.warning("link probe failed %s :: %s", url, (raw or "")[-500:])
-        await edit_status(status, "مش قادر أفتح اللينك ده.\n" + ydl_reason(raw, state, site))
+        reason = ydl_reason(raw, state, site)
+        ck_key = ck_site_key(url)
+        if ck_key:
+            try:
+                await asyncio.to_thread(_last_link_set, update.effective_user.id, ck_key, url)
+            except Exception:  # noqa: BLE001
+                pass
+            reason += "\n\nلو عندك جلسة محفوظة: «⚙️ الإعدادات» ← «🔑 دخول المواقع» ← «✅ اختبر»."
+        await edit_status(status, "مش قادر أفتح اللينك ده.\n" + reason)
         return
     dur = float(info.get("duration") or 0)
     title = (info.get("title") or "").strip()[:120]
@@ -5028,6 +5318,7 @@ def kb_set_data():
     return InlineKeyboardMarkup([
         [_btn("امسح المتابعات", "set:ask:watch"), _btn("امسح رسايل الجروبات", "set:ask:groups")],
         [_btn("امسح الشيتات", "set:ask:sheets"), _btn("🔄 إعادة ضبط", "set:ask:reset")],
+        [_btn("🔑 دخول المواقع", "set:ck")],
         [_btn("↩️ رجوع", "set:main")],
     ])
 
@@ -5098,6 +5389,130 @@ CLEAR_ASKS = {
 }
 
 
+def ck_text(uid):
+    st = ck_status()
+    if st["exists"]:
+        state = "✅ محفوظة — %s كوكيز (%s) — آخر تحديث %s" % (
+            _ar(st["total"]), _human(st["size"]),
+            time.strftime("%d/%m %H:%M", time.localtime(st["when"])))
+    else:
+        state = "❌ مفيش جلسة محفوظة"
+    r = "✅" if st["sites"].get("reddit") else "❌"
+    f = "✅" if st["sites"].get("facebook") else "❌"
+    return "\n".join([
+        "🔑 دخول المواقع", "",
+        "ريديت وفيسبوك بيدّوا المحتوى للمسجلين بس. لو دخّلت جلسة حسابك مرة واحدة، "
+        "التنزيل منهم هيشتغل من هنا عادي، والملف بيفضل بعد الريستارت والريدبلوي.", "",
+        state,
+        "ريديت: %s · فيسبوك: %s" % (r, f), "",
+        "الخطوات (من التليفون):",
+        "١. نزّل Firefox وضيف إضافة Get cookies.txt LOCALLY.",
+        "٢. سجّل دخول على reddit.com و facebook.com في نفس المتصفح.",
+        "٣. من الإضافة اعمل Export للموقعين، وطلع ملف cookies.txt.",
+        "٤. دوس «🔗 لينك التحميل» تحت والصق المحتوى، أو ابعت الملف هنا كملف.",
+        "بعدها دوس «✅ اختبر».",
+    ])
+
+
+def kb_ck():
+    return InlineKeyboardMarkup([
+        [_btn("🔗 لينك التحميل", "set:ck:link"), _btn("✅ اختبر", "set:ck:test")],
+        [_btn("🗑️ امسح الجلسة", "set:ck:del"), _btn("↩️ رجوع", "set:data")],
+    ])
+
+
+async def ck_screen(update, ctx, note=None):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    text = await asyncio.to_thread(ck_text, uid)
+    if note:
+        text = note + "\n\n" + text
+    try:
+        if update.callback_query:
+            await msg.edit_text(text, reply_markup=kb_ck())
+        else:
+            await msg.reply_text(text, reply_markup=kb_ck())
+    except Exception:  # noqa: BLE001
+        await msg.reply_text(text, reply_markup=kb_ck())
+
+
+async def ck_selftest(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    st = await asyncio.to_thread(ck_status)
+    if not st["exists"]:
+        await msg.reply_text("مفيش جلسة محفوظة لسه. دوس «🔗 لينك التحميل» الأول، "
+                             "أو ابعت ملف cookies.txt هنا.", reply_markup=kb_ck())
+        return
+    status = await msg.reply_text("بختبر الجلسة على ريديت وفيسبوك... ⏳ (ممكن تاخد نص دقيقة)")
+    last = await asyncio.to_thread(_last_link, uid)
+    out = []
+    for key in ("reddit", "facebook"):
+        url = last.get(key) or CK_TEST[key]
+        name = CK_SITES[key][1]
+        t0 = time.time()
+        info, state, raw = await ydl_probe(url)
+        if state != "ok":
+            out.append("%s: ❌ %s" % (name, ydl_reason(raw, state, name)))
+            continue
+        base = os.path.join(WORK, str(uid), "cktest_%s_%d" % (key, int(time.time())))
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        rc, txt, killed = await run_ydl(
+            ["--no-progress", "-f", _ydl_format(url, "v"),
+             "--max-filesize", str(20 * 1024 * 1024),
+             "-o", base + ".%(ext)s", url], 150)
+        made = []
+        for fname in os.listdir(os.path.dirname(base)):
+            if fname.startswith(os.path.basename(base)) and not fname.endswith((".part", ".ytdl")):
+                fp = os.path.join(os.path.dirname(base), fname)
+                if os.path.getsize(fp) > 0:
+                    made.append(fp)
+        if made:
+            out.append("%s: ✅ نزّل %s في %.1f ثانية" % (
+                name, _human(os.path.getsize(made[0])), time.time() - t0))
+            for fp in made:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+        else:
+            out.append("%s: ❌ %s" % (name, ydl_reason(txt, "timeout" if killed else "error", name)))
+    await edit_status(status, "اختبار الجلسة:\n\n" + "\n".join(out))
+
+
+async def on_cookie_file(update, ctx):
+    msg = update.message
+    doc = msg.document
+    if (getattr(doc, "file_size", 0) or 0) > CK_MAX:
+        await msg.reply_text("الملف كبير. الحد ٢ ميجا.")
+        return
+    status = await msg.reply_text("بستلم ملف الكوكيز... 🔑")
+    path = os.path.join(WORK, "incoming_cookies.txt")
+    try:
+        f = await doc.get_file()
+        await f.download_to_drive(path)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(CK_MAX)
+    except Exception as e:  # noqa: BLE001
+        log.warning("cookie file failed: %s", e)
+        await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
+        return
+    res = await asyncio.to_thread(ck_install, text)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    ctx.user_data["await"] = None
+    if res.get("ok"):
+        st = res["status"]
+        bits = " · ".join("%s %s" % (n, "✅" if (st.get("sites") or {}).get(k) else "❌")
+                          for k, (_d, n) in CK_SITES.items())
+        await edit_status(status, "حفظت الجلسة ✅ (%s كوكيز)\n%s\n\nدوس «✅ اختبر» من الإعدادات." % (
+            _ar(res.get("total") or 0), bits))
+    else:
+        await edit_status(status, "مقدرتش أقرا الملف: %s" % res.get("reason"))
+
+
 async def on_setting(update, ctx, data):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     uid = update.effective_user.id
@@ -5115,6 +5530,38 @@ async def on_setting(update, ctx, data):
         return
     if act == "data":
         await _show_data(update, ctx)
+        return
+    if act == "ck":
+        sub = parts[2] if len(parts) > 2 else ""
+        if sub == "link":
+            tok = await asyncio.to_thread(_sec_new, uid)
+            base = app_base()
+            if base:
+                await msg.reply_text(
+                    "افتح اللينك ده على تليفونك والصق فيه محتوى ملف الكوكيز:\n%s/secret/%s\n\n"
+                    "شغال مرة واحدة وبينتهي بعد ٢٠ دقيقة." % (base, tok))
+            else:
+                await msg.reply_text(
+                    "افتح دومين البوت في المتصفح وحط في آخره:\n/secret/%s\n\n"
+                    "(محتاج PUBLIC_URL في إعدادات الهوست عشان أطلعلك اللينك كامل.)\n"
+                    "أو ابعت ملف cookies.txt هنا كملف." % tok)
+            return
+        if sub == "test":
+            await ck_selftest(update, ctx)
+            return
+        if sub == "del":
+            ask = InlineKeyboardMarkup([[_btn("نعم، امسح", "set:ck:del2"), _btn("لأ", "set:ck")]])
+            try:
+                await msg.edit_text("تمسح الجلسة المحفوظة؟ ريديت وفيسبوك هيرجعوا يطلبوا تسجيل دخول.",
+                                    reply_markup=ask)
+            except Exception:  # noqa: BLE001
+                await msg.reply_text("تمسح الجلسة المحفوظة؟", reply_markup=ask)
+            return
+        if sub == "del2":
+            await asyncio.to_thread(ck_delete)
+            await ck_screen(update, ctx, "مسحت الجلسة ✅")
+            return
+        await ck_screen(update, ctx)
         return
     if act == "ask" and len(parts) > 2 and parts[2] in CLEAR_ASKS:
         what = parts[2]
@@ -7768,6 +8215,21 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if low.startswith("قارن"):
         await do_compare(update, ctx, low[4:].strip())
         return
+    for pref in ("دومين ", "لينك البوت "):
+        if low.startswith(pref):
+            saved = set_app_base(text[len(pref):])
+            if saved:
+                await update.effective_message.reply_text("تمام، حفظت لينك البوت: %s" % saved)
+            else:
+                await update.effective_message.reply_text(
+                    "اللينك مش مفهوم. ابعت «دومين https://example.com».")
+            return
+    if word in ("كوكيز", "الكوكيز", "دخول المواقع", "cookies"):
+        await ck_screen(update, ctx)
+        return
+    if word in ("اختبر الكوكيز", "اختبر الجلسة"):
+        await ck_selftest(update, ctx)
+        return
     if word in ("الإعدادات", "اعدادات", "إعدادات", "الاعدادات", "settings"):
         await _show_settings(update, ctx)
         return
@@ -8006,11 +8468,61 @@ async def on_audio_for_merge(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # health server for Render / pinger
 # --------------------------------------------------------------------------
 class Health(BaseHTTPRequestHandler):
+    """Health check plus one single-use page for pasting a cookie file."""
+
+    def _page(self, html, code=200):
+        data = html.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _token(self):
+        path = (self.path or "/").split("?")[0]
+        if not path.startswith("/secret/"):
+            return None
+        return path[len("/secret/"):].strip("/")
+
     def do_GET(self):
+        tok = self._token()
+        if tok is not None:
+            if not _sec_check(tok):
+                self._page(CK_PAGE % ('<div class="bad">اللينك ده انتهى أو اتستعمل. '
+                                      'ارجع للبوت واطلب لينك جديد.</div>'), 404)
+                return
+            self._page(ck_page_form(tok))
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
         self.wfile.write(b"ok")
+
+    def do_POST(self):
+        tok = self._token()
+        if tok is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n <= 0 or n > CK_MAX:
+            self._page(CK_PAGE % '<div class="bad">الملف فاضي أو أكبر من ٢ ميجا.</div>', 400)
+            return
+        raw = self.rfile.read(n).decode("utf-8", "replace")
+        if not _sec_take(tok):
+            self._page(CK_PAGE % '<div class="bad">اللينك ده انتهى أو اتستعمل.</div>', 404)
+            return
+        try:
+            text = (urllib.parse.parse_qs(raw).get("cookies") or [""])[0]
+        except Exception:  # noqa: BLE001
+            text = ""
+        res = ck_install(text)
+        log.info("cookie page install: ok=%s added=%s", res.get("ok"), res.get("added"))
+        self._page(ck_page_done(res), 200 if res.get("ok") else 400)
 
     def do_HEAD(self):
         self.send_response(200)
@@ -8060,6 +8572,13 @@ def main():
     )
 
     async def route_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        doc = update.message.document if update.message else None
+        fname = (getattr(doc, "file_name", "") or "").lower() if doc else ""
+        if doc and fname.endswith((".txt", ".json")) and (
+                ctx.user_data.get("await") == "cookies" or "cookie" in fname
+                or "reddit" in fname or "facebook" in fname):
+            await on_cookie_file(update, ctx)
+            return
         if ctx.user_data.get("await") == "merge":
             if await on_audio_for_merge(update, ctx):
                 return
