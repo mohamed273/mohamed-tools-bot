@@ -4,6 +4,7 @@ Every outbound fetch in the bot goes through http_fetch(). Moved out of bot.py
 without changes; bot.py imports the names back, so no call site moved.
 """
 import ipaddress
+import json
 import socket
 import urllib.error
 import urllib.parse
@@ -176,3 +177,10 @@ def http_fetch(target, timeout=20, headers=None, method=None, limit=URL_MAX_BYTE
     hdrs.update(headers or {})
     resp = open_url(url, timeout=timeout, headers=hdrs, method=method, data=data)
     return HttpResponse(resp, limit, url)
+
+
+def http_json(target, timeout=25, limit=8 * 1024 * 1024):
+    """Fetch a json document through http_fetch: same guard, same cap, same errors."""
+    with http_fetch(target, timeout=timeout, headers={"Accept": "application/json"},
+                    limit=limit) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))

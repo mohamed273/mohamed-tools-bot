@@ -49,7 +49,8 @@ from keyboards import (  # noqa: E402
     kb_rev, kb_vid, kb_ai_menu, kb_ai_again, kb_sheets, kb_wb_del, kb_fm_search,
     kb_fm_item, kb_set_data, kb_set_ask, kb_ck, kb_mz, kb_digest, kb_prices)
 from net import (UA, URL_MAX_BYTES, URL_MAX_REDIRECTS, DL_MAX_BYTES, PRIVATE_NETS,
-                BAD_HOSTS, BLOCK_MSG, url_problem, open_url, HttpResponse, http_fetch)
+                BAD_HOSTS, BLOCK_MSG, url_problem, open_url, HttpResponse, http_fetch,
+                http_json as _http_json)
 
 # --------------------------------------------------------------------------
 # boot diagnostics: printed before any third-party import can fail
@@ -776,14 +777,6 @@ def _first_error(raw):
             return line.strip()[:200]
     tail = (raw or "").strip().splitlines()
     return tail[-1][:200] if tail else ""
-
-
-def _http_json(url, timeout=25):
-    import urllib.request
-
-    with http_fetch(url, timeout=timeout,
-                    headers={"Accept": "application/json"}, limit=8 * 1024 * 1024) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
 
 
 def tiktok_resolve(url):
