@@ -261,30 +261,6 @@ def display_name(title, path, fallback="ملف"):
 # --------------------------------------------------------------------------
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def kb_quals(quals, jid=None):
     """One screen, at most eight buttons: the real qualities plus smallest and MP3.
 
@@ -302,20 +278,6 @@ def kb_quals(quals, jid=None):
     if row:
         rows.append(row)
     return InlineKeyboardMarkup(rows)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 CMDS_TEXT = (
@@ -443,12 +405,8 @@ async def tts(text, voice, out, tries=3, rate_pct=0):
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 TIKTOK_RE = re.compile(r"https?://(?:www\.|m\.|vt\.|vm\.)?tiktok\.com/", re.I)
 YDL_TIMEOUT = int(os.environ.get("YDL_TIMEOUT", "300"))
-YDL_PROBE_TIMEOUT = int(os.environ.get("YDL_PROBE_TIMEOUT", "60"))
 YDL_MAX_BYTES = int(os.environ.get("YDL_MAX_BYTES", str(300 * 1024 * 1024)))
 DL_TIMEOUT = int(os.environ.get("DL_TIMEOUT", "420"))
-YDL_FORMAT_VIDEO = (
-    "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[height<=720]/bv*+ba/b"
-)
 SITE_NAMES = (
     ("tiktok", "تيك توك"),
     ("youtube", "يوتيوب"),
@@ -488,76 +446,7 @@ def site_name(url):
     return host or ""
 
 
-def _ydl_env():
-    """yt-dlp must never write to the read-only root: HOME and cache go to WORK."""
-    env = dict(os.environ)
-    env["HOME"] = WORK
-    env["XDG_CACHE_HOME"] = os.path.join(WORK, ".cache")
-    env["PYTHONUNBUFFERED"] = "1"
-    if _yt_js_on():
-        env["PATH"] = os.path.dirname(_deno_path()) + os.pathsep + env.get("PATH", "")
-    # HOME now points at WORK, which hides a per-user install (pip --user, a venv
-    # without --system-site-packages): keep the interpreter's own site dirs on the
-    # path, so `python -m gallery_dl` and `-m yt_dlp` can still be found.
-    keep = []
-    try:
-        import site as _site
-
-        keep.append(_site.getusersitepackages())
-    except Exception:  # noqa: BLE001
-        pass
-    for path in keep:
-        if path and os.path.isdir(path) and path not in (env.get("PYTHONPATH") or ""):
-            env["PYTHONPATH"] = path + (
-                os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    return env
-
-
-DENO_ENV = os.environ.get("DENO_BIN") or ""
-
-
-def _deno_path():
-    """The JS runtime yt-dlp needs for YouTube's full format list, if the image ships one."""
-    for cand in (DENO_ENV, "/usr/local/bin/deno", "/usr/bin/deno", os.path.join(WORK, "deno")):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return shutil.which("deno") or ""
-
-
-def _yt_js_on(uid=None):
-    return bool(_deno_path()) and st_on(uid or _owner_uid() or 0, "ytjs")
-
-
-def _yt_on(uid=None):
-    return st_on(uid or _owner_uid() or 0, "youtube")
-
-
 _ydl_ver_cache = {"ver": None}
-
-
-def _ydl_version():
-    """Ask the installed yt-dlp for its version. Read-only: runs `-m yt_dlp --version`."""
-    try:
-        r = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"],
-                           capture_output=True, text=True, timeout=40, env=_ydl_env())
-        lines = (r.stdout or r.stderr or "").strip().splitlines()
-        return lines[0][:40] if lines else ""
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def ydl_version():
-    """The yt-dlp actually installed. Read for screens; never installs anything."""
-    if _ydl_ver_cache["ver"] is None:
-        _ydl_ver_cache["ver"] = _ydl_version()
-    return _ydl_ver_cache["ver"]
-
-
-def _ydl_cookies():
-    for cand in (os.environ.get("COOKIES_FILE"), os.path.join(WORK, "cookies.txt")):
-        if cand and os.path.isfile(cand):
-            return ["--cookies", cand]
-    return []
 
 
 # --------------------------------------------------------------------------
@@ -844,158 +733,6 @@ def ck_page_done(res):
     else:
         body = '<div class="bad">ماحصلش حفظ: %s</div>' % (res.get("reason") or "حاول تاني")
     return CK_PAGE % body
-
-
-async def _drain(proc, deadline):
-    """Consume the rest of a pipe in bounded chunks. None means the deadline hit."""
-    total = 0
-    while True:
-        left = deadline - time.time()
-        if left <= 0:
-            return None
-        try:
-            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=min(left, 30))
-        except asyncio.TimeoutError:
-            continue
-        except ValueError:  # never expected for a bounded read, but never fatal
-            continue
-        if not chunk:
-            return total
-        total += len(chunk)
-
-
-async def run_ydl(args, timeout, on_line=None):
-    """Run yt-dlp, stream its output, and never leave a stray process behind."""
-    log.info("yt-dlp %s", " ".join(str(a) for a in args)[:300])
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *_ydl_cmd(), *_ydl_cookies(), *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=_ydl_env(),
-            limit=8 * 1024 * 1024,  # -J prints one huge json line
-        )
-    except FileNotFoundError as e:
-        return 127, "yt-dlp could not start: %s" % e, False
-    deadline = time.time() + timeout
-    lines = []
-    killed = False
-    try:
-        while True:
-            left = deadline - time.time()
-            if left <= 0:
-                killed = True
-                proc.kill()
-                break
-            try:
-                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=min(left, 30))
-            except asyncio.TimeoutError:
-                continue
-            except ValueError:
-                # A single line longer than the buffer. Stop using readline, but keep
-                # consuming the pipe: if we walk away the child fills the OS pipe
-                # buffer, blocks on write and never exits, so proc.wait() hangs.
-                skipped = await _drain(proc, deadline)
-                if skipped is None:
-                    killed = True
-                    proc.kill()
-                else:
-                    lines.append("[skipped %d bytes: output line too long]" % skipped)
-                break
-            if not raw:
-                break
-            line = raw.decode("utf-8", "replace").rstrip()
-            if not line:
-                continue
-            lines.append(line)
-            del lines[:-60]
-            if on_line is not None:
-                try:
-                    await on_line(line)
-                except Exception:  # noqa: BLE001
-                    pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=max(1.0, min(10.0, deadline - time.time() + 1.0)))
-        except asyncio.TimeoutError:  # the child will not exit on its own
-            killed = True
-            proc.kill()
-    finally:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-    return proc.returncode, "\n".join(lines), killed
-
-
-
-
-async def run_ydl_smart(args, timeout, on_line=None, url=""):
-    """Run yt-dlp; if the site refused the plain client, try once more as Chrome."""
-    rc, out, killed = await run_ydl(args, timeout, on_line)
-    low = (out or "").lower()
-    refused = any(hint in low for hint in IMPERSONATE_HINTS)
-    if killed or not refused or "--impersonate" in args or not _impersonate_ok():
-        return rc, out, killed
-    log.info("site refused the plain client, retrying as a browser: %s", (url or "")[:90])
-    return await run_ydl(["--impersonate", "chrome"] + list(args), timeout, on_line)
-
-
-async def ydl_probe(url):
-    """Read the link's metadata. Returns (info, state, raw) with state in ok/timeout/error."""
-    rc, out, killed = await run_ydl_smart(
-        ["-J", "--skip-download"] + _ydl_site_args(url) + [url], YDL_PROBE_TIMEOUT, url=url)
-    if killed:
-        return None, "timeout", out
-    for line in reversed(out.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                return json.loads(line), "ok", out
-            except Exception:  # noqa: BLE001
-                continue
-    return None, "error", out
-
-
-def _host_of(url):
-    try:
-        return (urllib.parse.urlparse(url).hostname or "").lower()
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _is_youtube(url):
-    host = _host_of(url)
-    return "youtube.com" in host or "youtu.be" in host
-
-
-def _ydl_site_args(url):
-    """Per-site flags this host needs: whatever sites/<id>.json says, plus YouTube's client."""
-    try:
-        args = SITES.ydl_args_for(url)
-    except Exception as e:  # noqa: BLE001
-        log.warning("site registry args failed: %s", str(e)[:120])
-        args = []
-    if _is_youtube(url):
-        if _yt_js_on():
-            return args + ["--extractor-args", "youtube:player_client=default,android"]
-        return args + ["--extractor-args", "youtube:player_client=android"]
-    return args
-
-
-def _ydl_format(url, want, q=""):
-    """q is what he picked: a height like 720, "w" for the smallest, or empty."""
-    if want == "a":
-        return "ba/b"
-    if q == "w":
-        return "wv*+wa/w/wv*+wa"
-    if q.isdigit():
-        h = int(q)
-        if _is_youtube(url):
-            return "b[height<=%d][ext=mp4]/b[height<=%d]/b" % (h, h)
-        return ("bv*[height<=%d][ext=mp4]+ba[ext=m4a]/b[height<=%d][ext=mp4]/"
-                "b[height<=%d]/bv*+ba/b" % (h, h, h))
-    if _is_youtube(url):
-        return "b[ext=mp4]/b"
-    return YDL_FORMAT_VIDEO
 
 
 def ydl_reason(raw, state, site=""):
@@ -1967,8 +1704,6 @@ async def handle_link(update, ctx, url):
         await msg.reply_text(text, reply_markup=kb)
 
 
-
-
 async def playlist_card(update, ctx, info, status, jid):
     """Say what this is, how many he gets, and let him change the count."""
     uid = update.effective_user.id
@@ -2135,10 +1870,6 @@ def job_new(uid, link, want="v"):
 
 def job_get(jid):
     return DL_JOBS.get((jid or "").strip())
-
-
-
-
 
 
 def _job_state_path(uid, jid):
@@ -2604,8 +2335,6 @@ def scan_ocr(path, tessdata):
     return _orient(raw).strip()
 
 
-
-
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """A photographed page: straighten it, keep it in the scan pile."""
     msg = update.message
@@ -2745,40 +2474,6 @@ MENU_TEXTS = {
     "tools": "🧰 أدوات صغيرة 👇",
     "help": "ℹ️ المساعدة 👇",
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 MENU_KBS = {
@@ -3156,8 +2851,6 @@ def crop_bottom(path, out, frac=0.08):
     return out
 
 
-
-
 async def do_gen_image(update, ctx, prompt=None):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     prompt = prompt or ctx.user_data.get("img_prompt")
@@ -3426,12 +3119,6 @@ def calc_text(raw):
     return "عدد كلمات", body
 
 
-
-
-
-
-
-
 async def do_frames(update, ctx, every=5):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     m = ctx.user_data.get("media") or {}
@@ -3634,8 +3321,6 @@ def _col_letter(i):
     return get_column_letter(i)
 
 
-
-
 def _headers(ws):
     return [str(ws.cell(row=1, column=c).value or "").strip()
             for c in range(1, ws.max_column + 1)]
@@ -3659,8 +3344,6 @@ def xl_sheets(path):
 
     wb = openpyxl.load_workbook(path)
     return [(ws.title, ws.max_row, ws.max_column) for ws in wb.worksheets]
-
-
 
 
 def _formula_for(ws, expr, row):
@@ -3975,8 +3658,6 @@ XL_SYSTEM = (
 )
 
 
-
-
 def xl_model_ops(instruction, headers, sample):
     import urllib.error
 
@@ -4122,8 +3803,6 @@ def xl_parse_ar(text, headers):
     if m:
         return [{"op": "rename_sheet", "new": m.group(1).strip()}]
     return ops
-
-
 
 
 def _xl_path(ctx):
@@ -4324,8 +4003,6 @@ async def do_xl_tool(update, ctx, act):
 # excel extras: charts, dashboard, formatting, conditional, SUMIF, macro file
 # --------------------------------------------------------------------------
 XL_NUM_FMT = "#,##0.##"
-
-
 
 
 def _text_cols(ws, limit=3):
@@ -4676,8 +4353,6 @@ def reverse_prompt(path):
     return {"prompt": prompt, "ar": arabic, "caption": caption, "source": src, "how": how}
 
 
-
-
 async def do_reverse_prompt(update, ctx):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     pile = _pile(ctx)
@@ -4824,8 +4499,6 @@ async def make_slideshow(clips, out, secs=VID_SECS, fade=VID_FADE,
     return out, total
 
 
-
-
 async def do_photo_video(update, ctx, caption=None):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     if not await asyncio.to_thread(st_on, update.effective_user.id, "photo_video"):
@@ -4942,10 +4615,6 @@ def ai_ask(system, user, timeout=70):
 
 def _ai_err(e):
     return AI_WAIT if str(e) == "limit" else AI_ERR
-
-
-
-
 
 
 async def send_long(msg, text, kb=None):
@@ -5855,10 +5524,6 @@ def wb_list_text(uid):
     return "\n".join(lines)
 
 
-
-
-
-
 async def do_wb_list(update, ctx):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     text = await asyncio.to_thread(wb_list_text, update.effective_user.id)
@@ -5941,8 +5606,6 @@ APP_VERSION = "1.8"
 # --------------------------------------------------------------------------
 # storage: what survives a redeploy, and a backup he owns in his own chat
 # --------------------------------------------------------------------------
-
-
 
 
 def storage_line():
@@ -6091,12 +5754,6 @@ async def res_loop(app):
         except Exception as e:  # noqa: BLE001
             log.warning("resource check: %s", e)
         await asyncio.sleep(RES_EVERY)
-
-
-
-
-
-
 
 
 BACKUP_EVERY = 24 * 3600
@@ -6403,8 +6060,6 @@ def fm_search(uid, query, limit=10):
     return [r for r in fm_index(uid) if q in _fm_norm(r["name"])][:limit]
 
 
-
-
 def fm_item_text(row):
     kind = FM_KIND_LABEL.get(row["kind"], row["kind"])
     when = _ar(time.strftime("%d/%m/%Y %H:%M", time.localtime(row["mtime"])))
@@ -6415,8 +6070,6 @@ def fm_item_text(row):
     if row.get("extra"):
         lines.append(row["extra"])
     return "\n".join(lines)
-
-
 
 
 async def on_fm(update, ctx, data):
@@ -6526,24 +6179,6 @@ async def on_fm(update, ctx, data):
 PL_CHOICES = (3, 5, 10, 20)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def st_reset(uid):
     d = dict(ST_DEFAULTS)
     st_save(uid, d)
@@ -6569,8 +6204,6 @@ def _page_size(uid=None):
     return st_page(uid) if uid else 8
 
 
-
-
 def _built_at():
     try:
         return time.strftime("%d/%m %H:%M", time.localtime(os.path.getmtime(os.path.abspath(__file__))))
@@ -6584,6 +6217,14 @@ settings_store.ST_DIR = os.path.join(WORK, "settings")
 import storage
 
 storage.WORK = WORK
+import ydl
+
+ydl.WORK = WORK
+ydl.owner_uid = _owner_uid
+from ydl import (YDL_PROBE_TIMEOUT, YDL_FORMAT_VIDEO, _ydl_env, _deno_path,  # noqa: E402
+                 _yt_js_on, _yt_on, ydl_version, _ydl_cookies, _drain, run_ydl,
+                 run_ydl_smart, ydl_probe, _host_of, _is_youtube, _ydl_site_args,
+                 _ydl_format)
 from storage import (BACKUP_PREFIX, BACKUP_SKIP_DIRS, BACKUP_SKIP_NAMES,  # noqa: E402
                      BACKUP_SKIP_EXT, BACKUP_ONE_MAX, _dir_size, storage_info,
                      _backup_keep, backup_make, backup_restore)
@@ -6632,10 +6273,6 @@ def kb_set(uid):
         [_btn("📊 إحصائيات وسجل", "set:stats")],
         [_btn("↩️ رجوع", "menu:main")],
     ])
-
-
-
-
 
 
 def _groups_rows():
@@ -6722,8 +6359,6 @@ def ck_text(uid):
         "٤. دوس «🔗 لينك التحميل» تحت والصق المحتوى، أو ابعت الملف هنا كملف.",
         "بعدها دوس «✅ اختبر».",
     ])
-
-
 
 
 async def ck_screen(update, ctx, note=None):
@@ -7074,9 +6709,6 @@ def mz_inv_path(uid):
     return w["path"]
 
 
-
-
-
 def mz_read(uid):
     """{items: [{row,name,qty,min}], cols, header_row} or None."""
     path = mz_inv_path(uid)
@@ -7296,8 +6928,6 @@ def xl_to_pdf(path, out, max_rows=60, max_cols=8):
         pages.append(img)
     pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=150)
     return out
-
-
 
 
 async def do_mz_stock(update, ctx):
@@ -7617,7 +7247,6 @@ def _price_line(it):
     if it.get("code"):
         bits.append("كود " + it["code"])
     return " · ".join(bits)
-
 
 
 def _deal_block(n, it):
@@ -7943,8 +7572,6 @@ async def on_group_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as e:  # noqa: BLE001
         log.warning("group reply failed: %s", e)
     return
-
-
 
 
 async def show_digest(update, ctx, kind="offer", page=0):
@@ -9452,7 +9079,6 @@ def main():
     start_health()
     log.info("starting polling")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
-
 
 
 # --- backup actions (restored: the storage move had swallowed these two handlers) ---
