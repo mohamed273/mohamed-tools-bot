@@ -3610,13 +3610,6 @@ def _norm(text):
     return (text or "").translate(_AR2EN).replace("،", " ").strip()
 
 
-def _num(raw):
-    try:
-        return float(raw.replace(",", ""))
-    except ValueError:
-        return None
-
-
 def _fmt(n):
     if n is None:
         return "؟"
@@ -3994,15 +3987,6 @@ def xl_sheets(path):
 
     wb = openpyxl.load_workbook(path)
     return [(ws.title, ws.max_row, ws.max_column) for ws in wb.worksheets]
-
-
-def _num(v):
-    if isinstance(v, (int, float)):
-        return float(v)
-    try:
-        return float(str(v).replace(",", "").strip())
-    except (TypeError, ValueError):
-        return None
 
 
 _REF_RE = re.compile(r"\$?([A-Z]{1,3})\$?(\d{1,6})")
@@ -5092,10 +5076,6 @@ def kb_rev():
     ])
 
 
-def _esc(text):
-    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 async def do_reverse_prompt(update, ctx):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     pile = _pile(ctx)
@@ -5563,16 +5543,6 @@ SHEET_SYS = (
     "لو الإجابة مش في البيانات قول «البيانات دي مفيهاش الإجابة» واشرح إيه الناقص.")
 
 
-def _num(v):
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return str(v)
-    if abs(f - round(f)) < 1e-9:
-        return "{:,}".format(int(round(f)))
-    return "{:,.2f}".format(f)
-
-
 def sheet_stats(path, max_rows=250, max_cols=12):
     """Deterministic numbers: the model must not do arithmetic in its head."""
     import openpyxl
@@ -5606,8 +5576,9 @@ def sheet_stats(path, max_rows=250, max_cols=12):
         lines.append("الأعمدة: " + " | ".join(headers))
         for ci, vals in nums.items():
             lines.append("عمود «%s»: المجموع=%s، المتوسط=%s، الأقل=%s، الأكبر=%s، عدد القيم=%d"
-                         % (headers[ci], _num(sum(vals)), _num(sum(vals) / len(vals)),
-                            _num(min(vals)), _num(max(vals)), len(vals)))
+                         % (headers[ci], _fmt_num(sum(vals)),
+                            _fmt_num(sum(vals) / len(vals)),
+                            _fmt_num(min(vals)), _fmt_num(max(vals)), len(vals)))
         cols = sorted(nums)
         if len(cols) == 2:
             c1, c2 = cols
@@ -5622,9 +5593,9 @@ def sheet_stats(path, max_rows=250, max_cols=12):
             if pairs:
                 lines.append("حاصل ضرب «%s × %s» لكل صف: %s"
                              % (headers[c1], headers[c2],
-                                "، ".join("%s=%s" % (str(p[0])[:18], _num(p[1]))
+                                "، ".join("%s=%s" % (str(p[0])[:18], _fmt_num(p[1]))
                                           for p in pairs[:40])))
-                lines.append("مجموع حاصل الضرب لكل الصفوف = %s" % _num(tot))
+                lines.append("مجموع حاصل الضرب لكل الصفوف = %s" % _fmt_num(tot))
         for ci in nums:
             text_col = next((i for i in range(len(headers)) if i not in nums), None)
             if text_col is None:
@@ -5640,7 +5611,7 @@ def sheet_stats(path, max_rows=250, max_cols=12):
             if groups and len(groups) <= 12:
                 lines.append("تجميع عمود «%s» على «%s»: %s"
                              % (headers[ci], headers[text_col],
-                                "، ".join("%s=%s" % (k, _num(v))
+                                "، ".join("%s=%s" % (k, _fmt_num(v))
                                           for k, v in sorted(groups.items(), key=lambda x: -x[1]))))
     return "\n".join(lines)
 
@@ -8156,6 +8127,11 @@ def _ar(n):
 
 
 def _num(raw):
+    """Parse one number out of a cell or a post: 1,234.50 -> 1234.5, junk -> None.
+
+    This is the only number parser. Display goes through _fmt_num, exchange rates
+    through _fmt; they format, they do not parse, and they are not interchangeable.
+    """
     if raw is None:
         return None
     try:

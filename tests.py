@@ -1000,6 +1000,25 @@ def t_res_message_has_next_step():
     return "one message, with the files screen as the next step"
 
 
+def t_helpers_single_and_same():
+    """One number parser, one escaper: no shadowed copy can change behaviour behind a call site."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    assert src.count("\ndef _num(") == 1, "more than one _num definition"
+    assert src.count("\ndef _esc(") == 1, "more than one _esc definition"
+    assert B._num("1,234.50") == 1234.5
+    assert B._num(" 12 ") == 12.0
+    assert B._num(7) == 7.0
+    assert B._num(None) is None and B._num("abc") is None and B._num("") is None
+    assert B._fmt_num(1234.5) == "1,234.50", B._fmt_num(1234.5)
+    assert B._fmt_num(1234) == "1,234", B._fmt_num(1234)
+    assert B._fmt_num(None) == ""
+    assert B._esc("<b>&x") == "&lt;b&gt;&amp;x", B._esc("<b>&x")
+    stats = B.sheet_stats(FIX["xlsx"])
+    assert "None" not in stats, "a missing number leaked as None into a screen"
+    assert stats.strip(), "sheet stats came back empty"
+    return "one _num, one _esc, sheet stats clean"
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1491,6 +1510,7 @@ def main():
     check("resources: numbers in stats", t_res_usage_numbers)
     check("resources: warn once", t_res_warns_once)
     check("resources: message + next step", t_res_message_has_next_step)
+    check("helpers: one parser, one escaper", t_helpers_single_and_same)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)
