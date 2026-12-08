@@ -606,7 +606,7 @@ def _ydl_env():
     # HOME now points at WORK, which hides a per-user install (pip --user, a venv
     # without --system-site-packages): keep the interpreter's own site dirs on the
     # path, so `python -m gallery_dl` and `-m yt_dlp` can still be found.
-    keep = [PYLIBS] if _ydl_state.get("how") == "updated" else []
+    keep = []
     try:
         import site as _site
 
@@ -649,71 +649,27 @@ def _ydl_cmd():
 
 
 # --------------------------------------------------------------------------
-# yt-dlp self-update: new sites keep working without anybody touching the code
+# the download engine: exactly what requirements.txt pins, nothing else
 # --------------------------------------------------------------------------
-PYLIBS = os.path.join(os.path.dirname(WORK.rstrip("/")), "pylibs")
-YDL_UPDATE = os.environ.get("YTDLP_SELFUPDATE", "1").strip().lower() not in (
-    "0", "false", "no", "off")
-_ydl_state = {"how": "pinned", "ver": ""}
+_ydl_ver_cache = {"ver": None}
 
 
-def _ydl_version(extra_path=""):
-    env = _ydl_env()
-    if extra_path:
-        env["PYTHONPATH"] = extra_path + (
-            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+def _ydl_version():
+    """Ask the installed yt-dlp for its version. Read-only: runs `-m yt_dlp --version`."""
     try:
         r = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"],
-                           capture_output=True, text=True, timeout=40, env=env)
+                           capture_output=True, text=True, timeout=40, env=_ydl_env())
         lines = (r.stdout or r.stderr or "").strip().splitlines()
         return lines[0][:40] if lines else ""
     except Exception:  # noqa: BLE001
         return ""
 
 
-def ydl_use_updated():
-    """A newer yt-dlp already sitting next to WORK is used from the first download."""
-    if not os.path.isdir(PYLIBS):
-        return
-    ver = _ydl_version(PYLIBS)
-    if ver:
-        _ydl_state["how"], _ydl_state["ver"] = "updated", ver
-        log.info("yt-dlp using %s from %s", ver, PYLIBS)
-
-
-def ydl_selfupdate():
-    """Background: install a newer yt-dlp beside WORK. Never fatal, never delays boot."""
-    base = _ydl_version()
-    _ydl_state["ver"] = _ydl_state["ver"] or base
-    log.info("yt-dlp pinned %s | in use %s (%s)", base, _ydl_state["ver"], _ydl_state["how"])
-    if not YDL_UPDATE:
-        log.info("yt-dlp self-update off")
-        return
-    t0 = time.time()
-    try:
-        os.makedirs(PYLIBS, exist_ok=True)
-        env = dict(os.environ)
-        env["HOME"] = WORK
-        env["PIP_NO_CACHE_DIR"] = "1"
-        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U",
-                            "--target", PYLIBS, "yt-dlp"],
-                           capture_output=True, text=True, timeout=420, env=env)
-        if r.returncode != 0:
-            log.warning("yt-dlp update failed rc=%s, staying on %s :: %s", r.returncode,
-                        _ydl_state["ver"], (r.stderr or r.stdout or "").strip()[-300:])
-            return
-        new = _ydl_version(PYLIBS)
-        if not new:
-            log.warning("yt-dlp update did not run, staying on %s", _ydl_state["ver"])
-            return
-        if new == base:
-            log.info("yt-dlp already newest (%s), checked in %.1fs", base, time.time() - t0)
-            return
-        _ydl_state["how"], _ydl_state["ver"] = "updated", new
-        log.info("yt-dlp updated %s -> %s in %.1fs", base, new, time.time() - t0)
-    except Exception as e:  # noqa: BLE001
-        log.warning("yt-dlp self-update skipped: %s", str(e)[:200])
+def ydl_version():
+    """The yt-dlp actually installed. Read for screens; never installs anything."""
+    if _ydl_ver_cache["ver"] is None:
+        _ydl_ver_cache["ver"] = _ydl_version()
+    return _ydl_ver_cache["ver"]
 
 
 def _ydl_cookies():
@@ -6623,9 +6579,12 @@ def ops_stats(days=7):
 
 def ops_text(days=7):
     per, rows = ops_stats(days)
+    engine = ("🧩 محرك التنزيل: %s (المثبت من requirements.txt — مش بيتحدّث لوحده)"
+              % _ar(ydl_version() or "مش معروف"))
     lines = ["📊 إحصائيات آخر %s يوم" % _ar(days), ""]
     if not per:
         lines.append("مفيش عمليات مسجلة لسه. أي تنزيل أو تعديل بيسجل نفسه هنا.")
+        lines += ["", engine]
         return "\n".join(lines)
     total = sum(v["ok"] + v["fail"] for v in per.values())
     fails = sum(v["fail"] for v in per.values())
@@ -6640,10 +6599,11 @@ def ops_text(days=7):
     if rows:
         lines += ["", "آخر العمليات:"]
         for r in rows[-5:]:
-            when = time.strftime("%H:%M", time.localtime(r.get("t", 0)))
+            when = _ar(time.strftime("%H:%M", time.localtime(r.get("t", 0))))
             lines.append("  %s · %s · %s%s" % (
                 when, r.get("k"), "✅" if r.get("ok") else "❌",
                 (" · " + str(r.get("n"))[:40]) if r.get("n") else ""))
+    lines += ["", engine]
     return "\n".join(lines)
 
 
@@ -10206,11 +10166,6 @@ def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing")
     mode = os.environ.get("MODE", "polling").strip().lower()
-    try:
-        ydl_use_updated()
-    except Exception as e:  # noqa: BLE001
-        log.warning("yt-dlp pick skipped: %s", e)
-    threading.Thread(target=ydl_selfupdate, daemon=True).start()
     public_url = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
     app = (
         Application.builder()

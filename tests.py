@@ -680,6 +680,69 @@ def t_jobs_survive_restart():
     return "noticed, told him, cleaned up"
 
 
+def _pin_ytdlp():
+    for line in open(os.path.join(HERE, "requirements.txt"), encoding="utf-8"):
+        if line.startswith("yt-dlp=="):
+            return line.strip().split("==", 1)[1]
+    return ""
+
+
+def t_engine_pinned():
+    """The engine that runs is the one requirements.txt pins, and nothing installs at runtime."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    for bad in ("PYLIBS", "ydl_selfupdate", "ydl_use_updated", "YTDLP_SELFUPDATE"):
+        assert bad not in src, "self-update machinery still in bot.py: %s" % bad
+    assert '"install"' not in src, "bot.py still runs a pip install"
+    env = B._ydl_env()
+    assert "pylibs" not in (env.get("PYTHONPATH") or ""), env.get("PYTHONPATH")
+    pin = _pin_ytdlp()
+    assert pin, "yt-dlp is not pinned exactly in requirements.txt"
+    running = B.ydl_version()
+    assert running == pin, "running yt-dlp %r but requirements pins %r" % (running, pin)
+    return "pinned %s is what runs" % pin
+
+
+def t_engine_boot_untouched():
+    """A boot reads the engine's version and leaves every installed byte alone."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("yt_dlp")
+    pkg = os.path.dirname(spec.origin)
+
+    def stamp():
+        out = []
+        for root, _dirs, files in os.walk(pkg):
+            for f in files:
+                st = os.stat(os.path.join(root, f))
+                out.append((os.path.join(root, f), st.st_size, int(st.st_mtime)))
+        return sorted(out)
+
+    before = stamp()
+    B._ydl_ver_cache["ver"] = None                 # as if the process had just started
+    ver = B.ydl_version()
+    rc, out, _err = asyncio.run(B.run_ydl(["--version"], 60))   # what post_init does at boot
+    after = stamp()
+    assert before == after, "boot changed the installed engine"
+    assert rc == 0 and ver, (rc, ver)
+    beside = os.path.join(os.path.dirname(B.WORK.rstrip("/")), "pylibs")
+    assert not os.path.isdir(beside), "boot created a second engine at %s" % beside
+    return "boot read %s, 0 files changed" % ver
+
+
+def t_engine_update_job():
+    """The one place the pin moves tests before it pushes, and rolls back on a red step."""
+    path = os.path.join(HERE, "tools", "engine_update.py")
+    need(path, "engine update script")
+    text = open(path, encoding="utf-8").read()
+    push = text.index('"git", "push"')
+    assert text.index('("selftest"') < push, "script pushes before running selftest"
+    assert text.index('("functional tests"') < push, "script pushes before running the tests"
+    assert "checkout" in text and "rolled back" in text, "no rollback when a step fails"
+    r = subprocess.run([sys.executable, path, "--help"], capture_output=True, text=True)
+    assert r.returncode == 0, (r.stderr or "")[-200:]
+    return "tests run before the push, pin rolled back on a red step"
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1159,6 +1222,9 @@ def main():
     check("files: menu + paging", t_files_menu)
     check("files: find by name", t_files_search)
     check("jobs: survive a restart", t_jobs_survive_restart)
+    check("engine: pinned, no self-update", t_engine_pinned)
+    check("engine: boot leaves it alone", t_engine_boot_untouched)
+    check("engine: update job tests first", t_engine_update_job)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)
