@@ -1014,6 +1014,36 @@ def t_display_name():
     return "title kept, separators stripped, empty and dots fall back"
 
 
+def t_playlist_cap_offline():
+    """The count is his, cycles through the allowed set, and a playlist probe stays bounded."""
+    assert B.pl_max(UID) == 5, B.pl_max(UID)
+    seen = [B.st_cycle_pl(UID) for _ in range(len(B.PL_CHOICES))]
+    assert sorted(seen) == sorted(B.PL_CHOICES), seen
+    d = B.st_load(UID)
+    d["plmax"] = 5
+    B.st_save(UID, d)
+    cmd = B._ydl_cmd()
+    assert "--playlist-end" in cmd, "a playlist probe is unbounded"
+    assert cmd[cmd.index("--playlist-end") + 1] == str(B.PL_PROBE_MAX)
+    assert "--no-playlist" in cmd, "a single video inside a playlist must stay a single video"
+    return "default 5, cycles %s, probe bounded at %d" % (B.PL_CHOICES, B.PL_PROBE_MAX)
+
+
+def t_playlist_resolve():
+    """A real set comes back as a playlist with a bounded, ordered item list."""
+    if not ONLINE:
+        raise SkipTest("needs --online")
+    info, how, tried, raw = asyncio.run(
+        B.resolve_media("https://soundcloud.com/forss/sets/soulhack", "ساوند كلاود"))
+    pl = (info or {}).get("playlist") or {}
+    items = pl.get("items") or []
+    assert items, "no playlist captured (how=%s)" % how
+    assert len(items) <= B.PL_PROBE_MAX, len(items)
+    assert all(i.get("url") for i in items), "an item has no URL"
+    assert (pl.get("count") or 0) >= len(items), pl.get("count")
+    return "%d items via %s, count %s" % (len(items), how, pl.get("count"))
+
+
 def t_helpers_single_and_same():
     """One number parser, one escaper: no shadowed copy can change behaviour behind a call site."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
@@ -1574,6 +1604,8 @@ def main():
     check("resources: message + next step", t_res_message_has_next_step)
     check("helpers: one parser, one escaper", t_helpers_single_and_same)
     check("media: file named after the video", t_display_name)
+    check("playlist: cap + bounded probe", t_playlist_cap_offline)
+    check("playlist: real set resolves", t_playlist_resolve)
     check("http: one way out", t_http_layer_single)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)

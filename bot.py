@@ -138,6 +138,12 @@ def _pick_work_dir():
 WORK = _pick_work_dir()
 MAX_IN = 20 * 1024 * 1024          # Bot API getFile limit
 MAX_OUT = 49 * 1024 * 1024         # Bot API send limit is 50 MB
+
+# A playlist or a channel is read only as far as the cap, so a channel with a
+# thousand videos costs the same as one with ten. PL_CHOICES is what the
+# Settings button cycles through; PL_PROBE_MAX bounds what yt-dlp extracts.
+PL_PROBE_MAX = 25
+PL_CHOICES = (3, 5, 10, 20)
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "600"))
 VIDEO_MAX_SEC = 300                # refuse long re-encodes on a low-CPU box
 
@@ -669,7 +675,7 @@ def _ydl_cmd():
         sys.executable, "-m", "yt_dlp",
         "--no-warnings", "--no-playlist", "--no-cache-dir", "--geo-bypass",
         "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
-        "--concurrent-fragments", "1",
+        "--concurrent-fragments", "1", "--playlist-end", str(PL_PROBE_MAX),
     ]
 
 
@@ -1828,6 +1834,15 @@ async def resolve_media(url, site, status=None):
         else:
             rec["size"] = int((info or {}).get("filesize")
                               or (info or {}).get("filesize_approx") or 0)
+        entries = [e for e in (info or {}).get("entries") or [] if isinstance(e, dict)]
+        if entries:
+            rec["playlist"] = {
+                "title": (info or {}).get("title") or "",
+                "count": int((info or {}).get("playlist_count") or len(entries)),
+                "items": [{"url": e.get("webpage_url") or e.get("url") or "",
+                           "title": e.get("title") or "",
+                           "dur": float(e.get("duration") or 0)} for e in entries[:PL_PROBE_MAX]],
+            }
         return rec
 
     # 0) the way that worked last time for this host, straight away
@@ -2058,6 +2073,11 @@ async def handle_link(update, ctx, url):
 
     ctx.user_data["link"] = info
     jid = job_new(update.effective_user.id, info)
+    if info.get("playlist"):
+        log.info("link playlist site=%s how=%s count=%s", site, how,
+                 info["playlist"].get("count"))
+        await playlist_card(update, ctx, info, status, jid)
+        return
     if info.get("gallery"):
         log.info("link gallery site=%s how=%s files=%d", site, how, len(info["gallery"]))
         await send_gallery(update, ctx, info, status)
@@ -2084,6 +2104,100 @@ async def handle_link(update, ctx, url):
         await status.edit_text(text, reply_markup=kb)
     except Exception:  # noqa: BLE001
         await msg.reply_text(text, reply_markup=kb)
+
+
+def kb_playlist(jid, n):
+    return InlineKeyboardMarkup([
+        [_btn("🎬 نزّل الفيديو", "pl:%s:v" % jid), _btn("🎵 صوت MP3", "pl:%s:a" % jid)],
+        [_btn("🎞️ العدد: %s (دوس تغيّره)" % _ar(n), "pl:%s:n" % jid)],
+        [_btn("✖️ إلغاء", "job:x:%s" % jid)],
+    ])
+
+
+async def playlist_card(update, ctx, info, status, jid):
+    """Say what this is, how many he gets, and let him change the count."""
+    uid = update.effective_user.id
+    pl = (info or {}).get("playlist") or {}
+    items = pl.get("items") or []
+    count = pl.get("count") or len(items)
+    n = min(pl_max(uid), len(items)) or 0
+    text = ("🎞️ دي قائمة تشغيل: «%s»\n"
+            "فيها %s مقطع. هجيب أحدث %s، واحد ورا التاني، وكل ملف لوحده.\n"
+            "لو مقطع أكبر من حد تيليجرام هضغطه، ولو الضغط مش نافع هبعت صوته."
+            % (cut(pl.get("title") or "بدون اسم", 60), _ar(count), _ar(n)))
+    kb = kb_playlist(jid, n)
+    try:
+        await status.edit_text(text, reply_markup=kb)
+    except Exception:  # noqa: BLE001
+        await status.reply_text(text, reply_markup=kb)
+
+
+async def do_playlist(update, ctx, want, jid=None):
+    """One job, N files: the same grab-and-send path as a single link, one item at a time."""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    job = job_get(jid)
+    base = (job or {}).get("link") or ctx.user_data.get("link") or {}
+    items = (base.get("playlist") or {}).get("items") or []
+    uid = update.effective_user.id
+    if not items:
+        await msg.reply_text("مش لاقي مقاطع في القائمة دي. ابعت اللينك تاني وأنا أحاول.")
+        return
+    n = min(pl_max(uid), len(items))
+    if job is None:
+        jid = job_new(uid, base, want)
+        job = DL_JOBS[jid]
+    job["want"] = want
+    job["cancelled"] = False
+    job["state"] = "queued"
+    outdir = os.path.join(WORK, str(uid), jid)
+    os.makedirs(outdir, exist_ok=True)
+    job_mark(uid, jid, base)
+    status = await msg.reply_text("بنزّل قائمة التشغيل... 🎞️", reply_markup=kb_job(jid))
+    job["status"] = status
+    job["task"] = asyncio.current_task()
+    got_slot = False
+    sent = 0
+    try:
+        got_slot = await job_slot(jid, status)
+        if not got_slot:
+            await _job_card_done(status, jid, "اتلغى ✖️ — ابعت اللينك تاني وقت ما تحب.")
+            return
+        job["state"] = "running"
+        for i, item in enumerate(items[:n], 1):
+            if job.get("cancelled"):
+                break
+            title = item.get("title") or ""
+            await edit_status(status, "🎞️ %s من %s\n«%s»\nبنزّل... ⏳"
+                              % (_ar(i), _ar(n), cut(title or "مقطع", 50)),
+                              markup=kb_job(jid))
+            job["link"] = {"url": item["url"], "title": title,
+                           "dur": item.get("dur") or 0,
+                           "site": base.get("site") or "", "fmts": []}
+            try:
+                await _download_and_send(update, ctx, job, status, outdir,
+                                         int(time.time() * 1000) + i)
+                sent += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("playlist item %s/%s failed: %s", i, n, str(e)[:200])
+                await msg.reply_text("المقطع «%s» ما نزلش. كمّلت اللي بعده."
+                                     % cut(title or "مقطع", 40))
+        if job.get("cancelled"):
+            await _job_card_done(status, jid, "اتلغى ✖️ — ابعت اللينك تاني وقت ما تحب.")
+        else:
+            await edit_status(status, "خلصت 🎞️ نزّلت %s من %s." % (_ar(sent), _ar(n)))
+    finally:
+        job["link"] = base
+        if got_slot:
+            JOB_LOCK.release()
+        if job.get("state") != "cancelled":
+            job["state"] = "done"
+        ops_log("download:playlist", ok=job.get("state") == "done",
+                secs=time.time() - job.get("created", time.time()),
+                note=(base.get("playlist") or {}).get("title", "")[:60])
+        job["task"] = None
+        job_unmark(uid, jid)
 
 
 async def _grab(link, want, outdir, stamp, status):
@@ -7048,7 +7162,7 @@ async def on_fm(update, ctx, data):
 ST_DIR = os.path.join(WORK, "settings")
 ST_PAGES = (8, 12, 20)
 ST_DEFAULTS = {"watch": True, "group_reply": False, "photo_video": True, "ai": True,
-               "page": 8, "youtube": True, "ytjs": False}
+               "page": 8, "youtube": True, "ytjs": False, "plmax": 5}
 ST_LABELS = (("watch", "🔔 تنبيه السعر"),
              ("group_reply", "💬 الرد على الجروبات"), ("photo_video", "🎬 الفيديو من الصور"),
              ("ai", "🤖 الذكاء الاصطناعي"))
@@ -7081,12 +7195,14 @@ def st_load(uid):
         if k not in raw:
             continue
         v = raw[k]
-        if k == "page":
+        if k in ("page", "plmax"):
             try:
                 v = int(v)
             except (TypeError, ValueError):
                 continue
-            if v not in ST_PAGES:
+            if k == "page" and v not in ST_PAGES:
+                continue
+            if k == "plmax" and v not in PL_CHOICES:
                 continue
         else:
             v = bool(v)
@@ -7125,6 +7241,28 @@ def st_page(uid):
         return int(st_load(uid).get("page") or 8)
     except Exception:  # noqa: BLE001
         return 8
+
+
+def pl_max(uid):
+    """How many items of a playlist he wants by default."""
+    try:
+        n = int(st_load(uid).get("plmax") or 5)
+    except Exception:  # noqa: BLE001
+        n = 5
+    return n if n in PL_CHOICES else 5
+
+
+def st_cycle_pl(uid):
+    d = st_load(uid)
+    try:
+        cur = int(d.get("plmax") or 5)
+    except Exception:  # noqa: BLE001
+        cur = 5
+    order = list(PL_CHOICES)
+    nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else order[1]
+    d["plmax"] = nxt
+    st_save(uid, d)
+    return nxt
 
 
 def st_cycle_page(uid):
@@ -7213,6 +7351,7 @@ def kb_set(uid):
          _btn("%s الذكاء الاصطناعي" % m("ai"), "set:t:ai")],
         [_btn("📄 الصفحات: %s" % _ar(d.get("page") or 8), "set:page"),
          _btn("▶️ يوتيوب", "yt:home")],
+        [_btn("🎞️ قائمة التشغيل: %s" % _ar(d.get("plmax") or 5), "set:pl")],
         [_btn("🗑️ إدارة البيانات", "set:data"), _btn("📦 نسخة احتياطية", "set:backup")],
         [_btn("📊 إحصائيات وسجل", "set:stats")],
         [_btn("↩️ رجوع", "menu:main")],
@@ -7542,6 +7681,10 @@ async def on_setting(update, ctx, data):
             await yt_test(update, ctx)
             return
         await yt_screen(update, ctx)
+        return
+    if act == "pl":
+        n = await asyncio.to_thread(st_cycle_pl, uid)
+        await _show_settings(update, ctx, "🎞️ قائمة التشغيل: هجيب %s" % _ar(n))
         return
     if act == "page":
         n = await asyncio.to_thread(st_cycle_page, uid)
@@ -9358,6 +9501,17 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("fm:"):
         await on_fm(update, ctx, data)
+        return
+
+    if data.startswith("pl:"):
+        parts = data.split(":")
+        pj = parts[1] if len(parts) > 1 else ""
+        pact = parts[2] if len(parts) > 2 else "v"
+        if pact == "n":
+            n = await asyncio.to_thread(st_cycle_pl, update.effective_user.id)
+            await playlist_card(update, ctx, ctx.user_data.get("link") or {}, msg, pj)
+            return
+        await do_playlist(update, ctx, "a" if pact == "a" else "v", jid=pj)
         return
 
     if data.startswith("lnk:"):
