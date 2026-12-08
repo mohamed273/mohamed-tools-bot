@@ -225,6 +225,20 @@ def mb(n):
     return f"{n / (1024 * 1024):.1f} ميجا"
 
 
+def display_name(title, path, fallback="ملف"):
+    """The name Telegram shows for a downloaded file: the video's own title, made safe.
+
+    The file on disk keeps its short stamp name, so nothing on the host changes;
+    only what he sees in Telegram does. Idea from his yt-dlp module.
+    """
+    ext = os.path.splitext(path)[1].lower() or ".mp4"
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", str(title or ""))
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if not name:
+        return fallback + ext
+    return (name[:80].strip(" .") or fallback) + ext
+
+
 # --------------------------------------------------------------------------
 # ffmpeg recipes
 # --------------------------------------------------------------------------
@@ -2384,13 +2398,14 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
         "dur": real_dur, "w": info.get("width", 0), "h": info.get("height", 0),
     }
     caption = ("🎵 " + (title or site)) if want == "a" else ("🎬 " + (title or site))
+    shown = display_name(title or site, path)
     try:
         with open(path, "rb") as fh:
             if want == "a":
-                await msg.reply_audio(audio=fh, title=title[:60] or "audio",
+                await msg.reply_audio(audio=fh, title=title[:60] or "audio", filename=shown,
                                       caption=caption, reply_markup=kb_audio())
             else:
-                await msg.reply_video(video=fh, caption=caption, duration=real_dur,
+                await msg.reply_video(video=fh, caption=caption, filename=shown, duration=real_dur,
                                       width=info.get("width", 0), height=info.get("height", 0),
                                       supports_streaming=True, reply_markup=kb_video())
     except Exception as e:  # noqa: BLE001

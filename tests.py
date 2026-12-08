@@ -1001,6 +1001,19 @@ def t_res_message_has_next_step():
     return "one message, with the files screen as the next step"
 
 
+def t_display_name():
+    """The name Telegram shows is the video's title, not our lnk_<stamp> file name."""
+    got = B.display_name("أغنية / حلوة: 100%", "/x/lnk_123.mp4")
+    assert got.endswith(".mp4"), got
+    assert "/" not in got and ":" not in got, "unsafe character kept: %r" % got
+    assert got.startswith("أغنية"), got
+    assert B.display_name("", "/x/a.mp3") == "ملف.mp3", B.display_name("", "/x/a.mp3")
+    assert B.display_name("...", "/x/a.mp4") == "ملف.mp4", B.display_name("...", "/x/a.mp4")
+    long = B.display_name("ا" * 200, "/x/a.mp4")
+    assert len(long) <= 84, len(long)
+    return "title kept, separators stripped, empty and dots fall back"
+
+
 def t_helpers_single_and_same():
     """One number parser, one escaper: no shadowed copy can change behaviour behind a call site."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
@@ -1560,6 +1573,7 @@ def main():
     check("resources: warn once", t_res_warns_once)
     check("resources: message + next step", t_res_message_has_next_step)
     check("helpers: one parser, one escaper", t_helpers_single_and_same)
+    check("media: file named after the video", t_display_name)
     check("http: one way out", t_http_layer_single)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
