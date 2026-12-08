@@ -1634,6 +1634,9 @@ def page_media(url):
 # link cascade: try everything, remember per host what worked, never hang
 # --------------------------------------------------------------------------
 LINK_MEMO = os.path.join(WORK, "link_memo.json")
+MEMO_TTL = int(os.environ.get("LINK_MEMO_TTL", str(6 * 3600)))   # seconds a resolved link stays
+MEMO_MAX = 200                                                   # entries kept
+MEMO_MAX_BYTES = 256 * 1024                                      # hard cap on the file
 CASCADE_BUDGET = 28
 RESOLVE_HARD = 30          # the whole resolve can never run longer than this
 RETRY_BUDGET = 12          # the one extra attempt before we answer
@@ -1641,29 +1644,89 @@ TRIED_AR = {"ytdlp": "الأداة", "bbc": "واجهة بي بي سي", "patter
             "iframe": "الإطار", "generic": "البحث في الصفحة", "direct": "تحميل مباشر"}
 
 
+MEMO_DROP = ("utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+             "fbclid", "gclid", "igshid", "si", "ref", "ref_src", "feature", "t")
+
+
+def _memo_key(url):
+    """One entry per link, not per site: two videos on one host are not the same video.
+
+    The query stays in the key (it is what names the item on most sites) minus the
+    tracking parameters, so the same link shared with utm junk still hits the cache.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        kept = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False)
+                if k.lower() not in MEMO_DROP]
+        query = urllib.parse.urlencode(sorted(kept))
+        return "%s://%s%s%s" % (parts.scheme.lower(), parts.netloc.lower(),
+                                parts.path.rstrip("/") or "/",
+                                ("?" + query) if query else "")
+    except Exception:  # noqa: BLE001
+        return (url or "")[:300]
+
+
 def _memo_read():
+    """Fresh, unexpired entries only. An expired or host-only row is dropped on read."""
     try:
         with open(LINK_MEMO, encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
+    if not isinstance(data, dict):
+        return {}
+    now = time.time()
+    out = {}
+    for key, rec in data.items():
+        if not isinstance(rec, dict) or "://" not in key:
+            continue                      # rows from the old host-keyed cache
+        if now - float(rec.get("t") or 0) > MEMO_TTL:
+            continue
+        out[key] = rec
+    return out
 
 
-def _memo_write(host, rec):
-    if not host:
+def _memo_write(url, rec):
+    key = _memo_key(url)
+    if not key:
         return
     try:
         data = _memo_read()
-        data[host] = rec
-        if len(data) > 300:
-            data = dict(list(data.items())[-300:])
+        rec = dict(rec)
+        rec["t"] = time.time()
+        data[key] = rec
+        if len(data) > MEMO_MAX:                       # newest win
+            keep = sorted(data.items(), key=lambda kv: -float(kv[1].get("t") or 0))
+            data = dict(keep[:MEMO_MAX])
+        blob = json.dumps(data, ensure_ascii=False)
+        while len(blob.encode("utf-8")) > MEMO_MAX_BYTES and data:
+            oldest = min(data.items(), key=lambda kv: float(kv[1].get("t") or 0))[0]
+            data.pop(oldest, None)
+            blob = json.dumps(data, ensure_ascii=False)
         tmp = LINK_MEMO + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False)
+            fh.write(blob)
         os.replace(tmp, LINK_MEMO)
     except Exception as e:  # noqa: BLE001
         log.warning("link memo write failed: %s", e)
+
+
+def memo_stats():
+    data = _memo_read()
+    try:
+        size = os.path.getsize(LINK_MEMO)
+    except OSError:
+        size = 0
+    return {"count": len(data), "bytes": size}
+
+
+def memo_clear():
+    n = len(_memo_read())
+    try:
+        os.remove(LINK_MEMO)
+    except OSError:
+        pass
+    return n
 
 
 def _plain_ok(media):
@@ -1836,7 +1899,7 @@ async def resolve_media(url, site, status=None):
     tried = []
     raw = ""
     deadline = time.time() + CASCADE_BUDGET
-    memo = _memo_read().get(host) or {}
+    memo = _memo_read().get(_memo_key(url)) or {}
 
     async def probe(target):
         nonlocal raw
@@ -1881,8 +1944,8 @@ async def resolve_media(url, site, status=None):
         info = await probe(url)
         if not info:
             return None
-        _memo_write(host, {"how": "ytdlp", "media": url, "title": info.get("title") or "",
-                           "dur": float(info.get("duration") or 0)})
+        _memo_write(url, {"how": "ytdlp", "media": url, "title": info.get("title") or "",
+                          "dur": float(info.get("duration") or 0)})
         return pack(info, url), "ytdlp"
 
     async def lane_page():
@@ -1897,12 +1960,12 @@ async def resolve_media(url, site, status=None):
                 return None
             info = await probe(media)
             if info:
-                _memo_write(host, {"how": route, "media": media, "title": got["title"],
-                                   "dur": got["dur"]})
+                _memo_write(url, {"how": route, "media": media, "title": got["title"],
+                                  "dur": got["dur"]})
                 return pack(info, media, title=got["title"], dur=got["dur"]), route
             if _plain_ok(media) and _media_ok(media, min_bytes=50000):
-                _memo_write(host, {"how": route + "+direct", "media": media,
-                                   "title": got["title"], "dur": got["dur"]})
+                _memo_write(url, {"how": route + "+direct", "media": media,
+                                  "title": got["title"], "dur": got["dur"]})
                 return (pack(None, media, True, title=got["title"], dur=got["dur"]),
                         route + "+direct")
         return None
@@ -6585,6 +6648,8 @@ def ops_text(days=7):
     per, rows = ops_stats(days)
     engine = ("🧩 محرك التنزيل: %s (المثبت من requirements.txt — مش بيتحدّث لوحده)"
               % _ar(ydl_version() or "مش معروف"))
+    cache = memo_stats()
+    engine += "\n🧠 كاش اللينكات: %s لينك · %s" % (_ar(cache["count"]), _human(cache["bytes"]))
     lines = ["📊 إحصائيات آخر %s يوم" % _ar(days), ""]
     if not per:
         lines.append("مفيش عمليات مسجلة لسه. أي تنزيل أو تعديل بيسجل نفسه هنا.")
@@ -7151,6 +7216,7 @@ def kb_set_data():
     return InlineKeyboardMarkup([
         [_btn("امسح المتابعات", "set:ask:watch"), _btn("امسح رسايل الجروبات", "set:ask:groups")],
         [_btn("امسح الشيتات", "set:ask:sheets"), _btn("🔄 إعادة ضبط", "set:ask:reset")],
+        [_btn("🧹 امسح كاش اللينكات", "set:ask:memo")],
         [_btn("📦 نسخة احتياطية", "set:backup"), _btn("📥 استرجاع نسخة", "set:restore")],
         [_btn("🔑 دخول المواقع", "set:ck")],
         [_btn("↩️ رجوع", "set:main")],
@@ -7220,6 +7286,7 @@ CLEAR_ASKS = {
     "groups": "تمسح كل رسايل الجروبات المتخزنة؟ العروض القديمة هتختفي من القوايم.",
     "sheets": "تمسح كل الشيتات المحفوظة؟ خد نسخة الأول بـ«نزّل الشيت» لو محتاجها.",
     "reset": "ترجع الإعدادات زي الأول؟ كل حاجة هتبقى على الافتراضي.",
+    "memo": "تمسح كاش اللينكات؟ مش هيخسر حاجة، بس أول لينك بعدها هياخد وقت أطول شوية.",
 }
 
 
@@ -7576,6 +7643,9 @@ async def on_setting(update, ctx, data):
             elif what == "reset":
                 await asyncio.to_thread(st_reset, uid)
                 note = "رجعت الإعدادات زي الأول ✅"
+            elif what == "memo":
+                n = await asyncio.to_thread(memo_clear)
+                note = "مسحت كاش اللينكات ✅ (%s لينك)" % _ar(n)
         except Exception as e:  # noqa: BLE001
             log.warning("settings clear failed: %s", e)
             note = "حصلت مشكلة وأنا بمسح. جرّب تاني."

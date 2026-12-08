@@ -860,6 +860,73 @@ def t_samples_resolve_online():
     return "%d samples resolved, cookies-only ones skipped" % checked
 
 
+def t_cache_keyed_by_url():
+    """Two links on the same site never share a cached result, and old host rows are dropped."""
+    orig = B.LINK_MEMO
+    B.LINK_MEMO = os.path.join(B.WORK, "tests", "memo_key.json")
+    try:
+        try:
+            os.remove(B.LINK_MEMO)
+        except OSError:
+            pass
+        a = "https://www.youtube.com/watch?v=AAA"
+        b = "https://www.youtube.com/watch?v=BBB"
+        assert B._memo_key(a) != B._memo_key(b), "two videos share one cache key"
+        assert B._memo_key(a) == B._memo_key(a + "&utm_source=tg&t=30"), \
+            "tracking junk made a second key for the same link"
+        B._memo_write(a, {"how": "ytdlp", "media": a, "title": "A"})
+        data = B._memo_read()
+        assert list(data) == [B._memo_key(a)], data
+        assert B._memo_read().get(B._memo_key(b)) is None, "one link answered for another"
+        with open(B.LINK_MEMO, "w", encoding="utf-8") as fh:
+            json.dump({"www.youtube.com": {"how": "ytdlp", "media": a},
+                       B._memo_key(a): data[B._memo_key(a)]}, fh)
+        assert list(B._memo_read()) == [B._memo_key(a)], "an old host-keyed row survived"
+    finally:
+        B.LINK_MEMO = orig
+    return "one entry per link, old host rows dropped"
+
+
+def t_cache_ttl_and_cap():
+    """An entry expires, the file stays under its cap, and clearing empties it."""
+    orig = B.LINK_MEMO
+    B.LINK_MEMO = os.path.join(B.WORK, "tests", "memo_cap.json")
+    try:
+        try:
+            os.remove(B.LINK_MEMO)
+        except OSError:
+            pass
+        B._memo_write("https://a.example/old", {"how": "x", "media": "m"})
+        data = B._memo_read()
+        key = B._memo_key("https://a.example/old")
+        data[key]["t"] = time.time() - B.MEMO_TTL - 10
+        with open(B.LINK_MEMO, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        assert not B._memo_read(), "an expired entry was kept"
+        for i in range(B.MEMO_MAX + 30):
+            B._memo_write("https://b.example/%d" % i, {"how": "x", "media": "m"})
+        got = B._memo_read()
+        assert len(got) <= B.MEMO_MAX, "%d entries kept" % len(got)
+        assert os.path.getsize(B.LINK_MEMO) <= B.MEMO_MAX_BYTES, "cache file over its cap"
+        n = B.memo_clear()
+        assert n == len(got), (n, len(got))
+        assert B.memo_stats()["count"] == 0
+    finally:
+        B.LINK_MEMO = orig
+    return "ttl drops old rows, cap keeps %d, clear empties it" % B.MEMO_MAX
+
+
+def t_cache_visible_and_clearable():
+    """He can see the cache in the stats screen and clear it from Settings."""
+    keys = [b.callback_data for r in B.kb_set_data().inline_keyboard for b in r]
+    assert "set:ask:memo" in keys, keys
+    assert "memo" in B.CLEAR_ASKS, list(B.CLEAR_ASKS)
+    text = B.ops_text()
+    assert "كاش اللينكات" in text, text[:200]
+    assert "محرك التنزيل" in text, text[:200]
+    return "stats line + a confirm-guarded clear button"
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1345,6 +1412,9 @@ def main():
     check("deen: section fully removed", t_deen_removed)
     check("sites: samples match the registry", t_samples_in_registry)
     check("sites: samples still resolve", t_samples_resolve_online)
+    check("cache: one entry per link", t_cache_keyed_by_url)
+    check("cache: ttl, cap, clear", t_cache_ttl_and_cap)
+    check("cache: shown and clearable", t_cache_visible_and_clearable)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)
