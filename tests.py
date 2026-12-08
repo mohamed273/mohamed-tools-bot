@@ -1003,8 +1003,14 @@ def t_res_message_has_next_step():
 def t_helpers_single_and_same():
     """One number parser, one escaper: no shadowed copy can change behaviour behind a call site."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
-    assert src.count("\ndef _num(") == 1, "more than one _num definition"
-    assert src.count("\ndef _esc(") == 1, "more than one _esc definition"
+    fmt_src = open(os.path.join(HERE, "fmt.py"), encoding="utf-8").read()
+    assert src.count("\ndef _num(") == 0, "a _num copy is still in bot.py"
+    assert src.count("\ndef _esc(") == 0, "an _esc copy is still in bot.py"
+    assert fmt_src.count("\ndef num(") == 1, "more than one num definition"
+    assert fmt_src.count("\ndef esc(") == 1, "more than one esc definition"
+    import fmt as F
+
+    assert B._num is F.num and B._esc is F.esc, "bot.py does not use the one home"
     assert B._num("1,234.50") == 1234.5
     assert B._num(" 12 ") == 12.0
     assert B._num(7) == 7.0

@@ -33,6 +33,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import site_registry as SITES      # one small file per site, in sites/
 
+from fmt import (ar as _ar, human as _human, num as _num, fmt_num as _fmt_num,
+                 rate as _fmt, esc as _esc, cut as _cut)   # one home each
+
 # --------------------------------------------------------------------------
 # boot diagnostics: printed before any third-party import can fail
 # --------------------------------------------------------------------------
@@ -3662,14 +3665,6 @@ _RATE_CACHE = {}
 
 def _norm(text):
     return (text or "").translate(_AR2EN).replace("،", " ").strip()
-
-
-def _fmt(n):
-    if n is None:
-        return "؟"
-    if abs(n) >= 100:
-        return "{:,.2f}".format(n).rstrip("0").rstrip(".")
-    return ("%.4f" % n).rstrip("0").rstrip(".")
 
 
 def _rates(base):
@@ -7329,16 +7324,6 @@ def _dir_size(path):
     return total
 
 
-def _human(n):
-    n = float(n or 0)
-    for unit in ("بايت", "كيلو", "ميجا", "جيجا"):
-        if n < 1024 or unit == "جيجا":
-            out = ("%d %s" % (n, unit)) if unit == "بايت" else ("%.1f %s" % (n, unit))
-            return _ar(out)
-        n /= 1024.0
-    return _ar("%d بايت" % n)
-
-
 def _built_at():
     try:
         return time.strftime("%d/%m %H:%M", time.localtime(os.path.getmtime(os.path.abspath(__file__))))
@@ -8167,39 +8152,12 @@ _BOILER_RXS = [re.compile(p, re.I) for p in (
     r"للطلب\s*:?[^\n]*", r"buy now[^\n]*", r"shop now[^\n]*", r"شوف العرض[^\n]*",
     r"عرض التفاصيل[^\n]*", r"البائع\s*:?[^\n]*", r"سماعا طيبا[^\n]*", r"شكرا[^\n]*",
 )]
-_AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
 _COMPARE_FILLER = {
     "عرض", "عروض", "تخفيض", "تخفيضات", "خصم", "جديد", "جديدة", "الان", "وصل", "وصلت",
     "متوفر", "اتوفر", "كمية", "بسعر", "سعر", "جنيه", "ج", "للبيع", "امازون", "من", "في",
     "على", "مع", "الي", "او", "و", "هو", "هي", "ده", "دي", "كمان", "بس", "فقط", "جميع",
     "كل", "اقوى", "افضل", "اصلي", "جودة", "عالية", "لينك", "رابط", "كود", "كوبون", "code",
 }
-
-
-def _ar(n):
-    return str(n).translate(_AR_DIGITS)
-
-
-def _num(raw):
-    """Parse one number out of a cell or a post: 1,234.50 -> 1234.5, junk -> None.
-
-    This is the only number parser. Display goes through _fmt_num, exchange rates
-    through _fmt; they format, they do not parse, and they are not interchangeable.
-    """
-    if raw is None:
-        return None
-    try:
-        return float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return None
-
-
-def _fmt_num(v):
-    if v is None:
-        return ""
-    if abs(v - round(v)) < 0.01:
-        return "{:,}".format(int(round(v)))
-    return "{:,.2f}".format(v)
 
 
 def _clean_url(u):
@@ -8415,20 +8373,6 @@ def _price_line(it):
         bits.append("كود " + it["code"])
     return " · ".join(bits)
 
-
-def _esc(t):
-    return html_lib.escape(str(t or ""), quote=False)
-
-
-def _cut(text, n):
-    """Shorten on a word boundary so a line never ends mid-word."""
-    text = (text or "").strip()
-    if len(text) <= n:
-        return text
-    cut = text[:n]
-    if " " in cut[int(n * 0.6):]:
-        cut = cut[:cut.rfind(" ")]
-    return cut.rstrip(" ،-·") + "…"
 
 
 def _deal_block(n, it):
