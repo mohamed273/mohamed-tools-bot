@@ -1204,6 +1204,68 @@ def build_id():
     return _BUILD["id"]
 
 
+SEG_TEST_URLS = (
+    "https://ash-speed.hetzner.com/20MB.bin",
+    "http://ipv4.download.thinkbroadband.com/20MB.zip",
+)
+
+
+def _seg_measure(url, conns, work):
+    """Time one download of the same file with this many connections."""
+    target = dlseg.probe(url)
+    if not target.size or not target.ranges_ok:
+        return None
+    path = os.path.join(work, "segtest_%d.bin" % conns)
+    t0 = time.time()
+    ok = dlseg.download_parts(url, path, target, conns, {"got": 0, "total": target.size})
+    spent = time.time() - t0
+    try:
+        got = os.path.getsize(path)
+    except OSError:
+        got = 0
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    if not ok or got != target.size:
+        return None
+    return spent, target.size
+
+
+async def cmd_segspeed(update, ctx):
+    """Owner only: measure one against three connections on this host, and say nothing to anyone else."""
+    owner = _owner_uid()
+    uid = update.effective_user.id if update.effective_user else 0
+    if not owner or uid != owner:
+        return
+    msg = await update.message.reply_text("بجرب السرعة على السيرفر... ⏱")
+    work = os.path.join(WORK, "tmp")
+    os.makedirs(work, exist_ok=True)
+    lines = []
+    for url in SEG_TEST_URLS:
+        try:
+            one = await asyncio.to_thread(_seg_measure, url, 1, work)
+            three = await asyncio.to_thread(_seg_measure, url, 3, work)
+        except Exception as e:  # noqa: BLE001
+            lines.append("فشل: %s" % str(e)[:80])
+            continue
+        if not one or not three:
+            lines.append("السيرفر ده مش بيدعم التقسيم: %s" % _host_of(url))
+            continue
+        gain = one[0] / three[0] if three[0] else 0
+        line = ("%s · %.1f ميجا" % (_host_of(url), one[1] / (1024 * 1024))
+                + "\nواحد: %.1f ث · تلاتة: %.1f ث · الفرق %.2f×" % (one[0], three[0], gain))
+        lines.append(line)
+        try:
+            ops_log("segspeed", True, three[0], "%s 1=%.2fs 3=%.2fs x%.2f"
+                    % (_host_of(url), one[0], three[0], gain))
+        except Exception:  # noqa: BLE001
+            pass
+        break
+    text = "\n".join(lines) or "مفيش سيرفر مناسب للتجربة دلوقتي."
+    await edit_status(msg, "⏱ قياس التحميل\n" + text)
+
+
 def kb_fail():
     """The one button every failure carries: the details, as text he can forward."""
     return InlineKeyboardMarkup([[InlineKeyboardButton("📋 انسخ التفاصيل", callback_data="fd:1")]])
@@ -8176,6 +8238,7 @@ def build_app(token=None):
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("voice", cmd_voice))
+    app.add_handler(CommandHandler("segspeed", cmd_segspeed))
     app.add_handler(CallbackQueryHandler(on_fail_details, pattern=r"^fd:"))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("menu", cmd_menu))
