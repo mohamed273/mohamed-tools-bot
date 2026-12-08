@@ -1381,6 +1381,11 @@ def t_backup_roundtrip():
     assert any(nm.startswith("settings/") for nm in names), "settings missing: %s" % names[:6]
     assert any("makhzan" in nm for nm in names), "sheets missing: %s" % names[:6]
 
+    # the backup button's own path: no argument, the timestamped temp name
+    zpath2, n2 = B.backup_make()
+    assert n2 > 0 and os.path.exists(zpath2), "the default-path backup did not land"
+    os.remove(zpath2)
+
     hit = B.wb_find(UID, "مخزن تجربة")
     assert hit, "test workbook missing before the loss"
     B.wb_delete(UID, hit.get("slug") or hit.get("name"))
@@ -1684,6 +1689,7 @@ def main():
            "mp4": fixture_mp4(os.path.join(TMP, "clip.mp4"))}
 
     check("boot: cold start builds and registers", t_boot_registers)
+    check("backup: makes and restores", t_backup_roundtrip)
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)
