@@ -24,6 +24,7 @@ import net as N  # noqa: E402
 import oplog as OL  # noqa: E402
 import settings_store as SS  # noqa: E402
 import ffargs as FF  # noqa: E402
+import storage as ST  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -1028,6 +1029,19 @@ def t_ops_single_home():
     return "one writer, same objects"
 
 
+def t_storage_single_home():
+    """Paths and backup live in one module now, and the numbers still come out."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    layer = open(os.path.join(HERE, "storage.py"), encoding="utf-8").read()
+    assert "def backup_make(" not in src, "bot.py still owns the backup"
+    assert "def backup_make(" in layer, "storage.py is missing it"
+    assert B.backup_make is ST.backup_make and B.storage_info is ST.storage_info
+    info = B.storage_info()
+    assert info["path"] and isinstance(info["durable"], bool), info
+    assert ST.WORK == B.WORK, "the module points somewhere else"
+    return "one home, data at %s" % info["path"]
+
+
 def t_ffargs_single_home():
     """The ffmpeg recipes live in one module now, and the recipes still build what ffmpeg needs."""
     src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
@@ -1606,6 +1620,7 @@ def main():
     check("settings: youtube panel", t_youtube_panel)
     check("settings: one store for the files", t_settings_single_home)
     check("media: one home for ffmpeg recipes", t_ffargs_single_home)
+    check("storage: one home for paths and backup", t_storage_single_home)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)
     check("qr: generate", t_qr)
