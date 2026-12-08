@@ -170,7 +170,10 @@ def t_compare():
     sandbox = os.path.join(TMP, "deals")
     os.makedirs(sandbox, exist_ok=True)
     real = B._deal_dir
-    B._deal_dir = lambda: sandbox          # never touch the live group store
+    real_mod = B.deals._deal_dir
+    sandbox_dir = lambda: sandbox          # never touch the live group store
+    B._deal_dir = sandbox_dir
+    B.deals._deal_dir = sandbox_dir        # the offer engine reads it from its own module
     try:
         B.group_store(-100777, "متجر أ", "عرض أرز مصري 5 كيلو\nالسعر: 250 جنيه", "tester")
         B.group_store(-100778, "متجر ب", "خصم على أرز مصري 5 كيلو\nالسعر: 235 جنيه", "tester")
@@ -180,6 +183,7 @@ def t_compare():
         out = B.compare_text("أرز مصري")
     finally:
         B._deal_dir = real
+        B.deals._deal_dir = real_mod
     assert out and "235" in out, "comparison missed the cheaper offer: %r" % (out or "")[:120]
     return out.splitlines()[0][:70]
 
