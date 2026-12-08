@@ -420,15 +420,10 @@ def kb_after_tts():
 # --------------------------------------------------------------------------
 CMDS_TEXT = (
     "*الأوامر اللي تكتبها بنفسك:*\n"
-    "• العروض — عروض آخر ٢٤ ساعة من القنوات والجروبات\n"
     "• قارن سامسونج 65 — يقارن نفس المنتج بين المصادر ويقولك الأرخص\n"
     "• بلغني لما سامسونج 65 ينزل تحت 25000 — متابعة سعر\n"
     "• متابعاتي — قايمة المتابعات\n"
     "• شيل متابعة سامسونج — تشيل متابعة\n"
-    "• قنواتي — قايمة القنوات\n"
-    "• ضيف قناة https://t.me/اسم — تضيف قناة\n"
-    "• شيل قناة الاسم — تشيل قناة\n"
-    "• حدّث القنوات — تقرا القنوات دلوقتي\n"
     "• الإعدادات — تشغّل وتقفل كل حاجة بنفسك\n"
     "• الشيتاتي — كل شيتاتك المحفوظة\n"
     "• افتح شيت الاسم — تختار الشيت المفتوح\n"
@@ -437,7 +432,7 @@ CMDS_TEXT = (
     "• المخزن — حالة الشيت المفتوح\n"
     "• الناقص — اللي محتاج تشتريه\n"
     "• رز = 5 — تظبط كمية صنف\n"
-    "• القرآن — منشورات دينية من الجروبات والقنوات\n"
+    "• القرآن — منشورات دينية من جروباتك\n"
     "• آية اليوم / أذكار / مواقيت الصلاة\n"
     "• /menu — القايمة من الأول\n"
 )
@@ -475,7 +470,7 @@ HELP_TEXT = (
     "• اعمل صورة من وصف بالكلام (واقعي / كرتون / أنمي / ٣د / بوستر)\n"
     "• شغل المخزن: عدّل شيت، داش بورد، رسوم، تنسيق، جدول ملخص، اسأل الشيت، "
     "ومخزن محفوظ يحسبلك الناقص\n"
-    "• عروض من قنواتك وجروباتك، ومقارنة نفس المنتج بينهم، وتنبيه لما السعر ينزل\n\n"
+    "• مقارنة نفس المنتج بين المصادر، وتنبيه لما السعر ينزل\n\n"
     "اكتب /menu في أي وقت تفتح القائمة من الأول.\n\n"
     "*حدود لازم تعرفها:*\n"
     "• أقصى ملف تبعتلياه 20 ميجا (ده حد تيليجرام نفسه، مش البوت).\n"
@@ -2263,7 +2258,6 @@ MENU_TEXTS = {
     "main": "اختار القسم اللي محتاجه 👇",
     "makhzan": "🏪 شغل المخزن\nكل حاجة الإكسل والمخزن هنا 👇",
     "makhzan2": "🏪 شغل المخزن\nباقي أدوات الشيت 👇",
-    "deals": "🛒 العروض\nكل اللي وصل من قنواتك وجروباتك 👇",
     "ai": "🤖 ذكاء اصطناعي\nاختار الأداة 👇",
     "ai2": "🤖 ذكاء اصطناعي\nباقي الأدوات 👇",
     "files": "🖼️ الملفات\nابعت الملف أو الصور، وبعدين اختار 👇",
@@ -2280,10 +2274,10 @@ MENU_TEXTS = {
 
 def kb_main():
     return InlineKeyboardMarkup([
-        [_btn("🏪 شغل المخزن", "menu:makhzan"), _btn("🛒 العروض", "menu:deals")],
+        [_btn("🏪 شغل المخزن", "menu:makhzan"), _btn("🔍 قارن منتج", "deals:compare")],
         [_btn("🤖 ذكاء اصطناعي", "menu:ai"), _btn("🖼️ الملفات", "menu:files")],
         [_btn("🕌 إسلاميات", "menu:deen"), _btn("ℹ️ المساعدة", "menu:help")],
-        [_btn("⚙️ الإعدادات", "menu:settings")],
+        [_btn("👀 متابعاتي", "deals:watch"), _btn("⚙️ الإعدادات", "menu:settings")],
     ])
 
 
@@ -2304,16 +2298,6 @@ def kb_menu_makhzan2():
         [_btn("👀 اعرض الجدول", "xl:view")],
         [_btn("📜 ماكرو", "xl:macro")],
         [_btn("↩️ رجوع", "menu:makhzan")],
-    ])
-
-
-def kb_menu_deals():
-    return InlineKeyboardMarkup([
-        [_btn("🛒 عروض النهارده", "deals:now")],
-        [_btn("🔍 قارن منتج", "deals:compare"), _btn("👀 متابعاتي", "deals:watch")],
-        [_btn("📡 قنواتي", "deals:chans"), _btn("🔄 حدّث القنوات", "deals:refresh")],
-        [_btn("⏰ ابعتهم مرتين", "deals:twice"), _btn("📊 كام رسالة", "deals:stat")],
-        [_btn("↩️ رجوع", "menu:main")],
     ])
 
 
@@ -2460,7 +2444,7 @@ def kb_pdf():
 
 MENU_KBS = {
     "main": kb_main, "makhzan": kb_menu_makhzan, "makhzan2": kb_menu_makhzan2,
-    "deals": kb_menu_deals, "ai": kb_menu_ai, "ai2": kb_menu_ai2,
+"ai": kb_menu_ai, "ai2": kb_menu_ai2,
     "files": kb_menu_files, "video": kb_menu_video, "video2": kb_menu_video2,
     "audio": kb_menu_audio, "photos": kb_menu_photos, "docs": kb_menu_docs,
     "tools": kb_menu_tools, "deen": kb_menu_deen, "help": kb_menu_help,
@@ -5760,12 +5744,12 @@ async def do_wb_del(update, ctx, slug):
 # --------------------------------------------------------------------------
 # settings: one small json per user, safe when the file is missing or broken
 # --------------------------------------------------------------------------
-APP_VERSION = "1.7"
+APP_VERSION = "1.8"
 ST_DIR = os.path.join(WORK, "settings")
 ST_PAGES = (8, 12, 20)
-ST_DEFAULTS = {"digest": False, "watch": True, "group_reply": False,
+ST_DEFAULTS = {"watch": True, "group_reply": False,
                "photo_video": True, "ai": True, "page": 8}
-ST_LABELS = (("digest", "🛒 العروض مرتين يوميًا"), ("watch", "🔔 تنبيه السعر"),
+ST_LABELS = (("watch", "🔔 تنبيه السعر"),
              ("group_reply", "💬 الرد على الجروبات"), ("photo_video", "🎬 الفيديو من الصور"),
              ("ai", "🤖 الذكاء الاصطناعي"))
 ST_KEYS = tuple(k for k, _ in ST_LABELS)
@@ -5783,10 +5767,6 @@ def st_load(uid):
         with open(p, encoding="utf-8") as fh:
             raw = json.load(fh)
     except FileNotFoundError:
-        try:
-            d["digest"] = bool(deal_state().get("twice"))
-        except Exception:  # noqa: BLE001
-            pass
         return d
     except Exception as e:  # noqa: BLE001
         log.warning("settings unreadable, using defaults: %s", e)
@@ -5837,13 +5817,6 @@ def st_toggle(uid, key):
         return d
     d[key] = not bool(d.get(key))
     st_save(uid, d)
-    if key == "digest":
-        try:
-            s = deal_state()
-            s["twice"] = d["digest"]
-            deal_save_state(s)
-        except Exception as e:  # noqa: BLE001
-            log.warning("digest mirror failed: %s", e)
     return d
 
 
@@ -5917,13 +5890,6 @@ def _built_at():
         return "؟"
 
 
-def _chan_count():
-    try:
-        return len(_chan_load().get("channels") or [])
-    except Exception:  # noqa: BLE001
-        return 0
-
-
 def st_build_text(uid):
     d = st_load(uid)
     lines = ["⚙️ الإعدادات", "",
@@ -5931,9 +5897,9 @@ def st_build_text(uid):
     for key, label in ST_LABELS:
         on = bool(d.get(key))
         lines.append("%s %s — %s" % ("✅" if on else "❌", label, "شغال" if on else "مقفول"))
-    lines.append("📄 عروض في الصفحة — %s" % _ar(d.get("page") or 8))
+    lines.append("📄 منشورات في الصفحة — %s" % _ar(d.get("page") or 8))
     lines += ["", "ℹ️ النسخة %s — آخر تحديث %s" % (APP_VERSION, _built_at()),
-              "📚 الشيتات: %s · 📡 القنوات: %s" % (_ar(len(wb_all(uid))), _ar(_chan_count())),
+              "📚 الشيتات: %s" % _ar(len(wb_all(uid))),
               "💾 المساحة المستخدمة: %s" % _human(_dir_size(WORK))]
     if os.path.abspath(MZ_DIR).startswith("/data"):
         lines.append("📁 الشيت على: قرص دائم (/data) — بيفضل بعد الريستارت")
@@ -5949,13 +5915,13 @@ def kb_set(uid):
         return "✅" if d.get(k) else "❌"
 
     return InlineKeyboardMarkup([
-        [_btn("%s العروض مرتين يوميًا" % m("digest"), "set:t:digest"),
-         _btn("%s تنبيه السعر" % m("watch"), "set:t:watch")],
-        [_btn("%s الرد على الجروبات" % m("group_reply"), "set:t:group_reply"),
-         _btn("%s الفيديو من الصور" % m("photo_video"), "set:t:photo_video")],
-        [_btn("%s الذكاء الاصطناعي" % m("ai"), "set:t:ai"),
-         _btn("📄 الصفحات: %s" % _ar(d.get("page") or 8), "set:page")],
-        [_btn("🗑️ إدارة البيانات", "set:data"), _btn("↩️ رجوع", "menu:main")],
+        [_btn("%s تنبيه السعر" % m("watch"), "set:t:watch"),
+         _btn("%s الرد على الجروبات" % m("group_reply"), "set:t:group_reply")],
+        [_btn("%s الفيديو من الصور" % m("photo_video"), "set:t:photo_video"),
+         _btn("%s الذكاء الاصطناعي" % m("ai"), "set:t:ai")],
+        [_btn("📄 الصفحات: %s" % _ar(d.get("page") or 8), "set:page"),
+         _btn("🗑️ إدارة البيانات", "set:data")],
+        [_btn("↩️ رجوع", "menu:main")],
     ])
 
 
@@ -6952,7 +6918,7 @@ def kb_digest(kind="offer", page=0, pages=1):
         nav.append(_btn("صفحة %s ➡️" % _ar(page + 2), "deals:pg:%s:%d" % (kind, page + 1)))
     if nav:
         rows.append(nav)
-    base = kb_deals() if kind == "offer" else kb_deen()
+    base = kb_deen()
     rows.extend(base.inline_keyboard)
     return InlineKeyboardMarkup(rows)
 
@@ -7221,28 +7187,22 @@ async def on_group_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return
 
 
-def kb_deals():
+def kb_prices():
     return InlineKeyboardMarkup([
-        [_btn("🛒 عروض آخر ٢٤ ساعة", "deals:now")],
-        [_btn("⏰ ابعتهم مرتين يوميًا (٩ص و٩م)", "deals:twice")],
-        [_btn("📡 قنواتي", "deals:chans"), _btn("🔄 حدّث القنوات", "deals:refresh")],
-        [_btn("📊 كام رسالة متخزنة؟", "deals:stat"), _btn("↩️ رجوع", "menu:deals")],
+        [_btn("🔍 قارن منتج", "deals:compare"), _btn("👀 متابعاتي", "deals:watch")],
+        [_btn("↩️ رجوع", "menu:main")],
     ])
 
 
-async def show_digest(update, ctx, kind="offer", page=0):
+async def show_digest(update, ctx, kind="deen", page=0):
     """One screen of the digest, with the المزيد button when there is more."""
     msg = update.callback_query.message if update.callback_query else update.effective_message
     text, pages, page = await asyncio.to_thread(
         deal_page, 24, kind, page, await asyncio.to_thread(st_page, update.effective_user.id))
     if not text:
-        empty = ("مفيش عروض متسجلة في آخر ٢٤ ساعة.\n"
-                 "لو لسه مضفتنيش في الجروبات: ضيف البوت في الجروب، وقفل Group Privacy من BotFather. "
-                 "وخد بالك إني بقرا الرسايل الجديدة بس — اللي فات مش بيتسجل."
-                 if kind == "offer" else
-                 "مفيش منشورات دينية متسجلة في آخر ٢٤ ساعة.\n"
+        empty = ("مفيش منشورات دينية متسجلة في آخر ٢٤ ساعة.\n"
                  "ضيفني في جروبات الأذكار والقرآن، وخد بالك إني بقرا الرسايل الجديدة بس.")
-        await msg.reply_text(empty, reply_markup=kb_deals() if kind == "offer" else kb_deen())
+        await msg.reply_text(empty, reply_markup=kb_deen())
         return
     kb = kb_digest(kind, page, pages)
     if update.callback_query is not None:
@@ -7252,20 +7212,6 @@ async def show_digest(update, ctx, kind="offer", page=0):
         except Exception as e:  # noqa: BLE001
             log.warning("digest edit failed: %s", e)
     await msg.reply_text(text, reply_markup=kb, parse_mode="HTML")
-
-
-async def do_deals(update, ctx):
-    if update.effective_chat and update.effective_chat.type != "private":
-        return
-    try:
-        await asyncio.to_thread(chan_refresh)
-    except Exception as e:  # noqa: BLE001
-        log.warning("channel refresh failed: %s", e)
-    try:
-        await watch_check(ctx.bot)
-    except Exception as e:  # noqa: BLE001
-        log.warning("watch check failed: %s", e)
-    await show_digest(update, ctx, "offer", 0)
 
 
 async def do_deen_digest(update, ctx, kind="deen"):
@@ -7290,9 +7236,9 @@ async def do_compare(update, ctx, query=""):
         await msg.reply_text(
             "مفيش عرض متخزن فيه «%s».\n"
             "جرّب كلمة أقل (اسم الماركة بس)، أو استنى لما ينزل عرض بيه." % q[:40],
-            reply_markup=kb_deals())
+            reply_markup=kb_prices())
         return
-    await msg.reply_text(text, reply_markup=kb_deals())
+    await msg.reply_text(text, reply_markup=kb_prices())
 
 
 async def do_watch_add(update, ctx, words, price_raw):
@@ -7306,12 +7252,12 @@ async def do_watch_add(update, ctx, words, price_raw):
     await msg.reply_text(
         "%s متابعة: «%s» تحت %s ج.\n"
         "هبعتلك أول ما ينزل السعر تحت الرقم ده، مرة واحدة لكل عرض."
-        % (verb, ent["words"], _fmt_num(price)), reply_markup=kb_deals())
+        % (verb, ent["words"], _fmt_num(price)), reply_markup=kb_prices())
 
 
 async def do_watch_list(update, ctx):
     msg = update.callback_query.message if update.callback_query else update.effective_message
-    await msg.reply_text(await asyncio.to_thread(watch_list_text), reply_markup=kb_deals())
+    await msg.reply_text(await asyncio.to_thread(watch_list_text), reply_markup=kb_prices())
 
 
 async def do_watch_remove(update, ctx, raw):
@@ -7319,93 +7265,18 @@ async def do_watch_remove(update, ctx, raw):
     ok = await asyncio.to_thread(watch_remove, raw)
     if not ok:
         await msg.reply_text("مفيش متابعة بالاسم ده. اكتب «متابعاتي» تشوفهم.",
-                             reply_markup=kb_deals())
+                             reply_markup=kb_prices())
         return
     await msg.reply_text("شلتها ✅\n\n" + await asyncio.to_thread(watch_list_text),
-                         reply_markup=kb_deals())
-
-
-async def deals_toggle(update, ctx):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    if update.effective_chat and update.effective_chat.type != "private":
-        return
-    st = await asyncio.to_thread(deal_state)
-    st["owner"] = update.effective_chat.id
-    await asyncio.to_thread(deal_save_state, st)
-    d = await asyncio.to_thread(st_toggle, update.effective_user.id, "digest")
-    if d.get("digest"):
-        await msg.reply_text("تمام ✅ هبعتلك العروض كل يوم الساعة ٩ الصبح و٩ بالليل.",
-                             reply_markup=kb_deals())
-    else:
-        await msg.reply_text("قفلت التقرير التلقائي. تفضل تقدر تطلب العروض وقت ما تحب.",
-                             reply_markup=kb_deals())
-
-
-async def deals_stat(update, ctx):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    rows, groups, size = 0, 0, 0
-    for path in glob.glob(os.path.join(_deal_dir(), "*.jsonl")):
-        groups += 1
-        size += os.path.getsize(path)
-        try:
-            with open(path, encoding="utf-8") as fh:
-                rows += sum(1 for _ in fh)
-        except OSError:
-            pass
-    st = await asyncio.to_thread(deal_state)
-    await msg.reply_text(
-        "📊 متخزن عندي %d رسالة (عروض ومنشورات) من %d جروب (%.1f كيلو).\n"
-        "بمسح أي حاجة أقدم من ٣ أيام، وبسيب آخر ٣٠٠ رسالة لكل جروب.\n"
-        "التقرير التلقائي: %s" % (rows, groups, size / 1024.0,
-                                  "شغال" if await asyncio.to_thread(
-                                      st_on, update.effective_user.id, "digest") else "مقفول"),
-        reply_markup=kb_deals())
+                         reply_markup=kb_prices())
 
 
 async def deals_tick(app):
-    """Twice a day at 9:00 and 21:00 Cairo time, only if he asked for it."""
+    """One pass over his saved price watches."""
     try:
         await watch_check(app)
     except Exception as e:  # noqa: BLE001
         log.warning("watch check: %s", e)
-    st = await asyncio.to_thread(deal_state)
-    try:
-        if st.get("owner") and _watch_load()["items"]:
-            if time.time() - float(st.get("last_chan") or 0) > 3600:
-                await asyncio.to_thread(chan_refresh)
-                st["last_chan"] = time.time()
-                await asyncio.to_thread(deal_save_state, st)
-    except Exception as e:  # noqa: BLE001
-        log.warning("watch refresh: %s", e)
-    if not st.get("owner"):
-        return
-    if not await asyncio.to_thread(st_on, int(st["owner"]), "digest"):
-        return
-    lt = time.localtime()
-    slot = "am" if lt.tm_hour == 9 else ("pm" if lt.tm_hour == 21 else None)
-    if not slot:
-        return
-    key = time.strftime("%Y-%m-%d", lt) + slot
-    if st.get("last") == key:
-        return
-    psize = await asyncio.to_thread(st_page, int(st["owner"]))
-    offers = await asyncio.to_thread(deal_digest, 24, "offer", psize)
-    deen = await asyncio.to_thread(deal_digest, 24, "deen", psize)
-    st["last"] = key
-    await asyncio.to_thread(deal_save_state, st)
-    if not offers and not deen:
-        return
-    digest = "\n\n".join(x for x in (offers, deen) if x)
-    if len(digest) > 3900:                       # cut between offers, never inside a tag
-        digest = digest[:3900].rsplit("\n\n", 1)[0]
-    try:
-        await app.bot.send_message(st["owner"], digest, parse_mode="HTML")
-    except Exception as e:  # noqa: BLE001
-        log.warning("deal digest html send failed, plain retry: %s", str(e)[:160])
-        try:
-            await app.bot.send_message(st["owner"], re.sub(r"<[^>]+>", "", digest))
-        except Exception as e2:  # noqa: BLE001
-            log.warning("deal digest send failed: %s", e2)
 
 
 async def deals_loop(app):
@@ -7571,361 +7442,6 @@ async def do_prayer(update, ctx):
            t["Asr"], t["Maghrib"], t["Isha"])
     )
     await send_long(msg, body, kb_deen())
-
-
-# --------------------------------------------------------------------------
-# public channels: read the t.me/s/<name> web preview (bots cannot join them)
-# --------------------------------------------------------------------------
-CHAN_FILE = os.path.join(DEAL_DIR, "channels.json")
-CHAN_MAX = 30
-SEED_CHANNELS = [
-    ("OffersEgyptofficial", "عروض لا تفوت 🇪🇬"),
-    ("Mostafasharaawy", "Mostafa Sharawy 👨🏻‍💻"),
-    ("MeemMagazine", "مجلة ميم.. مِرآتنا"),
-    ("PromoCodeOnlain", "عروض وخصومات🔥"),
-    ("dealsegypt", "عروض مصر 🇪🇬"),
-    ("Mego_Reviews", "𝙈𝙚𝙜𝙤 𝙍𝙚𝙫𝙞𝙚𝙬𝙨 - عروض ميجو"),
-    ("Deals_Trackers", "ملك الخصومات - Deals King"),
-    ("almazahi", "المزاحي لتجارة العدد"),
-    ("goldprice10000", "اسعار الذهب لحظيا بمصر 🇪🇬"),
-    ("Waffarly", "عروض وفرلي -WAFFARLY"),
-    ("gadilioperfume", "Gadilio perfume 🔥"),
-    ("EgyDiscounts", "Just Discounts"),
-    ("cityofdiscounts", "مدينة الخصومات"),
-    ("Sal7lyEgypt", "عروض صلحلي | Sal7ly"),
-    ("aswatmnnour", "أصوات من نور"),
-    ("AhlAlQura1", "ياعم صل على النبى ❤️"),
-    ("El_minshawy", "جَامِعْ تُرَاثِ المِنْشَاوِيْ 📻"),
-]
-CHAN_REFRESH_SECS = 300
-TG_UA = ("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
-         "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36")
-POST_RE = re.compile(r'data-post="([^"]+)"')
-TEXT_RE = re.compile(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', re.S)
-TIME_RE = re.compile(r'<time[^>]*datetime="([^"]+)"')
-TITLE_RE = re.compile(r'class="tgme_channel_info_header_title"[^>]*>(?:<i[^>]*></i>)?([^<]+)<')
-OG_TITLE_RE = re.compile(r'<meta property="og:title" content="([^"]*)"')
-CHAN_NOISE_RE = re.compile(r"(تابعنا على|قناتنا على|للانضمام|اشترك في|Follow us)", re.I)
-
-
-def _chan_load():
-    """Saved list + any built-in channel he has not removed. Never drops his own."""
-    data = None
-    try:
-        with open(CHAN_FILE, encoding="utf-8") as fh:
-            got = json.load(fh)
-        if isinstance(got, dict):
-            data = got
-    except Exception:  # noqa: BLE001
-        data = None
-    if data is None:
-        data = {"channels": [], "removed": []}
-    chans = [c for c in (data.get("channels") or []) if isinstance(c, dict) and c.get("name")]
-    removed = {str(r).lower() for r in (data.get("removed") or [])}
-    have = {c["name"].lower() for c in chans}
-    for n, t in SEED_CHANNELS:
-        if n.lower() in have or n.lower() in removed:
-            continue
-        chans.append({"name": n, "title": t, "added": 0, "last": 0})
-        have.add(n.lower())
-    data["channels"] = chans
-    return data
-
-
-def _chan_save(data):
-    try:
-        _deal_dir()
-        tmp = CHAN_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False)
-        os.replace(tmp, CHAN_FILE)
-    except Exception as e:  # noqa: BLE001
-        log.warning("channels save failed: %s", e)
-
-
-def chan_name(raw):
-    """t.me/<name>, https://t.me/s/<name>, @name, or a bare name."""
-    t = (raw or "").strip()
-    t = re.sub(r"^https?://", "", t)
-    t = re.sub(r"^(?:www\.)?t(?:elegram)?\.me/", "", t)
-    t = re.sub(r"^s/", "", t)
-    t = t.split("?")[0].split("/")[0].strip().lstrip("@")
-    return t if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", t or "") else ""
-
-
-def _tg_get(url, timeout=25):
-    import urllib.error
-    import urllib.request
-
-    req = urllib.request.Request(url, headers={"User-Agent": TG_UA,
-                                               "Accept-Language": "ar,en;q=0.7"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, resp.read().decode("utf-8", "replace")
-
-
-def _trim_channel_text(text):
-    """Drop the channel's own promo footer and keep the offer itself."""
-    t = re.sub(r"[ \t]+", " ", text or "").strip()
-    m = CHAN_NOISE_RE.search(t)
-    if m and m.start() > 30:
-        t = t[:m.start()].strip(" \n-•|")
-    t = re.sub(r"\n{2,}", "\n", t)
-    return t[:280].strip()
-
-
-def _clean_html(chunk):
-    txt = re.sub(r"<br\s*/?>", "\n", chunk)
-    txt = re.sub(r"<[^>]+>", "", txt)
-    txt = html_unescape(txt)
-    return re.sub(r"\n{3,}", "\n\n", txt).strip()
-
-
-def html_unescape(txt):
-    try:
-        import html as _html
-
-        return _html.unescape(txt)
-    except Exception:  # noqa: BLE001
-        return txt
-
-
-def tg_channel_fetch(name):
-    """Returns (posts, status, title). status: ok / private / missing / blocked."""
-    import urllib.error
-
-    try:
-        _, body = _tg_get("https://t.me/s/" + name)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return [], "missing", ""
-        return [], "blocked", ""
-    except Exception as e:  # noqa: BLE001
-        log.warning("t.me fetch failed: %s", e)
-        return [], "blocked", ""
-
-    marks = [m.start() for m in POST_RE.finditer(body)]
-    title = ""
-    mt = TITLE_RE.search(body) or OG_TITLE_RE.search(body)
-    if mt:
-        title = _clean_html(mt.group(1))[:60].strip()
-    posts = []
-    for i, start in enumerate(marks):
-        end = marks[i + 1] if i + 1 < len(marks) else len(body)
-        chunk = body[start:end]
-        pid = POST_RE.search(chunk).group(1)
-        mt2 = TEXT_RE.search(chunk)
-        raw_html = mt2.group(1) if mt2 else ""
-        text = _trim_channel_text(_clean_html(raw_html)) if mt2 else ""
-        links = [h for h in re.findall(r'href="(https?://[^"]+)"', raw_html)
-                 if "t.me/" not in h and "telegram." not in h]
-        mtime = TIME_RE.search(chunk)
-        ts = 0.0
-        if mtime:
-            try:
-                ts = time.mktime(time.strptime(mtime.group(1)[:19], "%Y-%m-%dT%H:%M:%S"))
-                ts -= time.timezone
-            except Exception:  # noqa: BLE001
-                ts = 0.0
-        if text:
-            posts.append({"id": pid, "text": text, "t": ts or time.time(),
-                          "links": links[:4]})
-    if posts:
-        return posts, "ok", title
-    # nothing parsed: is the channel there at all?
-    try:
-        _, page = _tg_get("https://t.me/" + name)
-        if "tgme_page_extra" in page or "tgme_page_title" in page:
-            return [], "private", title
-    except Exception:  # noqa: BLE001
-        return [], "blocked", ""
-    return [], "missing", ""
-
-
-def chan_store_posts(name, title, posts):
-    """Append the new offers from one channel. Returns how many were new."""
-    _deal_dir()
-    path = os.path.join(DEAL_DIR, "ch_" + re.sub(r"[^A-Za-z0-9_]", "", name) + ".jsonl")
-    seen = set()
-    try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    seen.add(json.loads(line).get("pid"))
-                except ValueError:
-                    continue
-    except FileNotFoundError:
-        pass
-    added = 0
-    rows = []
-    backfilled = False
-    if any(post.get("links") for post in posts):
-        try:
-            fixed = []
-            for line in open(path, encoding="utf-8"):
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    fixed.append(line)
-                    continue
-                if not row.get("links"):
-                    for post in posts:
-                        if post["id"] == row.get("pid") and post.get("links"):
-                            row["links"] = post["links"][:4]
-                            backfilled = True
-                            break
-                fixed.append(json.dumps(row, ensure_ascii=False) + "\n")
-            if backfilled:
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.writelines(fixed)
-        except FileNotFoundError:
-            pass
-        except Exception as e:  # noqa: BLE001
-            log.warning("link backfill failed: %s", e)
-    for post in posts:
-        if post["id"] in seen:
-            continue
-        kind = classify_group_text(post["text"])
-        if kind not in ("offer", "deen"):
-            continue
-        rows.append({"t": post["t"], "chat": name, "title": title or name,
-                     "from": "channel", "kind": kind, "pid": post["id"],
-                     "text": post["text"][:1500],
-                     "links": (post.get("links") or [])[:4]})
-    if rows:
-        try:
-            with open(path, "a", encoding="utf-8") as fh:
-                for row in rows:
-                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            _deal_trim(path)
-            added = len(rows)
-        except Exception as e:  # noqa: BLE001
-            log.warning("channel store failed: %s", e)
-    return added
-
-
-def chan_refresh(force=False):
-    """Fetch every saved channel at most once per CHAN_REFRESH_SECS."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    data = _chan_load()
-    now = time.time()
-    todo = [ch for ch in data.get("channels", [])
-            if force or now - float(ch.get("last") or 0) >= CHAN_REFRESH_SECS]
-    added, errors = 0, []
-    if todo:
-        def work(ch):
-            posts, status, title = tg_channel_fetch(ch["name"])
-            return ch, posts, status, title
-
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            results = list(pool.map(work, todo))
-        for ch, posts, status, title in results:
-            ch["last"] = now
-            if status == "ok":
-                if title and title != ch.get("title"):
-                    ch["title"] = title
-                added += chan_store_posts(ch["name"], ch.get("title") or ch["name"], posts)
-            else:
-                errors.append((ch["name"], status))
-        _chan_save(data)
-    return added, errors
-
-
-def chan_add(raw):
-    """Returns (status, name, title). status: ok / dup / full / private / missing / blocked / bad."""
-    name = chan_name(raw)
-    if not name:
-        return "bad", "", ""
-    data = _chan_load()
-    names = [c["name"].lower() for c in data.get("channels", [])]
-    if name.lower() in names:
-        return "dup", name, ""
-    if len(names) >= CHAN_MAX:
-        return "full", name, ""
-    posts, status, title = tg_channel_fetch(name)
-    if status != "ok":
-        return status, name, ""
-    data.setdefault("channels", []).append(
-        {"name": name, "title": title or name, "added": time.time(), "last": time.time()})
-    _chan_save(data)
-    chan_store_posts(name, title or name, posts)
-    return "ok", name, title or name
-
-
-def chan_remove(raw):
-    name = chan_name(raw)
-    data = _chan_load()
-    before = len(data.get("channels", []))
-    data["channels"] = [c for c in data.get("channels", []) if c["name"].lower() != name.lower()]
-    if len(data["channels"]) == before:
-        return False
-    gone = [r for r in (data.get("removed") or []) if str(r).lower() != name.lower()]
-    gone.append(name)  # so the built-in list does not bring it back
-    data["removed"] = gone
-    _chan_save(data)
-    try:
-        os.remove(os.path.join(DEAL_DIR, "ch_" + re.sub(r"[^A-Za-z0-9_]", "", name) + ".jsonl"))
-    except OSError:
-        pass
-    return True
-
-
-def chan_list_text():
-    data = _chan_load()
-    chans = data.get("channels", [])
-    if not chans:
-        return ("مفيش قنوات مضافة.\n"
-                "ابعتلي لينك القناة بالشكل ده: «ضيف قناة https://t.me/OffersEgyptofficial»")
-    lines = ["📡 قنواتك (%d من %d):" % (len(chans), CHAN_MAX)]
-    for c in chans:
-        last = float(c.get("last") or 0)
-        when = (time.strftime("%d/%m %H:%M", time.localtime(last))
-                if last else "لسه ما اتقريتش")
-        lines.append("• %s — %s — %s" % (c.get("title") or c["name"], c["name"], when))
-    lines.append("")
-    lines.append("تشيل واحدة: «شيل قناة الاسم».")
-    return "\n".join(lines)
-
-
-async def do_chan_add(update, ctx, raw):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    status = await msg.reply_text("بجيب القناة... 📡")
-    st, name, title = await asyncio.to_thread(chan_add, raw)
-    if st == "ok":
-        await edit_status(status, "ضفتها ✅ %s\nهجيب عروضها أول ما تكتب «العروض»." % title)
-        return
-    if st == "dup":
-        await edit_status(status, "القناة دي مضافة عندك أصلاً.")
-        return
-    if st == "full":
-        await edit_status(status, "وصلت للحد %d قناة. شيل واحدة الأول." % CHAN_MAX)
-        return
-    if st == "bad":
-        await edit_status(status, "مش عارف أقرا اسم القناة. ابعت اللينك كامل: https://t.me/اسم_القناة")
-        return
-    if st == "private":
-        await edit_status(status, "القناة دي مش بتعرض منشوراتها للعامة (خاصة)، فمش هقدر أقراها.")
-        return
-    if st == "missing":
-        await edit_status(status, "مفيش قناة بالاسم ده على تليجرام. اتأكد من اللينك.")
-        return
-    await edit_status(status, "تليجرام مش راضي يديني الصفحة دلوقتي. جرّب بعد شوية.")
-
-
-async def do_chan_list(update, ctx):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    await send_long(msg, chan_list_text(), kb_deals())
-
-
-async def do_chan_refresh(update, ctx):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    status = await msg.reply_text("بحدّث القنوات... 🔄")
-    added, errors = await asyncio.to_thread(chan_refresh, True)
-    text = "اتجابت %d عروض جديدة." % added
-    if errors:
-        names = "، ".join(n for n, _ in errors[:5])
-        text += "\nفي قنوات مش راضية تفتح دلوقتي: " + names
-    await edit_status(status, text)
 
 
 # --------------------------------------------------------------------------
@@ -8470,9 +7986,6 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("deals:"):
         act = data.split(":")[1]
-        if act == "now":
-            await do_deals(update, ctx)
-            return
         if act == "pg":
             parts = data.split(":")
             kind = parts[2] if len(parts) > 2 and parts[2] in ("offer", "deen") else "offer"
@@ -8484,18 +7997,6 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         if act == "watch":
             await do_watch_list(update, ctx)
-            return
-        if act == "twice":
-            await deals_toggle(update, ctx)
-            return
-        if act == "stat":
-            await deals_stat(update, ctx)
-            return
-        if act == "chans":
-            await do_chan_list(update, ctx)
-            return
-        if act == "refresh":
-            await do_chan_refresh(update, ctx)
             return
         if act == "quran":
             await do_deen_digest(update, ctx, "deen")
@@ -8869,24 +8370,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
     word = text.strip().strip("؟!.").strip()
     low = text.strip()
-    for pref in ("ضيف قناة", "أضف قناة", "اضف قناة", "ضيفلي قناة", "add channel"):
-        if low.lower().startswith(pref):
-            await do_chan_add(update, ctx, low[len(pref):].strip())
-            return
-    for pref in ("شيل قناة", "امسح قناة", "احذف قناة", "remove channel"):
-        if low.lower().startswith(pref):
-            raw = low[len(pref):].strip()
-            ok = await asyncio.to_thread(chan_remove, raw)
-            if ok:
-                await update.message.reply_text("شلتها. القنوات الباقية:\n" + chan_list_text())
-            else:
-                await update.message.reply_text("مفيش قناة بالاسم ده في قايمتك. اكتب «قنواتي» تشوفهم.")
-            return
-    if word in ("قنواتي", "القنوات"):
-        await do_chan_list(update, ctx)
-        return
-    if word in ("العروض", "عروض"):
-        await do_deals(update, ctx)
+    if word in ("العروض", "عروض", "قنواتي", "القنوات", "حدّث القنوات", "حدث القنوات"):
+        await update.message.reply_text(
+            "قسم العروض والقنوات مش موجود في البوت خلاص.\nاكتب /menu تشوف اللي فاضل.")
         return
     if word in ("متابعاتي", "المتابعات", "متابعات"):
         await do_watch_list(update, ctx)
