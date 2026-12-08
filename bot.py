@@ -445,8 +445,6 @@ CMDS_TEXT = (
     "• المخزن — حالة الشيت المفتوح\n"
     "• الناقص — اللي محتاج تشتريه\n"
     "• رز = 5 — تظبط كمية صنف\n"
-    "• القرآن — منشورات دينية من جروباتك\n"
-    "• آية اليوم / أذكار / مواقيت الصلاة\n"
     "• /menu — القايمة من الأول\n"
 )
 
@@ -2823,7 +2821,6 @@ MENU_TEXTS = {
     "photos": "🖼️ صور\nابعت الصور الأول، وبعدين اختار 👇",
     "docs": "📄 مستندات\nصور ← مستند، مستند ← صور، ودمج 👇",
     "tools": "🧰 أدوات صغيرة 👇",
-    "deen": "🕌 إسلاميات\nاختار 👇",
     "help": "ℹ️ المساعدة 👇",
 }
 
@@ -2832,7 +2829,7 @@ def kb_main():
     return InlineKeyboardMarkup([
         [_btn("🏪 شغل المخزن", "menu:makhzan"), _btn("🔍 قارن منتج", "deals:compare")],
         [_btn("🤖 ذكاء اصطناعي", "menu:ai"), _btn("🖼️ الملفات", "menu:files")],
-        [_btn("🕌 إسلاميات", "menu:deen"), _btn("ℹ️ المساعدة", "menu:help")],
+        [_btn("ℹ️ المساعدة", "menu:help")],
         [_btn("👀 متابعاتي", "deals:watch"), _btn("⚙️ الإعدادات", "menu:settings")],
     ])
 
@@ -2939,15 +2936,6 @@ def kb_menu_tools():
     ])
 
 
-def kb_menu_deen():
-    return InlineKeyboardMarkup([
-        [_btn("📖 آية اليوم", "deen:ayah"), _btn("📿 أذكار", "deen:adhkar")],
-        [_btn("🕌 مواقيت الصلاة", "deen:prayer")],
-        [_btn("📖 قرآن الجروبات", "deals:quran"), _btn("📿 أذكار الجروبات", "deals:adhkar")],
-        [_btn("↩️ رجوع", "menu:main")],
-    ])
-
-
 def kb_menu_help():
     return InlineKeyboardMarkup([
         [_btn("📋 كل اللي بيعمله", "help:all"), _btn("⌨️ أوامر مكتوبة", "help:cmds")],
@@ -3004,7 +2992,7 @@ MENU_KBS = {
     "ai": kb_menu_ai, "ai2": kb_menu_ai2,
     "files": kb_menu_files, "video": kb_menu_video, "video2": kb_menu_video2,
     "audio": kb_menu_audio, "photos": kb_menu_photos, "docs": kb_menu_docs,
-    "tools": kb_menu_tools, "deen": kb_menu_deen, "help": kb_menu_help,
+    "tools": kb_menu_tools, "help": kb_menu_help,
 }
 
 
@@ -5907,13 +5895,6 @@ DEAL_WORDS = re.compile(
 DEAL_URL = re.compile(r"https?://[^\s<>\"']+|t\.me/[^\s<>\"']+")
 DEAL_CODE = re.compile(
     r"(?:كود|كود الخصم|كوبون|code|coupon|promo)[\s:\-–]*([A-Za-z0-9_\-]{3,24})", re.I)
-DEEN_WORDS = re.compile(
-    r"قرآن|القرآن|آية|اية|سورة|سوره|ذكر|أذكار|اذكار|حديث|دعاء|سبحان|الحمد لله|"
-    r"لا إله إلا الله|اللهم|استغفار|أستغفر|تسبيح|صدقة|صلى الله عليه وسلم|ﷺ|"
-    r"تقبل الله|جزاك الله|رمضان|تلاوة|الشيخ", re.I)
-DEEN_ONLY = re.compile(r"^\s*(?:https?://|t\.me/)", re.I)
-
-
 AR_TATWEEL = "\u0640"
 AR_MARKS = re.compile(r"[\u0617-\u061A\u064B-\u0652\u0670\u06D6-\u06ED]")
 
@@ -5923,15 +5904,13 @@ def _norm_ar(t):
 
 
 def classify_group_text(text):
-    """offer / deen / None - plain code, no model."""
+    """offer / None - plain code, no model."""
     t = _norm_ar(text or "")
     has_price = bool(re.search(
         r"\d+\s*%|٪|جنيه|ج\.م|EGP|\d+\s*ج(?![ا-ي])|خصم|تخفيض|كوبون|كود|coupon|"
         r"promo|discount|code:|\boffer\b|\bdeal\b|سعر|بدلا من|بدل من", t, re.I))
     if has_price:
         return "offer"
-    if DEEN_WORDS.search(t) and len(t) > 25:
-        return "deen"
     return None
 
 
@@ -8096,16 +8075,6 @@ def _split_post(text, links):
     return [text or ""]
 
 
-_DEEN_WORDS = ("الله", "القرآن", "القران", "النبي", "النبي", "صلى", "حديث", "أذكار",
-               "اذكار", "سورة", "آية", "اية", "الشيخ", "دعاء", "تسبيح", "الحمد",
-               "اللهم", "سبحان", "تلاوة", "المصحف", "استغفار", "المنشاوي", "قرآن")
-
-
-def _deen_score(text):
-    t = _norm_ar(text or "")
-    return sum(1 for w in _DEEN_WORDS if w in t)
-
-
 def deal_items(hours=24, kind="offer", across=True):
     """Clean, de-duplicated list of what came in, newest first.
 
@@ -8150,16 +8119,6 @@ def deal_items(hours=24, kind="offer", across=True):
                 url = links[idx] if idx < len(links) else links[0]
             title = _title_of(seg)
             price, old, disc = _price_of(seg)
-            if kind == "deen":
-                if len(title) < 12 or _deen_score(seg) < 2:
-                    continue
-                item = {"title": _title_of(seg, 110), "src": src, "url": "", "t": row.get("t")}
-                key = re.sub(r"\s+", " ", title)[:60]
-                if key in seen_title:
-                    continue
-                seen_title.append(key)
-                items.append(item)
-                continue
             if not title or len(title) < 6:
                 continue
             code = DEAL_CODE.search(_norm_ar(seg))
@@ -8264,10 +8223,7 @@ def deal_page(hours=24, kind="offer", page=0, size=None):
     pages = max(1, (len(items) + size - 1) // size)
     page = max(0, min(int(page or 0), pages - 1))
     chunk = items[page * size:(page + 1) * size]
-    if kind == "deen":
-        head = "🕌 %s منشور · %s مصدر" % (_ar(total_found), _ar(srcs))
-    else:
-        head = "🛒 %s عرض · %s مصدر" % (_ar(total_found), _ar(srcs))
+    head = "🛒 %s عرض · %s مصدر" % (_ar(total_found), _ar(srcs))
     sub = []
     if pages > 1:
         sub.append("صفحة %s من %s" % (_ar(page + 1), _ar(pages)))
@@ -8277,11 +8233,7 @@ def deal_page(hours=24, kind="offer", page=0, size=None):
         head += "\n" + " · ".join(sub)
     blocks = []
     for n, it in enumerate(chunk, start=page * size + 1):
-        if kind == "deen":
-            blocks.append("• %s — %s" % (_esc(_cut(it["title"], 95)),
-                                          _esc(_cut(it.get("src") or "", 26))))
-        else:
-            blocks.append("\n".join(_deal_block(n, it)))
+        blocks.append("\n".join(_deal_block(n, it)))
     return head + "\n\n" + "\n\n".join(blocks), pages, page
 
 
@@ -8305,8 +8257,7 @@ def kb_digest(kind="offer", page=0, pages=1):
         nav.append(_btn("صفحة %s ➡️" % _ar(page + 2), "deals:pg:%s:%d" % (kind, page + 1)))
     if nav:
         rows.append(nav)
-    base = kb_deen()
-    rows.extend(base.inline_keyboard)
+    rows.append([_btn("↩️ رجوع", "menu:main")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -8581,15 +8532,15 @@ def kb_prices():
     ])
 
 
-async def show_digest(update, ctx, kind="deen", page=0):
+async def show_digest(update, ctx, kind="offer", page=0):
     """One screen of the digest, with the المزيد button when there is more."""
     msg = update.callback_query.message if update.callback_query else update.effective_message
     text, pages, page = await asyncio.to_thread(
         deal_page, 24, kind, page, await asyncio.to_thread(st_page, update.effective_user.id))
     if not text:
-        empty = ("مفيش منشورات دينية متسجلة في آخر ٢٤ ساعة.\n"
-                 "ضيفني في جروبات الأذكار والقرآن، وخد بالك إني بقرا الرسايل الجديدة بس.")
-        await msg.reply_text(empty, reply_markup=kb_deen())
+        empty = ("مفيش عروض متسجلة في آخر ٢٤ ساعة.\n"
+                 "ضيفني في جروبات العروض، وخد بالك إني بقرا الرسايل الجديدة بس.")
+        await msg.reply_text(empty, reply_markup=kb_prices())
         return
     kb = kb_digest(kind, page, pages)
     if update.callback_query is not None:
@@ -8599,10 +8550,6 @@ async def show_digest(update, ctx, kind="deen", page=0):
         except Exception as e:  # noqa: BLE001
             log.warning("digest edit failed: %s", e)
     await msg.reply_text(text, reply_markup=kb, parse_mode="HTML")
-
-
-async def do_deen_digest(update, ctx, kind="deen"):
-    await show_digest(update, ctx, "deen", 0)
 
 
 async def do_compare(update, ctx, query=""):
@@ -8674,161 +8621,6 @@ async def deals_loop(app):
         except Exception as e:  # noqa: BLE001
             log.warning("deals loop: %s", e)
         await asyncio.sleep(600)
-
-
-# --------------------------------------------------------------------------
-# islamic bits: verse of the day, adhkar, prayer times for Port Said
-# --------------------------------------------------------------------------
-PRAYER_LAT, PRAYER_LON = 31.2653, 32.3019
-DEEN_CACHE = os.path.join(WORK, "deen_cache.json")
-AYAH_REFS = [
-    "2:255", "2:286", "3:139", "3:159", "3:200", "4:103", "6:17", "7:96", "9:51",
-    "10:62", "11:88", "13:11", "13:28", "14:7", "16:97", "17:80", "18:10", "20:114",
-    "21:87", "24:35", "25:74", "29:69", "33:3", "33:41", "39:53", "40:60", "41:30",
-    "49:13", "55:13", "57:4", "59:22", "64:11", "65:3", "67:1", "94:5", "94:6",
-    "103:3", "112:1",
-]
-ADHKAR_MORNING = [
-    ("آية الكرسي", "اقرأها مرة واحدة في الصباح."),
-    ("أَصْبَحْنَا وَأَصْبَحَ الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا شَرِيكَ لَهُ.", "مرة واحدة"),
-    ("اللَّهُمَّ بِكَ أَصْبَحْنَا، وَبِكَ أَمْسَيْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ النُّشُورُ.", "مرة واحدة"),
-    ("حَسْبِيَ اللَّهُ لَا إِلَهَ إِلَّا هُوَ عَلَيْهِ تَوَكَّلْتُ وَهُوَ رَبُّ الْعَرْشِ الْعَظِيمِ.", "٧ مرات"),
-    ("أَعُوذُ بِكَلِمَاتِ اللَّهِ التَّامَّاتِ مِنْ شَرِّ مَا خَلَقَ.", "٣ مرات"),
-    ("سُبْحَانَ اللَّهِ وَبِحَمْدِهِ.", "١٠٠ مرة"),
-    ("رَضِيتُ بِاللَّهِ رَبًّا، وَبِالْإِسْلَامِ دِينًا، وَبِمُحَمَّدٍ ﷺ نَبِيًّا.", "٣ مرات"),
-]
-ADHKAR_EVENING = [
-    ("آية الكرسي", "اقرأها مرة واحدة في المساء."),
-    ("أَمْسَيْنَا وَأَمْسَى الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا شَرِيكَ لَهُ.", "مرة واحدة"),
-    ("اللَّهُمَّ بِكَ أَمْسَيْنَا، وَبِكَ أَصْبَحْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ الْمَصِيرُ.", "مرة واحدة"),
-    ("حَسْبِيَ اللَّهُ لَا إِلَهَ إِلَّا هُوَ عَلَيْهِ تَوَكَّلْتُ وَهُوَ رَبُّ الْعَرْشِ الْعَظِيمِ.", "٧ مرات"),
-    ("أَعُوذُ بِكَلِمَاتِ اللَّهِ التَّامَّاتِ مِنْ شَرِّ مَا خَلَقَ.", "٣ مرات"),
-    ("سُبْحَانَ اللَّهِ وَبِحَمْدِهِ.", "١٠٠ مرة"),
-    ("رَضِيتُ بِاللَّهِ رَبًّا، وَبِالْإِسْلَامِ دِينًا، وَبِمُحَمَّدٍ ﷺ نَبِيًّا.", "٣ مرات"),
-]
-
-
-def _deen_cache_load():
-    try:
-        with open(DEEN_CACHE, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-def _deen_cache_save(data):
-    try:
-        tmp = DEEN_CACHE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False)
-        os.replace(tmp, DEEN_CACHE)
-    except Exception as e:  # noqa: BLE001
-        log.warning("deen cache save failed: %s", e)
-
-
-def _http_json(url, timeout=20):
-    import urllib.request
-
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
-
-
-def prayer_times_today():
-    """Port Said, Egyptian General Authority method (5). Cached per day."""
-    import urllib.parse
-
-    day = time.strftime("%Y-%m-%d")
-    cache = _deen_cache_load()
-    if cache.get("prayer_day") == day and cache.get("prayer"):
-        return cache["prayer"]
-    q = urllib.parse.urlencode({
-        "latitude": PRAYER_LAT, "longitude": PRAYER_LON, "method": 5,
-        "timezonestring": "Africa/Cairo",
-    })
-    data = _http_json("https://api.aladhan.com/v1/timings?" + q, timeout=25)["data"]
-    t = data["timings"]
-    hij = data.get("date", {}).get("hijri", {})
-    out = {
-        "day": day,
-        "hijri": "%s %s %s" % (hij.get("day", ""), hij.get("month", {}).get("ar", ""),
-                               hij.get("year", "")),
-        "times": {k: t[k][:5] for k in ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha")},
-        "method": (data.get("meta") or {}).get("method", {}).get("name", ""),
-    }
-    cache["prayer_day"] = day
-    cache["prayer"] = out
-    _deen_cache_save(cache)
-    return out
-
-
-def ayah_today():
-    """One verse, stable for the whole day, cached."""
-    day = time.strftime("%Y-%m-%d")
-    cache = _deen_cache_load()
-    if cache.get("ayah_day") == day and cache.get("ayah"):
-        return cache["ayah"]
-    idx = int(time.strftime("%j")) % len(AYAH_REFS)
-    ref = AYAH_REFS[idx]
-    data = _http_json("https://api.alquran.cloud/v1/ayah/" + ref, timeout=25)["data"]
-    out = {"ref": ref, "surah": data["surah"]["name"], "n": data["numberInSurah"],
-           "text": data["text"], "day": day}
-    cache["ayah_day"] = day
-    cache["ayah"] = out
-    _deen_cache_save(cache)
-    return out
-
-
-def kb_deen():
-    return InlineKeyboardMarkup([
-        [_btn("📖 قرآن الجروبات", "deals:quran"), _btn("📿 أذكار الجروبات", "deals:adhkar")],
-        [_btn("↩️ رجوع", "menu:deen")],
-    ])
-
-
-async def do_ayah(update, ctx):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    try:
-        a = await asyncio.to_thread(ayah_today)
-    except Exception as e:  # noqa: BLE001
-        log.warning("ayah failed: %s", e)
-        await msg.reply_text("مش قادر أجيب الآية دلوقتي. جرّب تاني بعد شوية.",
-                             reply_markup=kb_deen())
-        return
-    await send_long(msg, "📖 %s — آية %s\n\n%s" % (a["surah"], a["n"], a["text"]),
-                    kb_deen())
-
-
-async def do_adhkar(update, ctx):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    hour = time.localtime().tm_hour
-    morning = 4 <= hour < 16
-    items = ADHKAR_MORNING if morning else ADHKAR_EVENING
-    head = "📿 أذكار الصباح" if morning else "📿 أذكار المساء"
-    lines = [head, ""]
-    for text, count in items:
-        lines.append("• " + text + "  (" + count + ")")
-    await send_long(msg, "\n".join(lines), kb_deen())
-
-
-async def do_prayer(update, ctx):
-    msg = update.callback_query.message if update.callback_query else update.effective_message
-    try:
-        p = await asyncio.to_thread(prayer_times_today)
-    except Exception as e:  # noqa: BLE001
-        log.warning("prayer failed: %s", e)
-        await msg.reply_text("مش قادر أجيب المواقيت دلوقتي. جرّب تاني بعد شوية.",
-                             reply_markup=kb_deen())
-        return
-    t = p["times"]
-    body = (
-        "🕌 مواقيت الصلاة في بورسعيد — %s\n%s هـ\n\n"
-        "الفجر: %s\nالشروق: %s\nالظهر: %s\nالعصر: %s\nالمغرب: %s\nالعشاء: %s\n\n"
-        "الطريقة: الهيئة المصرية العامة للمساحة."
-        % (p["day"], p.get("hijri") or "", t["Fajr"], t["Sunrise"], t["Dhuhr"],
-           t["Asr"], t["Maghrib"], t["Isha"])
-    )
-    await send_long(msg, body, kb_deen())
 
 
 # --------------------------------------------------------------------------
@@ -9357,25 +9149,11 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await on_tool(update, ctx, data)
         return
 
-    if data.startswith("deen:"):
-        act = data.split(":")[1]
-        if act == "ayah":
-            await do_ayah(update, ctx)
-            return
-        if act == "adhkar":
-            await do_adhkar(update, ctx)
-            return
-        if act == "prayer":
-            await do_prayer(update, ctx)
-            return
-        await msg.reply_text("الزرار ده مش متاح.", reply_markup=kb_deen())
-        return
-
     if data.startswith("deals:"):
         act = data.split(":")[1]
         if act == "pg":
             parts = data.split(":")
-            kind = parts[2] if len(parts) > 2 and parts[2] in ("offer", "deen") else "offer"
+            kind = "offer" if len(parts) > 2 and parts[2] == "offer" else "offer"
             page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
             await show_digest(update, ctx, kind, page)
             return
@@ -9384,12 +9162,6 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         if act == "watch":
             await do_watch_list(update, ctx)
-            return
-        if act == "quran":
-            await do_deen_digest(update, ctx, "deen")
-            return
-        if act == "adhkar":
-            await do_deen_digest(update, ctx, "deen")
             return
         await msg.reply_text("الزرار ده مش متاح.")
         return
@@ -9848,21 +9620,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if word in ("الناقص", "المطلوب", "اشتري ايه", "اشتري إيه", "هشتري ايه"):
         await do_mz_buy(update, ctx)
-        return
-    if word in ("القرآن", "القران", "قرآن الجروبات"):
-        await do_deen_digest(update, ctx, "deen")
-        return
-    if word in ("الأذكار", "الاذكار", "أذكار الجروبات"):
-        await do_deen_digest(update, ctx, "deen")
-        return
-    if word in ("آية اليوم", "اية اليوم", "آيه اليوم"):
-        await do_ayah(update, ctx)
-        return
-    if word in ("أذكار", "اذكار"):
-        await do_adhkar(update, ctx)
-        return
-    if word in ("مواقيت الصلاة", "الصلاة", "مواعيد الصلاة"):
-        await do_prayer(update, ctx)
         return
     awaiting = ctx.user_data.get("await")
     m = ctx.user_data.get("media")

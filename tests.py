@@ -263,30 +263,6 @@ async def _stub_reply(fn, *args):
     return (m.sent + m.edits) or [""]
 
 
-def t_ayah():
-    out = asyncio.run(_stub_reply(B.do_ayah))
-    text = " ".join(out)
-    assert "سُورَة" in text or "آية" in text, "ayah route produced: %r" % text[:80]
-    return text.splitlines()[0][:60]
-
-
-def t_adhkar():
-    out = asyncio.run(_stub_reply(B.do_adhkar))
-    text = " ".join(out)
-    assert "أذكار" in text, "adhkar route produced: %r" % text[:80]
-    return text.splitlines()[0][:60]
-
-
-def t_prayer():
-    cache = os.path.join(B.WORK, "deen_cache.json")
-    if not os.path.exists(cache):
-        raise SkipTest("no prayer cache and no network in this run")
-    out = asyncio.run(_stub_reply(B.do_prayer))
-    text = " ".join(out)
-    assert "الفجر" in text and "المغرب" in text, "prayer times missing: %r" % text[:80]
-    return text.splitlines()[0][:60]
-
-
 # ---------------------------------------------------------------- ocr / pdf / qr
 def t_ocr():
     if not B.ocr_ready():
@@ -815,6 +791,23 @@ def t_registry_new_site_online():
     return "%s via %s (lanes tried: %s)" % (B.site_name(url), how, names)
 
 
+def t_deen_removed():
+    """The إسلاميات section is gone: no route, no button, no digest kind left behind."""
+    for gone in ("do_ayah", "do_adhkar", "do_prayer", "kb_menu_deen", "kb_deen",
+                 "prayer_times_today", "ayah_today", "do_deen_digest", "_deen_score"):
+        assert not hasattr(B, gone), "%s is still in the bot" % gone
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    for gone in ("deen:ayah", "deen:prayer", "deals:quran", "menu:deen",
+                 "DEEN_WORDS", "islamic bits", "alquran.cloud", "aladhan.com"):
+        assert gone not in src, "%r is still in bot.py" % gone
+    assert B.classify_group_text(
+        "سبحان الله وبحمده سبحان الله العظيم اللهم صل على محمد") is None, \
+        "a religious post is still filed as a digest item"
+    assert B.classify_group_text("خصم ٣٠٪ على كل المنتجات كود SAVE30") == "offer", \
+        "offers stopped classifying"
+    return "routes, buttons and the classifier kind are gone; offers still classify"
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1187,7 +1180,6 @@ UNTESTED = [
     ("photos", "اكتب على الصورة", "needs Telegram photo context"),
     ("photos", "اطلع إطارات", "needs the album context (frame grab itself is covered)"),
     ("video", "فيديو من صور", "needs the album context"),
-    ("deen", "قرآن وأذكار الجروبات", "needs a group message"),
     ("settings", "دخول المواقع (cookies) واختباره", "needs his browser and a logged-in session"),
     ("settings", "مسح المتابعات / الجروبات / الشيتات / إعادة الضبط", "destructive: needs his tap, not a test"),
     ("links", "تنزيل فعلي من يوتيوب/ريديت/فيسبوك", "needs his cookie file"),
@@ -1271,9 +1263,6 @@ def main():
     check("offers: price watch", t_watch)
     check("settings: persistence", t_settings_persist)
     check("settings: youtube panel", t_youtube_panel)
-    check("deen: ayah", t_ayah)
-    check("deen: adhkar", t_adhkar)
-    check("deen: prayer times", t_prayer)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)
     check("qr: generate", t_qr)
@@ -1301,6 +1290,7 @@ def main():
     check("sites: bad file skipped", t_registry_bad_file_is_skipped)
     check("sites: lanes + flags honoured", t_registry_lanes_and_args)
     check("sites: new site through registry", t_registry_new_site_online)
+    check("deen: section fully removed", t_deen_removed)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)
