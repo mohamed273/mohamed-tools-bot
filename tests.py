@@ -545,6 +545,123 @@ class _JCtx:
         self.bot = None
 
 
+def t_files_index():
+    """Everything he keeps shows up in one list, newest first, with its kind and size."""
+    d = os.path.join(B.WORK, str(UID), "jobs", "j1")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "lnk_clip.mp4"), "wb") as fh:
+        fh.write(b"x" * 2048)
+    with open(os.path.join(B._arc_dir(UID), "قديم.pdf"), "wb") as fh:
+        fh.write(b"p" * 1024)
+    B.wb_save(UID, FIX["xlsx"], "ملفاتي شيت")
+    rows = B.fm_index(UID)
+    kinds = {r["kind"] for r in rows}
+    assert {"dl", "archive", "sheet"} <= kinds, kinds
+    hit = [r for r in rows if r["name"] == "lnk_clip.mp4"][0]
+    assert hit["size"] == 2048 and hit["key"], hit
+    assert [r["mtime"] for r in rows] == sorted([r["mtime"] for r in rows], reverse=True), \
+        "not newest first"
+    text = B.fm_home_text(UID)
+    assert "ملفاتي" in text, text[:60]
+    assert not any("0" <= ch <= "9" for ch in text), \
+        "latin digits in an Arabic screen: %r" % text[:60]
+    return "%d files, kinds %s" % (len(rows), sorted(kinds))
+
+
+def t_files_rename_delete():
+    """Rename and delete work; an empty or duplicate name is refused with a message."""
+    d = os.path.join(B.WORK, str(UID), "jobs", "j1")
+    row = [r for r in B.fm_index(UID) if r["name"] == "lnk_clip.mp4"][0]
+    ok, note = B.fm_rename(UID, row["key"], "فيديو المخزن")
+    assert ok, note
+    assert os.path.exists(os.path.join(d, "فيديو المخزن.mp4")), os.listdir(d)
+    assert not os.path.exists(os.path.join(d, "lnk_clip.mp4"))
+    renamed = [r for r in B.fm_index(UID) if r["name"] == "فيديو المخزن.mp4"][0]
+    ok2, note2 = B.fm_rename(UID, renamed["key"], "   ")
+    assert not ok2 and note2, "empty name accepted"
+    with open(os.path.join(d, "تاني.mp4"), "wb") as fh:
+        fh.write(b"y")
+    ok3, note3 = B.fm_rename(UID, renamed["key"], "تاني.mp4")
+    assert not ok3 and note3, "duplicate name accepted"
+    ok4, note4 = B.fm_delete(UID, renamed["key"])
+    assert ok4, note4
+    assert not os.path.exists(os.path.join(d, "فيديو المخزن.mp4"))
+    assert B.fm_find(UID, renamed["key"]) is None
+    ok5, note5 = B.fm_delete(UID, renamed["key"])
+    assert not ok5 and note5, "deleting a gone file said ok"
+    return "renamed, refused empty + duplicate, deleted once"
+
+
+def t_files_sheet_delete():
+    """Deleting a sheet from the file list removes the workbook itself, not just the row."""
+    hit = B.wb_find(UID, "ملفاتي شيت")
+    assert hit, "sheet fixture missing"
+    rows = [r for r in B.fm_index(UID) if r["kind"] == "sheet" and r["name"] == hit["name"]]
+    assert rows, [r["name"] for r in B.fm_index(UID)]
+    ok, note = B.fm_delete(UID, rows[0]["key"])
+    assert ok, note
+    assert not B.wb_find(UID, "ملفاتي شيت"), "sheet still listed after delete"
+    return "sheet folder removed"
+
+
+def t_files_menu():
+    """The menu offers what he has, pages a long list, and every screen has a way back."""
+    top = [b.callback_data for r in B.kb_menu_files().inline_keyboard for b in r]
+    assert "fm:home" in top, top
+    kb = B.kb_fm_home(UID)
+    datas = [b.callback_data for r in kb.inline_keyboard for b in r]
+    assert any(x.startswith("fm:k:") for x in datas), datas
+    assert "menu:files" in datas, datas
+    d = os.path.join(B.WORK, str(UID), "jobs", "j2")
+    os.makedirs(d, exist_ok=True)
+    for i in range(8):
+        with open(os.path.join(d, "clip%d.mp4" % i), "wb") as fh:
+            fh.write(b"z")
+    kb1, rows, page, pages = B.kb_fm_kind(UID, "dl")
+    assert pages >= 2, "8 files fit on %d page(s)" % pages
+    assert len(rows) >= 8, len(rows)
+    page1 = [b.callback_data for r in kb1.inline_keyboard for b in r]
+    assert any(x.startswith("fm:k:dl:1") for x in page1), page1
+    item = rows[0]
+    keys = [b.callback_data for r in B.kb_fm_item(item).inline_keyboard for b in r]
+    for want in ("fm:s:" + item["key"], "fm:r:" + item["key"], "fm:d:" + item["key"]):
+        assert want in keys, (want, keys)
+    shutil.rmtree(d, ignore_errors=True)
+    return "%d files over %d pages" % (len(rows), pages)
+
+
+def t_jobs_survive_restart():
+    """A download that dies with a restart leaves a note, and boot tells him instead of silence."""
+    jid = "jrestart1"
+    B.job_mark(UID, jid, {"url": "https://example.com/x", "title": "فيديو تجربة"})
+    path = B._job_state_path(UID, jid)
+    need(path, "job marker")
+    assert not B.job_stale(UID), "a job started a second ago was called stale"
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"jid": jid, "url": "u", "title": "فيديو تجربة",
+                   "started": time.time() - 600}, fh, ensure_ascii=False)
+    assert any(p == path for p, _ in B.job_stale(UID)), "old marker not seen as stale"
+
+    class _Bot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id=None, text=None, **kw):
+            self.sent.append((chat_id, text))
+
+    class _App:
+        def __init__(self):
+            self.bot = _Bot()
+
+    app = _App()
+    asyncio.run(B.sweep_stale_downloads(app))
+    assert any(chat == UID and "ابعت اللينك تاني" in (text or "")
+               for chat, text in app.bot.sent), app.bot.sent
+    assert not os.path.exists(path), "stale note left behind"
+    B.job_unmark(UID, jid)
+    return "noticed, told him, cleaned up"
+
+
 def _link(n):
     return {"url": "https://example.com/%d" % n, "site": "تست", "title": "t%d" % n,
             "dur": 1, "fmts": []}
@@ -1018,6 +1135,11 @@ def main():
     check("guard: redirect hop", t_ssrf_redirect_hop)
     check("guard: response size cap", t_ssrf_size_cap)
     check("guard: normal page fetch", t_ssrf_normal_page)
+    check("files: one list of what he keeps", t_files_index)
+    check("files: rename + delete", t_files_rename_delete)
+    check("files: delete a sheet", t_files_sheet_delete)
+    check("files: menu + paging", t_files_menu)
+    check("jobs: survive a restart", t_jobs_survive_restart)
     check("lane: yt-dlp", t_lane_ytdlp)
     check("lane: page", t_lane_page)
     check("lane: gallery-dl", t_lane_gallery)

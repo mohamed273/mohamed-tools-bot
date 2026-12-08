@@ -2230,6 +2230,77 @@ def kb_job_retry(jid):
         [[InlineKeyboardButton("🔁 حاول تاني", callback_data="job:again:" + jid)]])
 
 
+def _job_state_path(uid, jid):
+    return os.path.join(WORK, str(uid), jid, "state.json")
+
+
+def job_mark(uid, jid, link):
+    """Write a small note next to the download so a restart cannot lose it silently."""
+    try:
+        os.makedirs(os.path.dirname(_job_state_path(uid, jid)), exist_ok=True)
+        with open(_job_state_path(uid, jid), "w", encoding="utf-8") as fh:
+            json.dump({"jid": jid, "url": (link or {}).get("url", ""),
+                       "title": (link or {}).get("title", ""),
+                       "started": time.time()}, fh, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        log.warning("job_mark failed: %s", str(e)[:120])
+
+
+def job_unmark(uid, jid):
+    try:
+        os.remove(_job_state_path(uid, jid))
+    except OSError:
+        pass
+
+
+def job_stale(uid, min_age=120):
+    """Downloads that were running when the bot stopped. Nothing will ever finish them."""
+    root = os.path.join(WORK, str(uid))
+    out = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(root, name, "state.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                st = json.load(fh) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        if time.time() - float(st.get("started") or 0) < min_age:
+            continue          # started moments ago, probably still running
+        out.append((path, st))
+    return out
+
+
+def _all_uids():
+    try:
+        return [n for n in os.listdir(WORK) if n.isdigit()]
+    except OSError:
+        return []
+
+
+async def sweep_stale_downloads(app):
+    """After a restart, tell him the download died instead of leaving him waiting."""
+    for uid in _all_uids():
+        for path, st in job_stale(uid):
+            title = (st.get("title") or st.get("url") or "لينك")[:60]
+            try:
+                await app.bot.send_message(
+                    chat_id=int(uid),
+                    text="⚠️ التنزيل «%s» اللي كان شغال وقف مع إعادة تشغيل البوت.\n"
+                         "ابعت اللينك تاني وأنا أكمّله، أو افتح «🗂️ ملفاتي» تشوف اللي اتحفظ."
+                         % title)
+            except Exception as e:  # noqa: BLE001
+                log.warning("stale job notice failed: %s", str(e)[:120])
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+
 async def job_slot(jid, status):
     """Take one of the JOB_SLOTS slots; while waiting, show the user their place."""
     job = DL_JOBS.get(jid) or {}
@@ -2287,6 +2358,7 @@ async def do_link_download(update, ctx, want, jid=None):
     job["state"] = "queued"
     outdir = os.path.join(WORK, str(update.effective_user.id), jid)
     os.makedirs(outdir, exist_ok=True)
+    job_mark(update.effective_user.id, jid, link)
     stamp = int(time.time())
     status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)",
                                   reply_markup=kb_job(jid))
@@ -2314,6 +2386,7 @@ async def do_link_download(update, ctx, want, jid=None):
                 ok=job.get("state") == "done", secs=time.time() - job.get("created", time.time()),
                 note=(job.get("link") or {}).get("title", "")[:60])
         job["task"] = None
+        job_unmark(update.effective_user.id, jid)
 
 
 async def _download_and_send(update, ctx, job, status, outdir, stamp):
@@ -2825,7 +2898,8 @@ def kb_menu_files():
     return InlineKeyboardMarkup([
         [_btn("🎬 فيديو", "menu:video"), _btn("🎵 صوت", "menu:audio")],
         [_btn("🖼️ صور", "menu:photos"), _btn("📄 مستندات", "menu:docs")],
-        [_btn("🎬 فيديو من صور", "vid:go"), _btn("💾 الأرشيف", "x:archive")],
+        [_btn("🗂️ ملفاتي", "fm:home"), _btn("💾 الأرشيف", "x:archive")],
+        [_btn("🎬 فيديو من صور", "vid:go")],
         [_btn("🧰 أدوات صغيرة", "menu:tools")],
         [_btn("↩️ رجوع", "menu:main")],
     ])
@@ -4199,6 +4273,12 @@ def xl_apply(path, ops, out_path):
             notes.append("عملية مش معروفة: %s" % kind)
 
     wb.save(out_path)
+    try:
+        done = sorted({str(o.get("op") or "op") for o in (ops or []) if isinstance(o, dict)})
+        if done:
+            ops_log("sheet:%s" % ",".join(done)[:36], True, 0, "ops")
+    except Exception:  # noqa: BLE001
+        pass
     return out_path, notes
 
 
@@ -6567,6 +6647,327 @@ def ops_text(days=7):
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------
+# his files: find what he sent before, see what it costs, rename or delete safely
+# --------------------------------------------------------------------------
+FM_KINDS = (("sheet", "الشيتات"), ("archive", "الأرشيف"),
+            ("dl", "تنزيلات"), ("scan", "صور ومستندات"))
+FM_KIND_LABEL = dict(FM_KINDS)
+FM_PER_PAGE = 6
+
+
+def _fm_key(path):
+    import hashlib
+
+    return hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()[:10]
+
+
+def fm_index(uid, limit=200):
+    """Everything the bot keeps for him, newest first, one row per file."""
+    rows = []
+
+    def add(kind, path, name=None, extra=""):
+        try:
+            if not os.path.isfile(path):
+                return
+            st = os.stat(path)
+        except OSError:
+            return
+        rows.append({"kind": kind, "path": os.path.abspath(path),
+                     "name": name or os.path.basename(path),
+                     "size": st.st_size, "mtime": st.st_mtime,
+                     "key": _fm_key(path), "extra": extra})
+
+    try:
+        for w in wb_all(uid):
+            add("sheet", w["path"], w["name"], "%s صف" % _ar(wb_rows(w["path"]) or 0))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for name in archive_list(uid, 50):
+            add("archive", os.path.join(_arc_dir(uid), name), name)
+    except Exception:  # noqa: BLE001
+        pass
+    root = os.path.join(WORK, str(uid))
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            if f.endswith((".part", ".json", ".ytdl")):
+                continue
+            p = os.path.join(dirpath, f)
+            add("scan" if os.sep + "scan" + os.sep in p else "dl", p)
+    rows.sort(key=lambda r: -r["mtime"])
+    return rows[:limit]
+
+
+def fm_find(uid, key):
+    for row in fm_index(uid):
+        if row["key"] == key:
+            return row
+    return None
+
+
+def _fm_safe_name(new, old_path):
+    """A name he typed, made safe: no paths, keeps the extension, sane length."""
+    raw = str(new).replace("\\", "/")
+    name = os.path.basename(raw.split("/")[-1]).strip()
+    name = re.sub(r"[\x00-\x1f]", "", name).strip(" .")
+    if not name:
+        return ""
+    old_ext = os.path.splitext(old_path)[1]
+    if old_ext and not os.path.splitext(name)[1]:
+        name += old_ext
+    return name[:60]
+
+
+def fm_rename(uid, key, new_name):
+    """Rename a file he owns. A sheet keeps its folder and changes its label."""
+    row = fm_find(uid, key)
+    if not row:
+        return False, "الملف ده مش موجود خلاص. افتح «🗂️ ملفاتي» تاني."
+    clean = _fm_safe_name(new_name, row["path"])
+    if not clean:
+        return False, "الاسم ده مش صالح. اكتب اسم عادي من غير / أو رموز غريبة."
+    if row["kind"] == "sheet":
+        folder = os.path.dirname(row["path"])
+        try:
+            meta_path = os.path.join(folder, "meta.json")
+            with open(meta_path, encoding="utf-8") as fh:
+                meta = json.load(fh) or {}
+            meta["name"] = os.path.splitext(clean)[0]
+            with open(meta_path, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            log.warning("sheet rename failed: %s", str(e)[:150])
+            return False, "مش قادر أغيّر اسم الشيت. جرّب تاني."
+        ops_log("files:rename", True, 0, "sheet")
+        return True, "الشيت بقى اسمه «%s» ✅" % meta.get("name", clean)
+    target = os.path.join(os.path.dirname(row["path"]), clean)
+    if os.path.exists(target) and os.path.abspath(target) != row["path"]:
+        return False, "في ملف تاني بنفس الاسم. اختار اسم مختلف."
+    try:
+        os.rename(row["path"], target)
+    except OSError as e:  # noqa: BLE001
+        log.warning("rename failed: %s", str(e)[:150])
+        return False, "مش قادر أغيّر الاسم. جرّب تاني."
+    ops_log("files:rename", True, 0, clean[:40])
+    return True, "بقى اسمه «%s» ✅" % clean
+
+
+def fm_delete(uid, key):
+    """Delete one file he owns. A sheet goes through the sheet store, so its folder goes too."""
+    row = fm_find(uid, key)
+    if not row:
+        return False, "الملف ده مش موجود خلاص."
+    try:
+        if row["kind"] == "sheet":
+            wb_delete(uid, os.path.basename(os.path.dirname(row["path"])))
+        else:
+            os.remove(row["path"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("delete failed: %s", str(e)[:150])
+        return False, "مش قادر أمسح الملف. جرّب تاني."
+    ops_log("files:delete", True, 0, row["name"][:40])
+    return True, "اتمسح: %s 🗑️" % row["name"]
+
+
+def fm_home_text(uid):
+    rows = fm_index(uid)
+    total = sum(r["size"] for r in rows)
+    lines = ["🗂️ ملفاتي", "",
+             "المحفوظ عندي: %s ملف · %s" % (_ar(len(rows)), _human(total))]
+    for kind, label in FM_KINDS:
+        mine = [r for r in rows if r["kind"] == kind]
+        if mine:
+            lines.append("• %s: %s ملف · %s" % (label, _ar(len(mine)),
+                                                _human(sum(r["size"] for r in mine))))
+    info = storage_info()
+    if info.get("free"):
+        lines.append("")
+        lines.append("فاضي على القرص: %s" % _human(info["free"]))
+    running = [j for j in DL_JOBS.values()
+               if j.get("uid") == uid and j.get("state") in ("queued", "running")]
+    if running:
+        lines.append("")
+        lines.append("⏳ شغال دلوقتي: %s تنزيل — افتحهم عشان تلغي اللي مش عايزه."
+                     % _ar(len(running)))
+    sheets = [r for r in rows if r["kind"] == "sheet"]
+    if sheets:
+        lines.append("")
+        lines.append("آخر شيت اشتغلت عليه: %s (%s)"
+                     % (sheets[0]["name"],
+                        _ar(time.strftime("%d/%m %H:%M",
+                                          time.localtime(sheets[0]["mtime"])))))
+    if not rows:
+        lines.append("")
+        lines.append("لسه مفيش ملفات محفوظة. ابعت شيت أو ملف وأنا أحفظه هنا.")
+    return "\n".join(lines)
+
+
+def kb_fm_home(uid):
+    rows = fm_index(uid)
+    buttons, row = [], []
+    for kind, label in FM_KINDS:
+        n = len([r for r in rows if r["kind"] == kind])
+        if not n:
+            continue
+        row.append(_btn("%s (%s)" % (label, _ar(n)), "fm:k:%s:0" % kind))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    running = [j for j in DL_JOBS.values()
+               if j.get("uid") == uid and j.get("state") in ("queued", "running")]
+    if running:
+        buttons.append([_btn("⏳ الشغل الشغال", "fm:jobs")])
+    buttons.append([_btn("↩️ رجوع", "menu:files")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def kb_fm_kind(uid, kind, page=0):
+    rows = [r for r in fm_index(uid) if r["kind"] == kind]
+    pages = max(1, (len(rows) + FM_PER_PAGE - 1) // FM_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = rows[page * FM_PER_PAGE:(page + 1) * FM_PER_PAGE]
+    seen = {}
+    for r in rows:
+        seen[r["name"]] = seen.get(r["name"], 0) + 1
+    buttons = []
+    for r in chunk:
+        label = r["name"][:24]
+        if seen.get(r["name"], 0) > 1:      # two files with the same name: show which is which
+            label = "%s · %s" % (r["name"][:18],
+                                 _ar(time.strftime("%d/%m %H:%M", time.localtime(r["mtime"]))))
+        buttons.append([_btn("%s · %s" % (label, _human(r["size"])), "fm:i:" + r["key"])])
+    nav = []
+    if page > 0:
+        nav.append(_btn("⬅️", "fm:k:%s:%d" % (kind, page - 1)))
+    if page + 1 < pages:
+        nav.append(_btn("➡️", "fm:k:%s:%d" % (kind, page + 1)))
+    if nav:
+        buttons.append(nav)
+    buttons.append([_btn("↩️ ملفاتي", "fm:home")])
+    return InlineKeyboardMarkup(buttons), rows, page, pages
+
+
+def fm_item_text(row):
+    kind = FM_KIND_LABEL.get(row["kind"], row["kind"])
+    when = _ar(time.strftime("%d/%m/%Y %H:%M", time.localtime(row["mtime"])))
+    lines = ["📄 %s" % row["name"], "",
+             "النوع: %s" % kind,
+             "الحجم: %s" % _human(row["size"]),
+             "آخر تعديل: %s" % when]
+    if row.get("extra"):
+        lines.append(row["extra"])
+    return "\n".join(lines)
+
+
+def kb_fm_item(row):
+    return InlineKeyboardMarkup([
+        [_btn("📤 ابعتهولي", "fm:s:" + row["key"]), _btn("✏️ غيّر الاسم", "fm:r:" + row["key"])],
+        [_btn("🗑️ امسح", "fm:d:" + row["key"])],
+        [_btn("↩️ ملفاتي", "fm:home")],
+    ])
+
+
+async def on_fm(update, ctx, data):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    uid = update.effective_user.id
+    parts = data.split(":")
+    act = parts[1] if len(parts) > 1 else "home"
+
+    if act == "home":
+        await edit_status(msg, fm_home_text(uid), markup=kb_fm_home(uid))
+        return
+
+    if act == "jobs":
+        running = [j for j in DL_JOBS.values()
+                   if j.get("uid") == uid and j.get("state") in ("queued", "running")]
+        if not running:
+            await edit_status(msg, "مفيش شغل شغال دلوقتي ✅", markup=kb_fm_home(uid))
+            return
+        lines = ["⏳ الشغل الشغال:", ""]
+        for j in running:
+            link = j.get("link") or {}
+            lines.append("• %s — %s" % ((link.get("title") or "تنزيل")[:40], j.get("state")))
+        kb = InlineKeyboardMarkup(
+            [[_btn("✖️ إلغاء تنزيل", "job:x:" + j["id"])] for j in running]
+            + [[_btn("↩️ ملفاتي", "fm:home")]])
+        await edit_status(msg, "\n".join(lines), markup=kb)
+        return
+
+    if act == "k":
+        kind = parts[2] if len(parts) > 2 else "dl"
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        kb, rows, page, pages = kb_fm_kind(uid, kind, page)
+        if not rows:
+            await edit_status(msg, "مفيش ملفات في القسم ده.", markup=kb_fm_home(uid))
+            return
+        head = "%s — %s ملف · صفحة %s من %s" % (
+            FM_KIND_LABEL.get(kind, kind), _ar(len(rows)), _ar(page + 1), _ar(pages))
+        await edit_status(msg, head, markup=kb)
+        return
+
+    if act == "i":
+        row = fm_find(uid, parts[2] if len(parts) > 2 else "")
+        if not row:
+            await edit_status(msg, "الملف ده مش موجود خلاص.", markup=kb_fm_home(uid))
+            return
+        await edit_status(msg, fm_item_text(row), markup=kb_fm_item(row))
+        return
+
+    if act == "s":
+        row = fm_find(uid, parts[2] if len(parts) > 2 else "")
+        if not row:
+            await edit_status(msg, "الملف ده مش موجود خلاص.", markup=kb_fm_home(uid))
+            return
+        if row["size"] > MAX_OUT:
+            await msg.reply_text(
+                "الملف ده %s وأكبر من حد تيليجرام (50 ميجا) فمش هينفع أبعته.\n"
+                "ينفع تمسحه من هنا لو مش محتاجه." % _human(row["size"]))
+            return
+        try:
+            with open(row["path"], "rb") as fh:
+                await msg.reply_document(
+                    document=fh, filename=os.path.basename(row["path"]),
+                    caption="📄 %s · %s" % (row["name"], _human(row["size"])))
+        except Exception as e:  # noqa: BLE001
+            log.warning("send stored file failed: %s", str(e)[:150])
+            await msg.reply_text("مش قادر أبعته دلوقتي. جرّب تاني.")
+        return
+
+    if act == "r":
+        row = fm_find(uid, parts[2] if len(parts) > 2 else "")
+        if not row:
+            await edit_status(msg, "الملف ده مش موجود خلاص.", markup=kb_fm_home(uid))
+            return
+        ctx.user_data["await"] = "fm_rename"
+        ctx.user_data["fm_key"] = row["key"]
+        await msg.reply_text("اكتب الاسم الجديد لـ «%s» (من غير الامتداد)." % row["name"])
+        return
+
+    if act == "d":
+        row = fm_find(uid, parts[2] if len(parts) > 2 else "")
+        if not row:
+            await edit_status(msg, "الملف ده مش موجود خلاص.", markup=kb_fm_home(uid))
+            return
+        await edit_status(
+            msg,
+            "متأكد تمسح «%s»؟ (%s)\nمش هينفع أرجّعه بعد كده."
+            % (row["name"], _human(row["size"])),
+            markup=InlineKeyboardMarkup([
+                [_btn("✅ أيوه امسحه", "fm:dy:" + row["key"]), _btn("❌ لا", "fm:i:" + row["key"])],
+            ]))
+        return
+
+    if act == "dy":
+        ok, note = await asyncio.to_thread(fm_delete, uid, parts[2] if len(parts) > 2 else "")
+        await edit_status(msg, note, markup=kb_fm_home(uid))
+        return
+
+    await edit_status(msg, fm_home_text(uid), markup=kb_fm_home(uid))
+
+
 ST_DIR = os.path.join(WORK, "settings")
 ST_PAGES = (8, 12, 20)
 ST_DEFAULTS = {"watch": True, "group_reply": False, "photo_video": True, "ai": True,
@@ -6698,11 +7099,12 @@ def _dir_size(path):
 
 def _human(n):
     n = float(n or 0)
-    for unit in ("بايت", "كيلو", "ميجا"):
-        if n < 1024 or unit == "ميجا":
-            return ("%d %s" % (n, unit)) if unit == "بايت" else ("%.1f %s" % (n, unit))
+    for unit in ("بايت", "كيلو", "ميجا", "جيجا"):
+        if n < 1024 or unit == "جيجا":
+            out = ("%d %s" % (n, unit)) if unit == "بايت" else ("%.1f %s" % (n, unit))
+            return _ar(out)
         n /= 1024.0
-    return "%d بايت" % n
+    return _ar("%d بايت" % n)
 
 
 def _built_at():
@@ -9125,6 +9527,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("مسحت الصفحات. ابعت أول صورة.")
         return
 
+    if data.startswith("fm:"):
+        await on_fm(update, ctx, data)
+        return
+
     if data.startswith("lnk:"):
         parts = data.split(":")
         if len(parts) >= 3:
@@ -9306,17 +9712,20 @@ async def run_op(update, ctx, op, **kw):
         try:
             await ff(*cmd)
         except TimeoutError:
+            ops_log("op:%s" % op, False, time.time() - t0, "timeout")
             await edit_status(status, "الشغل خد وقت أطول من المسموح والسيرفر وقّفه.\n"
                                       "جرّب مقطع أقصر أو ملف أصغر.")
             return
         except Exception as e:
             log.exception("ffmpeg failed")
             log.warning("ffmpeg refused the file: %s", e)
+            ops_log("op:%s" % op, False, time.time() - t0, "ffmpeg")
             await edit_status(status, "الملف ده مش راضي يتقرأ. جرّب صيغة تانية أو ملف أصغر.")
             return
         took = time.time() - started
 
     if not os.path.exists(out) or os.path.getsize(out) == 0:
+        ops_log("op:%s" % op, False, time.time() - t0, "empty output")
         await edit_status(status, "الملف الناتج فاضي — غالباً الصيغة مش مدعومة. جرّب تحوّله MP4 الأول.")
         return
     await edit_status(status, f"خلص في {int(took)} ثانية ✅")
@@ -9441,6 +9850,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     awaiting = ctx.user_data.get("await")
     m = ctx.user_data.get("media")
+
+    if awaiting == "fm_rename":
+        key = ctx.user_data.get("fm_key") or ""
+        ctx.user_data["await"] = None
+        ctx.user_data["fm_key"] = None
+        ok, note = await asyncio.to_thread(fm_rename, update.effective_user.id, key, text)
+        await update.message.reply_text(note, reply_markup=kb_fm_home(update.effective_user.id))
+        return
 
     if awaiting == "trim" and m:
         parsed = parse_trim(text, m["dur"])
@@ -9729,6 +10146,10 @@ async def post_init(app: Application):
             app.bot_data["backup_task"] = asyncio.create_task(backup_loop(app))
         except Exception as e:  # noqa: BLE001
             log.warning("backup loop start failed: %s", e)
+    try:
+        await sweep_stale_downloads(app)
+    except Exception as e:  # noqa: BLE001
+        log.warning("stale download sweep failed: %s", e)
     await app.bot.set_my_commands([
         BotCommand("start", "ابدأ من هنا"),
         BotCommand("help", "كل اللي البوت بيعمله"),
