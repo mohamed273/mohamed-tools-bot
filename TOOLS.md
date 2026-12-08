@@ -1,26 +1,27 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-08 17:34.
+اتولّد من `python3 tests.py --online` في 2026-12-08 17:36.
 
-## شغال (45)
+## شغال (46)
 
 | الأداة | الدليل |
 | --- | --- |
-| jobs: quality button binding | lnk:658da6:q720, legacy kept (0.0s) |
+| jobs: quality button binding | lnk:065aa2:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
 | storage: route stated | 💾 التخزين: مساحة مؤقتة (/tmp/botwork) — ممكن يتمسح مع أي ريستارت (0.0s) |
 | storage: backup roundtrip | 11 files zipped, 11 restored, cookies excluded (0.0s) |
 | storage: backup refuses traversal | ../ refused (0.0s) |
 | tools: sheet ops | 19/19 sheet tools (0.2s) |
-| tools: media ops | 9/9 media tools (0.4s) |
+| tools: media ops | 9/9 media tools (0.5s) |
 | tools: image ops | collage 33468 B, compress 13813 B (0.0s) |
 | tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.1s) |
-| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.4s) |
-| tools: tts | 25776 B, 4.3s arabic speech (0.7s) |
-| tools: translate | 'صباح الخير يا صديقي' (0.1s) |
+| tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.5s) |
+| tools: tts | 25776 B, 4.3s arabic speech (0.9s) |
+| tools: translate | 'صباح الخير يا صديقي' (0.2s) |
 | tools: ai text | 2 + 2 = 4. (0.3s) |
-| menu suite (selftest) | OK (0.4s) |
+| tools: ai image | (768, 768), 48237 B (7.1s) |
+| menu suite (selftest) | OK (0.5s) |
 | sheets: create + list | 1 workbook(s) (0.0s) |
 | sheets: save + reopen | 3 data rows back from disk (0.0s) |
 | sheets: apply edit ops | column added, 2 note(s) (0.0s) |
@@ -48,11 +49,11 @@
 | guard: redirect hop | redirect to 169.254.169.254 refused (0.5s) |
 | guard: response size cap | 3145728 bytes, capped at 3145728 (0.5s) |
 | guard: normal page fetch | bbc arabic: 594612 chars (0.1s) |
-| lane: yt-dlp | title: Video by instagram (2.0s) |
+| lane: yt-dlp | title: Video by instagram (1.6s) |
 | lane: page | 1 route(s) (0.3s) |
-| lane: gallery-dl | 10 image(s) in 0.5s (0.5s) |
+| lane: gallery-dl | 10 image(s) in 0.4s (0.4s) |
 
-## مش متجرب (10)
+## مش متجرب (9)
 
 | الأداة | ليه |
 | --- | --- |
@@ -65,7 +66,6 @@
 | settings — دخول المواقع (cookies) واختباره | needs his browser and a logged-in session |
 | settings — مسح المتابعات / الجروبات / الشيتات / إعادة الضبط | destructive: needs his tap, not a test |
 | links — تنزيل فعلي من يوتيوب/ريديت/فيسبوك | needs his cookie file |
-| tools: ai image | image provider rate limit right now |
 
 ## مكسور (0)
 

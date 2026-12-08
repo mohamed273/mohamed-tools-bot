@@ -1089,10 +1089,35 @@ async def run_ydl(args, timeout, on_line=None):
     return proc.returncode, "\n".join(lines), killed
 
 
+IMPERSONATE_HINTS = ("no video formats", "impersonate", "403", "forbidden",
+                     "not a bot", "sign in to confirm", "unable to extract")
+
+
+def _impersonate_ok():
+    """yt-dlp can pose as a real browser only when a curl_cffi it supports is installed."""
+    try:
+        import curl_cffi  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def run_ydl_smart(args, timeout, on_line=None, url=""):
+    """Run yt-dlp; if the site refused the plain client, try once more as Chrome."""
+    rc, out, killed = await run_ydl(args, timeout, on_line)
+    low = (out or "").lower()
+    refused = any(hint in low for hint in IMPERSONATE_HINTS)
+    if killed or not refused or "--impersonate" in args or not _impersonate_ok():
+        return rc, out, killed
+    log.info("site refused the plain client, retrying as a browser: %s", (url or "")[:90])
+    return await run_ydl(["--impersonate", "chrome"] + list(args), timeout, on_line)
+
+
 async def ydl_probe(url):
     """Read the link's metadata. Returns (info, state, raw) with state in ok/timeout/error."""
-    rc, out, killed = await run_ydl(
-        ["-J", "--skip-download"] + _ydl_site_args(url) + [url], YDL_PROBE_TIMEOUT)
+    rc, out, killed = await run_ydl_smart(
+        ["-J", "--skip-download"] + _ydl_site_args(url) + [url], YDL_PROBE_TIMEOUT, url=url)
     if killed:
         return None, "timeout", out
     for line in reversed(out.splitlines()):
@@ -2147,7 +2172,7 @@ async def _grab(link, want, outdir, stamp, status):
         else:
             args = (["-f", _ydl_format(link["url"], want, q),
                      "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [link["url"]])
-        rc, out, killed = await run_ydl(args, YDL_TIMEOUT, on_line)
+        rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=link["url"])
         made = []
         for name in sorted(os.listdir(outdir)):
             if name.startswith("lnk_%s." % stamp):
