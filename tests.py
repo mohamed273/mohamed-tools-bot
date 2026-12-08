@@ -647,6 +647,62 @@ def t_job_cancel_isolated():
     return "cancel stayed on its own download; neighbour finished"
 
 
+# ---------------------------------------------------------------- storage + backup
+def t_storage_route():
+    """The bot states where his data lives and whether that place survives a redeploy."""
+    info = B.storage_info()
+    assert info["path"], "no storage path"
+    line = B.storage_line()
+    assert "التخزين" in line and ("دائم" in line or "مؤقتة" in line), line
+    text = B.st_build_text(UID)
+    assert line in text, "settings page does not show the storage line"
+    return line[:70]
+
+
+def t_backup_roundtrip():
+    """A backup holds his data (never the cookie file) and puts it back after a loss."""
+    import zipfile
+
+    B.wb_save(UID, FIX["xlsx"], "مخزن تجربة")
+    B.st_save(UID, dict(B.st_load(UID), page=20))
+    zpath, n = B.backup_make(os.path.join(TMP, "backup-test.zip"))
+    assert n > 0, "the backup is empty"
+    with zipfile.ZipFile(zpath) as z:
+        names = z.namelist()
+    assert not any(nm.endswith("cookies.txt") for nm in names), "cookies leaked into the backup"
+    assert any(nm.startswith("settings/") for nm in names), "settings missing: %s" % names[:6]
+    assert any("makhzan" in nm for nm in names), "sheets missing: %s" % names[:6]
+
+    hit = B.wb_find(UID, "مخزن تجربة")
+    assert hit, "test workbook missing before the loss"
+    B.wb_delete(UID, hit.get("slug") or hit.get("name"))
+    B.st_save(UID, dict(B.st_load(UID), page=8))
+    assert not B.wb_find(UID, "مخزن تجربة"), "the workbook was not really deleted"
+
+    put = B.backup_restore(zpath)
+    assert put > 0, "restore wrote nothing"
+    assert B.wb_find(UID, "مخزن تجربة"), "the workbook did not come back"
+    assert B.st_load(UID).get("page") == 20, "settings did not come back: %r" % B.st_load(UID)
+    return "%d files zipped, %d restored, cookies excluded" % (n, put)
+
+
+def t_backup_refuses_traversal():
+    """A zip that tries to write outside the work dir is refused, not cleaned up after."""
+    import zipfile
+
+    evil = os.path.join(TMP, "evil.zip")
+    with zipfile.ZipFile(evil, "w") as z:
+        z.writestr("../escaped.txt", "x")
+        z.writestr("/etc/escaped.txt", "x")
+    outside = os.path.abspath(os.path.join(B.WORK, "..", "escaped.txt"))
+    try:
+        B.backup_restore(evil)
+    except ValueError:
+        assert not os.path.exists(outside), "wrote outside the work dir: %s" % outside
+        return "../ refused"
+    raise AssertionError("a zip with ../ was restored")
+
+
 # ---------------------------------------------------------------- menu suite
 def t_selftest():
     rc = subprocess.run([sys.executable, os.path.join(HERE, "selftest.py")],
@@ -673,6 +729,9 @@ def main():
     check("jobs: quality button binding", t_job_quality_binding)
     check("jobs: capped + queued", t_jobs_capped_and_queued)
     check("jobs: cancel isolation", t_job_cancel_isolated)
+    check("storage: route stated", t_storage_route)
+    check("storage: backup roundtrip", t_backup_roundtrip)
+    check("storage: backup refuses traversal", t_backup_refuses_traversal)
     check("menu suite (selftest)", t_selftest)
     check("sheets: create + list", t_wb_create)
     check("sheets: save + reopen", t_wb_save_and_open)

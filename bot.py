@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 
 try:
     from PIL import Image
@@ -6222,6 +6223,210 @@ async def do_wb_del(update, ctx, slug):
 # settings: one small json per user, safe when the file is missing or broken
 # --------------------------------------------------------------------------
 APP_VERSION = "1.8"
+# --------------------------------------------------------------------------
+# storage: what survives a redeploy, and a backup he owns in his own chat
+# --------------------------------------------------------------------------
+BACKUP_PREFIX = "backup-"
+BACKUP_SKIP_DIRS = {".cache", "tests", "deno", "pyli", "node_modules", "__pycache__", "tmp"}
+BACKUP_SKIP_NAMES = {"cookies.txt"}
+BACKUP_SKIP_EXT = (".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".ogg", ".part",
+                   ".jpg", ".jpeg", ".png", ".gif", ".webp", ".traineddata")
+BACKUP_ONE_MAX = 20 * 1024 * 1024
+
+
+def storage_info():
+    """Where the data lives, and whether that place survives a redeploy."""
+    path = os.path.abspath(WORK)
+    durable = path.startswith("/data")
+    free = total = 0
+    try:
+        usage = shutil.disk_usage(path)
+        free, total = usage.free, usage.total
+    except Exception:  # noqa: BLE001
+        pass
+    return {"path": path, "durable": durable, "free": free, "total": total}
+
+
+def storage_line():
+    s = storage_info()
+    where = "قرص دائم (/data)" if s["durable"] else "مساحة مؤقتة (%s)" % s["path"]
+    tail = "بيفضل بعد الريستارت والريدبلوي" if s["durable"] else "ممكن يتمسح مع أي ريستارت"
+    return "💾 التخزين: %s — %s" % (where, tail)
+
+
+def _backup_keep(rel):
+    """What goes into a backup: his data, never a session file or a media file."""
+    parts = rel.replace("\\", "/").split("/")
+    if any(p in BACKUP_SKIP_DIRS for p in parts):
+        return False
+    if parts and parts[0].isdigit():          # per-user download folders
+        return False
+    if os.path.basename(rel) in BACKUP_SKIP_NAMES:
+        return False
+    return not rel.lower().endswith(BACKUP_SKIP_EXT)
+
+
+def backup_make(path=None):
+    """One zip of everything worth keeping. Cookies stay out on purpose."""
+    import tempfile
+
+    path = path or os.path.join(
+        tempfile.gettempdir(), "%s%s.zip" % (BACKUP_PREFIX, time.strftime("%Y%m%d-%H%M")))
+    n = 0
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, dirs, files in os.walk(WORK):
+            dirs[:] = [d for d in dirs if d not in BACKUP_SKIP_DIRS]
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                rel = os.path.relpath(full, WORK)
+                if not _backup_keep(rel):
+                    continue
+                try:
+                    if os.path.getsize(full) > BACKUP_ONE_MAX:
+                        continue
+                    z.write(full, rel.replace(os.sep, "/"))
+                    n += 1
+                except Exception:  # noqa: BLE001
+                    continue
+    return path, n
+
+
+def backup_restore(zip_path):
+    """Put a backup back, refusing anything that would land outside WORK."""
+    put = 0
+    with zipfile.ZipFile(zip_path) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            rel = info.filename.replace("\\", "/")
+            if rel.startswith("/") or ".." in rel.split("/") or ":" in rel.split("/")[0]:
+                raise ValueError("path outside the work dir: %r" % rel[:60])
+            if not _backup_keep(rel):
+                continue
+            if info.file_size > BACKUP_ONE_MAX:
+                continue
+            dest = os.path.join(WORK, *rel.split("/"))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with z.open(info) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+            put += 1
+    return put
+
+
+async def do_backup(update, ctx):
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    status = await msg.reply_text("بجهّز نسخة احتياطية... 📦")
+    try:
+        path, n = await asyncio.to_thread(backup_make)
+    except Exception as e:  # noqa: BLE001
+        log.warning("backup failed: %s", str(e)[:200])
+        await edit_status(status, "مش قادر أجهّز النسخة دلوقتي. جرّب تاني بعد شوية.")
+        return
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    if not size:
+        await edit_status(status, "النسخة طلعت فاضية. لو الشيتات لسه موجودة جرّب تاني.")
+        return
+    if size > MAX_OUT:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        await edit_status(status, "النسخة طلعت %s وأكبر من حد تيليجرام. امسح شيتات قديمة وجرّب تاني."
+                          % mb(size))
+        return
+    cap = ("📦 نسخة احتياطية — %s ملف (%s)\n"
+           "جواها: الشيتات، الإعدادات، المتابعات، وذاكرة المواقع. الكوكيز مش جواها عن قصد "
+           "(ملف جلسة، ومكانه مش شات).\n"
+           "لو البيانات ضاعت: ابعت الملف ده للبوت تاني وهيرجّعلك كل حاجة." % (_ar(n), mb(size)))
+    try:
+        with open(path, "rb") as fh:
+            await msg.reply_document(document=fh, filename=os.path.basename(path), caption=cap)
+    except Exception as e:  # noqa: BLE001
+        log.warning("backup upload failed: %s", str(e)[:200])
+        await edit_status(status, "جهّزت النسخة بس الرفع فشل. جرّب تاني.")
+        return
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    await edit_status(status, "خلص ✅ النسخة في الشات فوق.")
+
+
+async def on_backup_zip(update, ctx):
+    """A zip he sends back: offer to restore it, never restore behind his back."""
+    msg = update.message
+    doc = msg.document
+    size = getattr(doc, "file_size", 0) or 0
+    if size > MAX_IN:
+        await msg.reply_text("الملف أكبر من 20 ميجا، وتيليجرام مش بيسمحلي أسحبه.")
+        return
+    status = await msg.reply_text("بستلم النسخة... 📥")
+    d = os.path.join(WORK, "tmp")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "restore_%d.zip" % int(time.time()))
+    try:
+        f = await doc.get_file()
+        await f.download_to_drive(path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("restore download failed: %s", e)
+        await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
+        return
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = [n for n in z.namelist() if not n.endswith("/")]
+    except Exception:  # noqa: BLE001
+        await edit_status(status, "الملف ده مش zip سليم.")
+        return
+    ctx.user_data["restore_zip"] = path
+    looks = any(n.startswith(("settings/", "makhzan/")) or n.endswith(".json") for n in names)
+    await edit_status(
+        status,
+        "النسخة فيها %s ملف%s.\nهرجّعها فوق البيانات الحالية (كل ملف في النسخة بيستبدل اللي زيُّه). "
+        "تحب أكمّل؟" % (_ar(len(names)), "" if looks else " — بس مش شكل نسخة البوت"),
+        markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ رجّع البيانات", callback_data="set:restore_yes"),
+             InlineKeyboardButton("❌ لا", callback_data="set:restore_no")],
+        ]),
+    )
+
+
+BACKUP_EVERY = 24 * 3600
+
+
+async def backup_loop(app):
+    """No durable disk here: keep one backup document a day in his own chat."""
+    await asyncio.sleep(90)          # let the bot settle after a redeploy
+    while True:
+        owner = _owner_uid()
+        if owner:
+            path = ""
+            try:
+                path, n = await asyncio.to_thread(backup_make)
+                size = os.path.getsize(path) if os.path.exists(path) else 0
+                if 0 < size <= MAX_OUT:
+                    with open(path, "rb") as fh:
+                        await app.bot.send_document(
+                            chat_id=owner, document=fh,
+                            filename=os.path.basename(path),
+                            caption=("📦 نسخة احتياطية يومية — %s ملف (%s).\n"
+                                     "التخزين على السيرفر مؤقت، فالنسخة دي هي اللي بترجّع "
+                                     "بياناتك لو ضاعت. عايز ترجّعها؟ ابعتهالي تاني."
+                                     % (_ar(n), mb(size))))
+                    log.info("daily backup sent: %d files, %s", n, mb(size))
+                else:
+                    log.warning("daily backup skipped: %s bytes", size)
+            except Exception as e:  # noqa: BLE001
+                log.warning("daily backup failed: %s", str(e)[:200])
+            finally:
+                if path:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+        await asyncio.sleep(BACKUP_EVERY)
+
+
 ST_DIR = os.path.join(WORK, "settings")
 ST_PAGES = (8, 12, 20)
 ST_DEFAULTS = {"watch": True, "group_reply": False, "photo_video": True, "ai": True,
@@ -6378,10 +6583,11 @@ def st_build_text(uid):
     lines += ["", "ℹ️ النسخة %s — آخر تحديث %s" % (APP_VERSION, _built_at()),
               "📚 الشيتات: %s" % _ar(len(wb_all(uid))),
               "💾 المساحة المستخدمة: %s" % _human(_dir_size(WORK))]
-    if os.path.abspath(MZ_DIR).startswith("/data"):
-        lines.append("📁 الشيت على: قرص دائم (/data) — بيفضل بعد الريستارت")
-    else:
-        lines.append("📁 الشيت على: مساحة مؤقتة (%s) — ممكن تتمسح مع ريستارت" % MZ_DIR)
+    info = storage_info()
+    lines.append(storage_line())
+    if info["free"]:
+        lines.append("📊 فاضي على القرص: %s" % _human(info["free"]))
+    lines.append("📦 نسخة احتياطية: من «🗑️ إدارة البيانات»")
     return "\n".join(lines)
 
 
@@ -6398,7 +6604,7 @@ def kb_set(uid):
          _btn("%s الذكاء الاصطناعي" % m("ai"), "set:t:ai")],
         [_btn("📄 الصفحات: %s" % _ar(d.get("page") or 8), "set:page"),
          _btn("▶️ يوتيوب", "yt:home")],
-        [_btn("🗑️ إدارة البيانات", "set:data")],
+        [_btn("🗑️ إدارة البيانات", "set:data"), _btn("📦 نسخة احتياطية", "set:backup")],
         [_btn("↩️ رجوع", "menu:main")],
     ])
 
@@ -6407,6 +6613,7 @@ def kb_set_data():
     return InlineKeyboardMarkup([
         [_btn("امسح المتابعات", "set:ask:watch"), _btn("امسح رسايل الجروبات", "set:ask:groups")],
         [_btn("امسح الشيتات", "set:ask:sheets"), _btn("🔄 إعادة ضبط", "set:ask:reset")],
+        [_btn("📦 نسخة احتياطية", "set:backup"), _btn("📥 استرجاع نسخة", "set:restore")],
         [_btn("🔑 دخول المواقع", "set:ck")],
         [_btn("↩️ رجوع", "set:main")],
     ])
@@ -6730,6 +6937,34 @@ async def on_setting(update, ctx, data):
         return
     if act == "data":
         await _show_data(update, ctx)
+        return
+    if act == "backup":
+        await do_backup(update, ctx)
+        return
+    if act == "restore":
+        await msg.reply_text(
+            "📥 استرجاع نسخة احتياطية:\n"
+            "ابعتلي ملف النسخة اللي نزّلته من «📦 نسخة احتياطية» (اسمه بيبدأ بـ backup-)، "
+            "وأنا هسألك تأكيد قبل ما أرجّع أي حاجة.")
+        return
+    if act in ("restore_yes", "restore_no"):
+        path = ctx.user_data.get("restore_zip") or ""
+        ctx.user_data["restore_zip"] = None
+        if act == "restore_no" or not path:
+            await _show_settings(update, ctx, "مش هرجّع حاجة، وبياناتك زي ما هي.")
+            return
+        try:
+            n = await asyncio.to_thread(backup_restore, path)
+        except Exception as e:  # noqa: BLE001
+            log.warning("restore failed: %s", str(e)[:200])
+            await msg.reply_text("الملف ده مش نسخة سليمة، أو فيه مسار غريب. مش هلمس بياناتك.")
+            return
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        await _show_settings(update, ctx, "📥 رجّعت %s ملف من النسخة." % _ar(n))
         return
     if act == "ck":
         sub = parts[2] if len(parts) > 2 else ""
@@ -9338,6 +9573,15 @@ async def post_init(app: Application):
         app.bot_data["deal_task"] = asyncio.create_task(deals_loop(app))
     except Exception as e:  # noqa: BLE001
         log.warning("deals loop start failed: %s", e)
+    info = storage_info()
+    if info["durable"]:
+        log.info("storage: %s is on /data, so it survives redeploys", WORK)
+    else:
+        log.warning("storage: %s is temporary here, so a daily backup to his chat is on", WORK)
+        try:
+            app.bot_data["backup_task"] = asyncio.create_task(backup_loop(app))
+        except Exception as e:  # noqa: BLE001
+            log.warning("backup loop start failed: %s", e)
     await app.bot.set_my_commands([
         BotCommand("start", "ابدأ من هنا"),
         BotCommand("help", "كل اللي البوت بيعمله"),
@@ -9391,6 +9635,7 @@ def main():
         on_xlsx,
     ))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
+    app.add_handler(MessageHandler(filters.Document.FileExtension("zip"), on_backup_zip))
     app.add_handler(MessageHandler(
         filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.Document.ALL,
         route_media,
