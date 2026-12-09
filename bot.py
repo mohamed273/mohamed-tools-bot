@@ -72,6 +72,7 @@ from net import (UA, URL_MAX_BYTES, URL_MAX_REDIRECTS, DL_MAX_BYTES, PRIVATE_NET
                 http_json as _http_json)
 import pagelane  # noqa: E402
 import pageproxy  # noqa: E402
+import proxylane  # noqa: E402
 import apiprobe  # noqa: E402
 import paste  # noqa: E402
 from pagelane import (page_routes, _get_text, _media_candidates, _media_ok,  # noqa: E402
@@ -1262,6 +1263,27 @@ def _reader_line(a):
     return "وصل %s · %s كيلو · %s مسار" % (st, _ar(kb), _ar(n))
 
 
+def _proxy_line(a):
+    """What one proxy attempt did, in one short line for the failure block."""
+    a = a or {}
+    if a.get("summary"):
+        if not a.get("tried"):
+            return "%s: مفيش لستة بروكسي" % failures.NO_EXIT
+        return "%s: جرّبت %s عنوان ووصل %s" % (
+            failures.NO_EXIT, _ar(a.get("tried") or 0), _ar(a.get("answered") or 0))
+    if not a.get("ok"):
+        return ("مش موصل: " + (a.get("error") or "مفيش رد"))[:110]
+    kb = max(1, int(a.get("bytes") or 0) // 1024)
+    st = _ar(a.get("status") or 0)
+    if a.get("gate"):
+        # the exit itself is in a region the site gates: a miss, and it says so
+        return "وصل %s · %s كيلو · %s" % (st, _ar(kb), failures.AGE_GATE)
+    n = int(a.get("routes") or 0)
+    if not n:
+        return "وصل %s · %s كيلو · مفيش مسارات" % (st, _ar(kb))
+    return "وصل %s · %s كيلو · %s مسار" % (st, _ar(kb), _ar(n))
+
+
 def _page_line(got):
     """What the direct fetch of the page looked like: the three markers that matter."""
     got = got or {}
@@ -1524,7 +1546,7 @@ async def on_fail_details(update, ctx):
 async def link_failed(update, status, url, raw, lanes=None):
     """A failed download, in one message: the code, the reason, and a block to forward."""
     host = _host_of(url)
-    code = failures.classify(raw if isinstance(raw, str) else "", "error")
+    code = failures.classify(raw if isinstance(raw, str) else "", "error", lanes)
     text = failures.sentence(code)
     try:
         _FAIL_BLOCKS[update.effective_user.id] = failures.detail_block(
@@ -1682,37 +1704,72 @@ async def resolve_media(url, site, status=None, diag=None):
             # the page moves; the media it yields is fetched from the CDN by us. It runs
             # here, before the other domains, so it always gets its few seconds.
             if _reader_safe(url):
-                report = []
-                t1 = time.time()
-
                 def _take(body):
                     res = page_routes(url, min(deadline, time.time() + 2), hdrs, body)
                     return res if (res or {}).get("routes") else None
 
-                try:
-                    pname, again = await asyncio.to_thread(
+                # Two ways past a page this host is refused, side by side so neither
+                # waits for the other: a reader service, and a free proxy whose exit
+                # the site serves whole. The first one that yields media wins.
+                rreport, preport = [], []
+                rkeep, pkeep = {}, {}
+                t1 = time.time()
+                lanes_read = {
+                    "reader": asyncio.ensure_future(asyncio.to_thread(
                         pageproxy.read, url, _take,
-                        min(9.0, max(2.0, deadline - time.time())), report, kept)
-                except Exception as e:  # noqa: BLE001
-                    pname, again = "", None
-                    log.info("reader read failed %s :: %s", host, str(e)[:120])
-                for a in report:            # every attempt, win or lose, in the block
+                        min(9.0, max(2.0, deadline - time.time())), rreport, rkeep)),
+                    "proxy": asyncio.ensure_future(asyncio.to_thread(
+                        proxylane.read, url, _take,
+                        min(20.0, max(4.0, deadline - time.time() - 3)), preport, pkeep)),
+                }
+                pname, pwin, again = "", "", None
+                pending = set(lanes_read.values())
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending, timeout=max(1.0, deadline - time.time()),
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for task in done:
+                        which = "proxy" if task is lanes_read["proxy"] else "reader"
+                        try:
+                            name, value = task.result()
+                        except Exception as e:  # noqa: BLE001
+                            name, value = "", None
+                            log.info("%s lane failed %s :: %s", which, host, str(e)[:120])
+                        if value and value.get("routes"):
+                            pname, again, pwin = name, value, which
+                            break
+                    if again:
+                        break
+                for task in pending:        # the other way stops asking now
+                    task.cancel()
+                kept.update(rkeep)
+                kept.update(pkeep)
+                for a in preport:
+                    if a.get("summary"):
+                        say("proxy:sum", _proxy_line(a))
+                    elif a.get("ok"):
+                        say("proxy:" + str(a.get("proxy")), _proxy_line(a))
+                for a in rreport:           # every attempt, win or lose, in the block
                     say("reader:" + str(a.get("proxy")), _reader_line(a))
-                if report and not (again and again.get("routes")):
+                if not again:
+                    tail = [r for r in preport if r.get("head")]
                     try:                    # what the body actually started with: log only
-                        ops_log("reader:none", False, time.time() - t1,
-                                "%s :: %s" % (host, str(report[-1].get("head") or "")[:200]))
+                        ops_log("page:no-exit", False, time.time() - t1,
+                                "%s :: %s" % (host, str((tail[-1].get("head")
+                                                         if tail else "") or "")[:200]))
                     except Exception:  # noqa: BLE001
                         pass
                 if again and again.get("routes"):
                     again["routes"] = [("proxy:" + r, m) for r, m in again["routes"]]
                     got = again
-                    log.info("page through %s for %s -> %d bytes, %d route(s), %.1fs",
-                             pname, host, int(again.get("size") or 0),
+                    log.info("page through %s:%s for %s -> %d bytes, %d route(s), %.1fs",
+                             pwin, pname, host, int(again.get("size") or 0),
                              len(again["routes"]), time.time() - t1)
                     try:
                         ops_log("page:proxy", True, time.time() - t1,
-                                "%s via %s" % (host, pname))
+                                "%s via %s:%s" % (host, pwin, pname))
                     except Exception:  # noqa: BLE001
                         pass
             # the same page often still comes whole from the site's own other domains
@@ -1804,9 +1861,16 @@ async def resolve_media(url, site, status=None, diag=None):
                     if link:
                         say("نسخة الصفحة", link)
             head = (got.get("title") or "").strip()[:60]
-            say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"
-                % (_ar(max(1, int(got.get("size") or 0) // 1024)),
-                   (" — «%s»" % head) if head else " من غير عنوان"))
+            if got.get("gate"):
+                # the site wants age verification and a login for this server's region,
+                # so it sends no player config at all. Nothing here is ours to fix, and
+                # the block must not send him looking for a bug that does not exist.
+                say("الصفحة", "%s: الموقع بيطلب تأكيد السن والدخول ومفيش بيانات تشغيل · %s كيلو"
+                    % (failures.AGE_GATE, _ar(max(1, int(got.get("size") or 0) // 1024))))
+            else:
+                say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"
+                    % (_ar(max(1, int(got.get("size") or 0) // 1024)),
+                       (" — «%s»" % head) if head else " من غير عنوان"))
             return None
         refused = ""
         for route, media in got["routes"]:

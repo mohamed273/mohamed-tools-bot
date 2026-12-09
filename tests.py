@@ -29,6 +29,10 @@ import keyboards as KB  # noqa: E402
 import sheets_calc as SC  # noqa: E402
 import failures as F  # noqa: E402
 import pagelane as P  # noqa: E402
+import proxylane as PL  # noqa: E402
+
+# the suite keeps the proxy lane off the real pool; the checks below call this one
+_PL_READ = PL.read
 
 UID = 990001
 ROWS = []
@@ -3579,6 +3583,342 @@ def t_boot_logs_the_real_engine():
     return "boot logs yt-dlp %s" % ver
 
 
+def t_the_age_gate_has_its_own_code():
+    """A page that asks for age verification is not a site that broke, and the block
+    must not send him looking for a bug that does not exist."""
+    gate = ('<html><script>window.initials = {"avPlaceholderComponent": {"title": '
+            '"To watch this video, you must verify your age and be logged in"}, '
+            '"xplayerSettings":null};</script></html>')
+    got = B.page_routes("https://xhamster.com/videos/x-abc", time.time() + 3, None, gate)
+    assert got["gate"] == "age", got.get("gate")
+    assert not got["routes"], got["routes"]
+    plain = B.page_routes("https://xhamster.com/videos/x-abc", time.time() + 3, None,
+                          '<html><script>window.initials = {"x": 1};</script></html>')
+    assert plain["gate"] == "", plain.get("gate")
+    spaced = B.page_routes("https://xhamster.com/videos/x-abc", time.time() + 3, None,
+                           '<html><script>{"xplayerSettings": null}</script></html>')
+    assert spaced["gate"] == "age", spaced.get("gate")
+    healthy = B.page_routes("https://xhamster.com/videos/x-abc", time.time() + 3, None,
+                            '<html><script>{"xplayerSettings": {"sources": {}}}</script></html>')
+    assert healthy["gate"] == "", healthy.get("gate")
+
+    lanes = {"الصفحة": "%s: الموقع بيطلب تأكيد السن والدخول" % F.AGE_GATE}
+    assert F.classify("ERROR: [xhamster] An extractor error has occurred.", "error",
+                      lanes) == "F-15"
+    code, text = F.explain("", "error", lanes)
+    assert code == "F-15" and "تأكيد السن" in text and "تليفونك" in text, (code, text)
+    # without the lane line nothing changed: a real crash is still F-14
+    assert F.classify("ERROR: [xhamster] An extractor error has occurred.") == "F-14"
+    block = F.detail_block("F-15", "", "xhamster.com", "b", "yt-dlp 2026.12.6", lanes=lanes)
+    assert "age-gate" in block and "site-changed" not in block, block
+    return "F-15 age-gate, not site-changed"
+
+
+def t_a_gated_page_fails_as_F_15_end_to_end():
+    """The whole cascade on a gated page: no link, the page line names the gate, and the
+    crash text from the tool does not outvote it."""
+    saved = {k: getattr(B, k) for k in ("ydl_probe", "page_routes", "gallery_resolve",
+                                        "_probe_generic", "_memo_read", "_memo_write")}
+    saved["read"] = B.pageproxy.read
+
+    async def probe(target, *a, **k):
+        raise RuntimeError("ERROR: [xhamster] 1: An extractor error has occurred. "
+                           "(caused by KeyError('videoModel'))")
+
+    def page(url, deadline=None, headers=None, page=""):
+        return {"title": "xHamster", "dur": 0, "routes": [], "size": 341257,
+                "head": "<html>", "initials": True, "sources": 0, "script": 20,
+                "gate": "age", "page": "<html>window.initials</html>"}
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    try:
+        B.ydl_probe = probe
+        B.page_routes = page
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        B._memo_read = lambda: {}
+        B._memo_write = lambda *a, **k: None
+        B.pageproxy.read = lambda *a, **k: ("", None)
+        diag = {}
+        link, how, _tried, raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/xhf7GPD", "xhamster", None, diag), 60))
+        assert link is None and how == "", (link, how)
+        assert F.AGE_GATE in diag.get("الصفحة", ""), diag
+        code = F.classify(raw if isinstance(raw, str) else "", "error", diag)
+        assert code == "F-15", (code, diag)
+        block = F.detail_block(code, raw if isinstance(raw, str) else "", "xhamster.com",
+                               "b", "yt-dlp 2026.12.6", lanes=diag)
+        assert "age-gate" in block and "site-changed" not in block, block
+    finally:
+        B.ydl_probe = saved["ydl_probe"]
+        B.page_routes = saved["page_routes"]
+        B.gallery_resolve = saved["gallery_resolve"]
+        B._probe_generic = saved["_probe_generic"]
+        B._memo_read = saved["_memo_read"]
+        B._memo_write = saved["_memo_write"]
+        B.pageproxy.read = saved["read"]
+    return "gated page -> F-15 with the page line, no link"
+
+
+GOOD_PAGE = '<html><script>window.initials = {"sources": {"hls": "a"}}</script></html>'
+GATE_PAGE = ('<html><script>{"avPlaceholderComponent": {"title": "verify your age"}, '
+             '"xplayerSettings":null}</script></html>')
+
+
+def _pl_setup():
+    """A scratch dir for the pool and the winners file, and nothing on the network."""
+    root = os.path.join(TMP, "proxylane")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root, exist_ok=True)
+    saved = {"work": ST.WORK, "dial": PL._dial, "pool": PL.pool, "batch": PL.BATCH}
+    ST.WORK = root
+    PL.BATCH = 1
+    return saved
+
+
+def _pl_restore(saved):
+    ST.WORK = saved["work"]
+    PL._dial = saved["dial"]
+    PL.pool = saved["pool"]
+    PL.BATCH = saved["batch"]
+
+
+def _pl_dial(bodies):
+    """One fake exit per address: a body means it answered, no body means it is dead."""
+    def dial(proxy, url, timeout):
+        body = bodies.get(proxy) or ""
+        got = {"proxy": proxy, "ok": bool(body), "status": 200 if body else 0,
+               "bytes": len(body), "error": "" if body else "URLError: refused",
+               "body": body, "gate": "", "initials": False, "sources": 0, "script": 0,
+               "head": "", "ms": 1}
+        if body:
+            got["gate"] = "age" if "avPlaceholderComponent" in body else ""
+            got["initials"] = "window.initials" in body
+            got["sources"] = body.count('"sources"')
+        return got
+    return dial
+
+
+def _pl_take(body):
+    return {"routes": [("hls", "https://cdn.example/x.m3u8")]} if '"sources"' in (body or "") else None
+
+
+def t_a_gated_exit_is_never_a_win():
+    """A proxy whose exit the site gates is a miss, even for a parser that would take it."""
+    saved = _pl_setup()
+    try:
+        PL._dial = _pl_dial({"1.1.1.1:80": GATE_PAGE})
+        PL.pool = lambda refresh=False: ["1.1.1.1:80"]
+        report = []
+        # this take would accept anything at all: the lane still must not call it a win
+        name, value = _PL_READ("https://xhamster.com/videos/x-abc",
+                               lambda body: {"routes": [("hls", "u")]}, 3.0, report)
+        assert name == "" and value is None, (name, value)
+        rows = [r for r in report if not r.get("summary")]
+        assert rows and rows[0]["gate"] == "age" and rows[0]["validated"] is False, rows
+        assert not PL.winner("xhamster.com"), "a gated exit was remembered"
+        summary = [r for r in report if r.get("summary")][-1]
+        assert summary["answered"] == 1 and summary["gate"] == 1, summary
+        line = B._proxy_line(rows[0])
+        assert F.AGE_GATE in line, line
+        assert F.classify("", "error", {"proxy:1.1.1.1:80": line}) == "F-15"
+    finally:
+        _pl_restore(saved)
+    return "gated exit counted as a miss, F-15 in the block"
+
+
+def t_the_winning_exit_is_remembered():
+    """Three exits, one dead, one gated, one real: the real one wins and is kept."""
+    saved = _pl_setup()
+    try:
+        PL._dial = _pl_dial({"1.1.1.1:80": GATE_PAGE, "3.3.3.3:80": GOOD_PAGE})
+        PL.pool = lambda refresh=False: ["1.1.1.1:80", "2.2.2.2:80", "3.3.3.3:80"]
+        report = []
+        name, value = _PL_READ("https://xhamster.com/videos/x-abc", _pl_take, 5.0, report)
+        assert name == "3.3.3.3:80", (name, [r.get("proxy") for r in report])
+        assert value and value["routes"], value
+        rows = [r for r in report if not r.get("summary")]
+        assert all(r["validated"] is False for r in rows if r.get("gate")), rows
+        assert PL.winner("xhamster.com") == "3.3.3.3:80", PL.winner("xhamster.com")
+        assert "مسار" in B._proxy_line([r for r in rows if r.get("winner")][0])
+    finally:
+        _pl_restore(saved)
+    return "third exit won, winner kept for this host"
+
+
+def t_the_remembered_exit_is_dialled_first():
+    """Next link for the same host goes straight at the exit that worked, no sweep."""
+    saved = _pl_setup()
+    try:
+        PL.remember("xhamster.com", "9.9.9.9:80")
+        inner = _pl_dial({"9.9.9.9:80": GOOD_PAGE})
+        calls = []
+
+        def dial(proxy, url, timeout):
+            calls.append(proxy)
+            return inner(proxy, url, timeout)
+        PL._dial = dial
+        PL.pool = lambda refresh=False: ["5.5.5.5:80", "6.6.6.6:80"]
+        name, value = _PL_READ("https://xhamster.com/videos/x-abc", _pl_take, 5.0, [])
+        assert name == "9.9.9.9:80", (name, calls)
+        assert calls == ["9.9.9.9:80"], calls
+    finally:
+        _pl_restore(saved)
+    return "remembered exit first, one dial"
+
+
+def t_a_dead_winner_is_dropped():
+    """When the remembered exit dies the lane sweeps, and the new winner replaces it."""
+    saved = _pl_setup()
+    try:
+        PL.remember("xhamster.com", "9.9.9.9:80")
+        PL._dial = _pl_dial({"5.5.5.5:80": GOOD_PAGE})
+        PL.pool = lambda refresh=False: ["5.5.5.5:80"]
+        report = []
+        name, value = _PL_READ("https://xhamster.com/videos/x-abc", _pl_take, 5.0, report)
+        assert name == "5.5.5.5:80", (name, [r.get("proxy") for r in report])
+        assert PL.winner("xhamster.com") == "5.5.5.5:80", PL.winner("xhamster.com")
+        assert [r for r in report if not r.get("summary")][0]["proxy"] == "9.9.9.9:80"
+    finally:
+        _pl_restore(saved)
+    return "dead winner swept past and replaced"
+
+
+def t_a_proxy_redirect_is_checked():
+    """The short link answers with a 301. Follow it, but never into the host's network."""
+    import urllib.request
+    saved = N.url_problem
+    try:
+        N.url_problem = lambda u: "blocked" if "169.254" in str(u) else ""
+        guard = PL._GuardRedirect()
+        req = urllib.request.Request("https://xhamster.com/videos/abc")
+        bad = guard.redirect_request(req, None, 301, "Moved", {},
+                                     "http://169.254.169.254/latest/meta-data/")
+        assert bad is None, "a redirect into the metadata address was followed"
+        ok = guard.redirect_request(req, None, 301, "Moved", {},
+                                    "https://xhamster.com/videos/abc-canonical")
+        assert ok is not None and "canonical" in ok.full_url, ok
+    finally:
+        N.url_problem = saved
+    return "301 followed to the site, refused into the host"
+
+
+def t_the_good_exit_is_kept_for_next_time():
+    """An exit that answered goes to the front of the list, and the list stays short."""
+    saved = _pl_setup()
+    try:
+        for i in range(20):
+            PL.remember("xhamster.com", "10.0.0.%d:80" % i)
+        rows = PL.good()
+        assert rows[0] == "10.0.0.19:80", rows[:3]
+        assert len(rows) == PL.GOOD_KEEP, len(rows)
+        PL.remember("xhamster.com", "10.0.0.19:80")     # same one again: still one row
+        assert PL.good().count("10.0.0.19:80") == 1, PL.good()
+    finally:
+        _pl_restore(saved)
+    return "newest first, %d kept, no duplicates" % PL.GOOD_KEEP
+
+
+def t_no_exit_at_all_is_its_own_code():
+    """Every exit dead is not a site that broke: it is its own code, with a next step."""
+    saved = _pl_setup()
+    try:
+        PL._dial = _pl_dial({})
+        PL.pool = lambda refresh=False: ["1.1.1.1:80", "2.2.2.2:80"]
+        report = []
+        name, value = _PL_READ("https://xhamster.com/videos/x-abc", _pl_take, 3.0, report)
+        assert name == "" and value is None, (name, value)
+        summary = [r for r in report if r.get("summary")][-1]
+        assert summary["tried"] == 2 and summary["answered"] == 0, summary
+        line = B._proxy_line(summary)
+        assert F.NO_EXIT in line, line
+        code, text = F.explain("", "error", {"proxy:sum": line})
+        assert code == "F-16" and "تليفونك" in text, (code, text)
+        block = F.detail_block("F-16", "", "xhamster.com", "b", "yt-dlp 2026.12.6",
+                              lanes={"proxy:sum": line})
+        assert "no-exit" in block, block
+        # the gate still outranks it: the site refused, that is the truer diagnosis
+        assert F.classify("", "error", {"proxy:1.1.1.1:80": F.AGE_GATE,
+                                       "proxy:sum": line}) == "F-15"
+    finally:
+        _pl_restore(saved)
+    return "no exit -> F-16, gate still outranks it"
+
+
+def t_the_pool_is_parsed_clean():
+    """A public list is text from the internet: only real addresses come out of it."""
+    text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
+            "2.2.2.2:3128\n3.3.3.3:99999\n4.4.4.4:8080\r\nnot-an-ip:80\n")
+    got = PL.parse_pool(text)
+    assert got == ["1.1.1.1:80", "2.2.2.2:3128", "4.4.4.4:8080"], got
+    assert PL.parse_pool("") == [] and PL.parse_pool(None) == []
+    return "%d of the lines were addresses" % len(got)
+
+
+def t_the_page_lane_takes_the_proxy_exit():
+    """The bot's page lane uses an exit when the site refuses this host."""
+    saved = {k: getattr(B, k) for k in ("ydl_probe", "page_routes", "gallery_resolve",
+                                        "_probe_generic", "_memo_read", "_memo_write")}
+    saved["read"] = PL.read
+
+    async def probe(target, *a, **k):
+        raise RuntimeError("ERROR: [xhamster] An extractor error has occurred.")
+
+    def page(url, deadline=None, headers=None, page=""):
+        return {"title": "xHamster", "dur": 0, "routes": [], "size": 341257,
+                "head": "<html>", "initials": True, "sources": 0, "script": 20,
+                "gate": "age", "page": "<html>window.initials</html>"}
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    async def media(target):
+        return {"title": "clip", "duration": 30, "formats": []}
+
+    def page_read(url, take, budget=0, report=None, keep=None):
+        report.append({"proxy": "20.235.56.94:8080", "ok": True, "status": 200,
+                       "bytes": 400000, "error": "", "gate": "", "initials": True,
+                       "sources": 1, "script": 20, "head": "", "ms": 3700,
+                       "validated": True, "routes": 1, "winner": True})
+        return "20.235.56.94:8080", {"title": "xHamster", "dur": 0, "size": 400000,
+                                     "page": GOOD_PAGE, "gate": "",
+                                     "routes": [("hls", "https://cdn.example/x.m3u8")]}
+
+    try:
+        B.ydl_probe = probe
+        B.page_routes = page
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        B._memo_read = lambda: {}
+        B._memo_write = lambda *a, **k: None
+        B._plain_ok = lambda u: True
+        B._media_ok = lambda u, min_bytes=0: True
+        PL.read = page_read
+        diag = {}
+        link, how, _tried, _raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/xhf7GPD", "xhamster", None, diag), 60))
+        assert link, (link, how, diag)
+        assert how.startswith("proxy:"), how
+        assert any(k.startswith("proxy:20.235") for k in diag), diag
+    finally:
+        B.ydl_probe = saved["ydl_probe"]
+        B.page_routes = saved["page_routes"]
+        B.gallery_resolve = saved["gallery_resolve"]
+        B._probe_generic = saved["_probe_generic"]
+        B._memo_read = saved["_memo_read"]
+        B._memo_write = saved["_memo_write"]
+        PL.read = saved["read"]
+    return "the page lane took the exit and named it in the block"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -3590,6 +3930,10 @@ def main():
     # failing link that leaves the box, so the suite runs with it off; its own check
     # turns it on and stubs the network.
     B.DEEP_DIAG["on"] = False
+    # The proxy lane dials the open internet. Every check that runs the cascade gets a
+    # lane that answers nothing, so the offline suite stays offline; the proxy checks
+    # below call the real one through _PL_READ with a fake pool and fake exits.
+    PL.read = lambda *a, **k: ("", None)
     TMP = os.path.join(B.WORK, "tests")
     shutil.rmtree(TMP, ignore_errors=True)
     os.makedirs(TMP, exist_ok=True)
@@ -3708,6 +4052,17 @@ def main():
     check("download: plain fallback when the tool fails", t_plain_fallback_when_the_tool_fails)
     check("cascade: a crash opens the held lanes", t_crashed_ytdlp_opens_the_held_lanes)
     check("failures: a crash is named F-14", t_extractor_crash_is_named)
+    check("failures: an age gate is its own code", t_the_age_gate_has_its_own_code)
+    check("failures: a gated page ends as F-15", t_a_gated_page_fails_as_F_15_end_to_end)
+    check("proxy: a gated exit is never a win", t_a_gated_exit_is_never_a_win)
+    check("proxy: the winning exit is remembered", t_the_winning_exit_is_remembered)
+    check("proxy: the remembered exit goes first", t_the_remembered_exit_is_dialled_first)
+    check("proxy: a dead winner is dropped", t_a_dead_winner_is_dropped)
+    check("proxy: a good exit is kept", t_the_good_exit_is_kept_for_next_time)
+    check("proxy: a redirect is checked", t_a_proxy_redirect_is_checked)
+    check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)
+    check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
+    check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)
     check("sites: one real download", t_real_download_online)
     check("cache: one entry per link", t_cache_keyed_by_url)

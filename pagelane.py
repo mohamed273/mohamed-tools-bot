@@ -188,7 +188,7 @@ def page_routes(url, deadline=None, headers=None, page=""):
         page = _get_text(url, timeout=20, headers=headers)
     if not page:
         return {"title": "", "dur": 0, "routes": [], "size": 0, "head": "",
-                "initials": False, "sources": 0, "script": 0, "page": ""}
+                "initials": False, "sources": 0, "script": 0, "gate": "", "page": ""}
     title = ""
     m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
     if m:
@@ -292,4 +292,9 @@ def page_routes(url, deadline=None, headers=None, page=""):
             "initials": "window.initials" in page,
             "sources": page.count('"sources"'),
             "script": page.count("<script"),
+            # the site's own age gate: a placeholder where the player should be, and
+            # a null player config. Nothing is broken on our side when this is set.
+            "gate": "age" if ("avPlaceholderComponent" in page
+                               or '"xplayerSettings":null' in page
+                               or '"xplayerSettings": null' in page) else "",
             "page": page}

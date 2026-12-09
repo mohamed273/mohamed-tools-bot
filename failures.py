@@ -10,6 +10,12 @@ and token-looking values before a block is shown or copied.
 import re
 
 GENERIC = "F-99"
+# The page lane puts this marker in its line when the site serves its age gate
+# instead of a player. It lives here so the lane and the classifier cannot drift.
+AGE_GATE = "بوابة سن"
+# The page lane puts this one in its line when every exit it dialled came back with
+# nothing at all: the site was never reached, which is not the same as being refused.
+NO_EXIT = "مفيش بروكسي"
 
 # code, kind, patterns (lower case, first match wins)
 TABLE = (
@@ -39,6 +45,12 @@ TABLE = (
     ("F-14", "site-changed", ("an extractor error has occurred", "extractor error",
                                "traceback (most recent call last)", "keyerror", "typeerror",
                                "attributeerror", "indexerror")),
+    # Not a text match: this one is read off the page itself, because the page is all
+    # there is to go on. The site asks for age verification and a login, so it sends
+    # no player config at all. Nothing on our side is broken and nothing changed.
+    ("F-15", "age-gate", ()),
+    # Also read off the lanes, never off text: nothing answered, so there is no text.
+    ("F-16", "no-exit", ()),
 )
 
 SENTENCES = {
@@ -57,6 +69,11 @@ SENTENCES = {
     "F-13": "أداة التنزيل مش متاحة على السيرفر دلوقتي. جرّب تاني بعد شوية.",
     "F-14": "الموقع غيّر حاجة في صفحته، والأداة اللي بتنزّل محتاجة تحديث. جرّب تاني بعد شوية، "
             "ولو نفس الحكاية دوس «📋 انسخ التفاصيل» وابعتلي النص وأنا أظبطها.",
+    "F-15": "الموقع بيطلب تأكيد السن وتسجيل دخول للسيرفر اللي في المنطقة دي، فبيوصل من غير "
+            "بيانات الفيديو خالص، ومفيش حاجة عندنا تتصلح هنا. نزّله من تليفونك وابعتهولي الملف "
+            "وأنا أبعتهولك.",
+    "F-16": "الموقع مش راضي يفتح من السيرفر ده دلوقتي، وجرّبت عناوين تانية كلها فشلت. "
+            "جرّب تاني بعد دقيقة، ولو نفس الحكاية نزّله من تليفونك وابعتهولي الملف وأنا أبعتهولك.",
     GENERIC: "حصل خطأ مش معروف عندي. دوس «📋 انسخ التفاصيل» وابعتلي النص ده وأنا أشوفه.",
 }
 
@@ -88,8 +105,19 @@ def redact(text):
     return t
 
 
-def classify(raw, state="error"):
-    """The code for this failure. Never invents one: unmapped text gets the generic code."""
+def classify(raw, state="error", lanes=None):
+    """The code for this failure. Never invents one: unmapped text gets the generic code.
+
+    lanes, when given, is what each lane saw. One of those lines can describe the page
+    itself, which is the only way to tell an age gate apart from a site that broke: the
+    gate carries no error text at all, only a page with no player in it.
+    """
+    if lanes:
+        seen = " ".join(str(v or "") for v in (lanes.values() if hasattr(lanes, "values") else []))
+        if AGE_GATE in seen:            # the site refused: it asked for age and a login
+            return "F-15"
+        if NO_EXIT in seen:             # nothing answered at all: never reached
+            return "F-16"
     if state == "timeout":
         return "F-11"
     low = str(raw or "").lower()
@@ -106,9 +134,9 @@ def sentence(code):
     return SENTENCES.get(code) or SENTENCES[GENERIC]
 
 
-def explain(raw, state="error"):
+def explain(raw, state="error", lanes=None):
     """(code, Arabic sentence) for this failure."""
-    code = classify(raw, state)
+    code = classify(raw, state, lanes)
     return code, sentence(code)
 
 
