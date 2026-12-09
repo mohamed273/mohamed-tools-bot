@@ -375,13 +375,38 @@ HELP_TEXT = (
 )
 
 
+async def _retry_net(make, tries=3, pause=2.0):
+    """Run a Telegram call, retrying a network hiccup instead of failing the job.
+
+    On mobile data behind a VPN a single TimedOut is normal and the next attempt
+    usually lands. Anything that is not a network error is raised at once, so a
+    real refusal is never retried.
+    """
+    last = None
+    for i in range(tries):
+        try:
+            return await make()
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if type(e).__name__ not in _NET_ERRORS:
+                raise
+            log.warning("telegram call failed (%s), try %d of %d: %s",
+                        type(e).__name__, i + 1, tries, str(e)[:200])
+            if i + 1 < tries:
+                await asyncio.sleep(pause * (i + 1))
+    raise last
+
+
 async def edit_status(msg, text, markup=None):
-    try:
+    async def go():
         if markup is None:
             await msg.edit_text(text)
         else:
             await msg.edit_text(text, reply_markup=markup)
-    except Exception:
+
+    try:
+        await _retry_net(go, tries=2, pause=1.5)
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -2560,6 +2585,25 @@ def ram_problem():
     return None
 
 
+_NET_ERRORS = ("TimedOut", "NetworkError", "ConnectTimeout", "ReadTimeout",
+               "WriteTimeout", "PoolTimeout", "ProxyError", "RetryAfter", "BadGateway")
+
+
+def _upload_note(err):
+    """What kind of upload failure this was, in one Arabic line with a next step."""
+    name = type(err).__name__ if err is not None else ""
+    text = str(err or "")[:160]
+    low = text.lower()
+    if name in _NET_ERRORS or "timed out" in low or "timeout" in low:
+        return ("النت قطع أو بطيء والملف اتحمّل عندي. جرّب تبعته تاني بعد شوية، "
+                "ولو عندك VPN اقفله وجرّب.")
+    if name == "BadRequest":
+        return "تيليجرام رفض الملف ده (%s). جرّب جودة أقل أو صوت MP3." % (text or name)
+    if name in ("FileNotFoundError", "OSError"):
+        return "الملف مش موجود على السيرفر. ابعت اللينك تاني وأنا أنزّله من جديد."
+    return "حصل خطأ مش متوقع (%s). جرّب تاني، ولو اتكرر ابعتلي النص اللي في التيرمنال." % (name or "?")
+
+
 def free_space_problem():
     """None when there is room for a job, or the line he should read instead."""
     try:
@@ -2749,19 +2793,29 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
     }
     caption = ("🎵 " + (title or site)) if want == "a" else ("🎬 " + (title or site))
     shown = display_name(title or site, path)
-    try:
+    async def send_it():
         with open(path, "rb") as fh:
             if want == "a":
                 await msg.reply_audio(audio=fh, title=title[:60] or "audio", filename=shown,
                                       caption=caption, reply_markup=kb_audio())
             else:
-                await msg.reply_video(video=fh, caption=caption, filename=shown, duration=real_dur,
-                                      width=info.get("width", 0), height=info.get("height", 0),
+                await msg.reply_video(video=fh, caption=caption, filename=shown,
+                                      duration=real_dur, width=info.get("width", 0),
+                                      height=info.get("height", 0),
                                       supports_streaming=True, reply_markup=kb_video())
+
+    err = None
+    try:
+        await _retry_net(send_it, tries=3, pause=3.0)
     except Exception as e:  # noqa: BLE001
-        log.exception("upload failed")
-        await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل. جرّب تاني.")
-        dl_history_add(job.get("uid"), link, "failed", path=path, size=size, note="upload")
+        err = e
+        # Name the class and Telegram's own words: "upload failed" alone tells
+        # nobody whether it was the link, the file or the API.
+        log.exception("upload failed (%s): %s", type(e).__name__, str(e)[:300])
+    if err is not None:
+        await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل.\n" + _upload_note(err))
+        dl_history_add(job.get("uid"), link, "failed", path=path, size=size,
+                       note=("upload:" + type(err).__name__)[:40])
         return
     dl_history_add(job.get("uid"), link, "done", path=path, size=size)
     await edit_status(status, "خلص ✅")
@@ -8769,6 +8823,13 @@ def build_app(token=None):
         Application.builder()
         .token(token)
         .concurrent_updates(True)
+        # PTB defaults are connect 5 s, read 5 s, write 20 s, pool 1 s: fine on a
+        # datacentre link, not on a phone behind a VPN. Every one is overridable.
+        .connect_timeout(float(os.environ.get("TG_CONNECT_TIMEOUT", "30")))
+        .read_timeout(float(os.environ.get("TG_READ_TIMEOUT", "60")))
+        .write_timeout(float(os.environ.get("TG_WRITE_TIMEOUT", "300")))
+        .media_write_timeout(float(os.environ.get("TG_MEDIA_WRITE_TIMEOUT", "300")))
+        .pool_timeout(float(os.environ.get("TG_POOL_TIMEOUT", "10")))
         .post_init(post_init)
         .build()
     )

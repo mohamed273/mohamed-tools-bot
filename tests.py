@@ -4145,6 +4145,74 @@ def t_a_loop_exists_before_polling():
 
 
 
+def t_an_upload_failure_names_its_cause():
+    """A failed upload retries once, then says which kind of failure it was."""
+    saved = {"hist": B.dl_history_add, "grab": B._grab, "probe": B.probe}
+    rows = []
+
+    class TimedOut(Exception):
+        pass
+
+    class Msg:
+        def __init__(self, fail_times):
+            self.calls = 0
+            self.fail_times = fail_times
+            self.said = []
+
+        async def reply_video(self, *a, **k):
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                raise TimedOut("timed out")
+            return self
+
+        async def reply_audio(self, *a, **k):
+            return await self.reply_video()
+
+        async def edit_text(self, text, *a, **k):
+            self.said.append(text)
+            return self
+
+    d = os.path.join(TMP, "upload")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    clip = os.path.join(d, "clip.mp4")
+    with open(clip, "wb") as fh:
+        fh.write(b"x" * 4096)
+
+    async def fake_probe(path):
+        return {"width": 1280, "height": 720, "duration": 26.0, "size": 4096}
+
+    async def fake_grab(*a, **k):
+        return clip, None
+
+    job = {"uid": UID, "link": {"url": "https://vt.tiktok.com/x", "title": "t", "site": "tiktok",
+                                "dur": 26.0}, "want": "v"}
+    try:
+        B.dl_history_add = lambda *a, **k: rows.append((a, k))
+        B._grab = fake_grab
+        B.probe = fake_probe
+
+        msg, status = Msg(1), Msg(0)                  # fails once, then succeeds
+        upd = type("U", (), {"callback_query": None, "effective_message": msg})()
+        ctx = type("C", (), {"user_data": {}})()
+        asyncio.run(B._download_and_send(upd, ctx, job, status, d, 11))
+        assert msg.calls == 2, msg.calls
+        assert status.said and "خلص" in status.said[-1], status.said
+
+        msg2, status2 = Msg(99), Msg(0)               # never succeeds
+        upd2 = type("U", (), {"callback_query": None, "effective_message": msg2})()
+        asyncio.run(B._download_and_send(upd2, type("C", (), {"user_data": {}})(), job,
+                                         status2, d, 12))
+        assert msg2.calls == 3, msg2.calls
+        said = status2.said[-1]
+        assert "النت" in said and "VPN" in said, said
+        assert rows and rows[-1][1].get("note") == "upload:TimedOut", rows[-1:]
+    finally:
+        B.dl_history_add, B._grab, B.probe = saved["hist"], saved["grab"], saved["probe"]
+    return "one retry on a network error, and the line names the cause"
+
+
+
 def t_the_picked_height_is_the_file():
     """Choosing 720p downloads the 720p variant, not whatever happens to be biggest."""
     saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args")}
@@ -4352,6 +4420,7 @@ def main():
     check("memory: the proxy pool is capped", t_the_proxy_pool_is_capped)
     check("memory: the ceiling is read, not guessed", t_the_memory_ceiling_is_read_not_guessed)
     check("boot: a loop exists before polling", t_a_loop_exists_before_polling)
+    check("upload: a failure retries and names its cause", t_an_upload_failure_names_its_cause)
     check("card: the picked height is the file", t_the_picked_height_is_the_file)
     check("card: av1 is labelled, h264 first", t_av1_is_labelled_and_never_the_default)
     check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)
