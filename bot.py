@@ -8918,5 +8918,20 @@ async def on_backup_zip(update, ctx):
         ]),
     )
 
+def _ensure_event_loop():
+    """Give the main thread a current loop before polling starts.
+
+    Python 3.14 removed the implicit loop creation in asyncio.get_event_loop(),
+    and python-telegram-bot 21.6 still calls it when it starts polling, so on
+    3.14 the bot boots and then dies with "There is no current event loop in
+    thread 'MainThread'". A no-op on older Pythons and when a loop is set.
+    """
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
+
 if __name__ == "__main__":
+    _ensure_event_loop()
     main()

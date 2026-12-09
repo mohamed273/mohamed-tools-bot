@@ -4121,6 +4121,30 @@ def t_the_memory_ceiling_is_read_not_guessed():
 
 
 
+def t_a_loop_exists_before_polling():
+    """Python 3.14 has no implicit loop; polling needs one installed first."""
+    code = (
+        "import asyncio, sys\n"
+        "sys.path.insert(0, %r)\n"
+        "import bot\n"
+        "asyncio.set_event_loop(None)\n"
+        "try:\n"
+        "    asyncio.get_event_loop()\n"
+        "    raise SystemExit('a loop existed, the check would prove nothing')\n"
+        "except RuntimeError:\n"
+        "    pass\n"
+        "bot._ensure_event_loop()\n"
+        "loop = asyncio.get_event_loop()\n"
+        "bot._ensure_event_loop()\n"
+        "print('ok' if asyncio.get_event_loop() is loop else 'replaced')\n"
+    ) % HERE
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, (out.stderr or out.stdout)[-300:]
+    assert out.stdout.strip().splitlines()[-1] == "ok", out.stdout[-200:]
+    return "no current loop reproduced, guard installs one, second call keeps it"
+
+
+
 def t_the_picked_height_is_the_file():
     """Choosing 720p downloads the 720p variant, not whatever happens to be biggest."""
     saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args")}
@@ -4327,6 +4351,7 @@ def main():
     check("memory: a job that crosses the line stops", t_a_job_that_crosses_the_line_mid_download_stops)
     check("memory: the proxy pool is capped", t_the_proxy_pool_is_capped)
     check("memory: the ceiling is read, not guessed", t_the_memory_ceiling_is_read_not_guessed)
+    check("boot: a loop exists before polling", t_a_loop_exists_before_polling)
     check("card: the picked height is the file", t_the_picked_height_is_the_file)
     check("card: av1 is labelled, h264 first", t_av1_is_labelled_and_never_the_default)
     check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)
