@@ -35,7 +35,7 @@ MEDIA_ANY = re.compile(r'(https?://[^"\'\\\s<>()]+?\.' + MEDIA_EXT + r'(?:\?[^"\
                        r'|["\'(](/[^"\'\\\s<>()]+?\.' + MEDIA_EXT + r'(?:\?[^"\'\\\s<>]*)?))', re.I)
 
 
-MEDIA_SKIP = ("thumbnail", "thumb_", "/thumbs/", "sprite", "poster", "preview.mp4",
+MEDIA_SKIP = ("thumbnail", "thumb_", "/thumbs/", "thumb-", "sprite", "poster", "preview.mp4",
               "adsystem", "doubleclick", "googlesyndication", "imasdk", "adserver",
               "pixel.", "/1x1", "blank.", "placeholder", "sample.mp4", "dummy.",
               # interface sounds and icons that sites ship as .mp4/.mp3
@@ -132,9 +132,11 @@ def _media_ok(url, timeout=6, min_bytes=150000):
         return False if 400 <= e.code < 500 else True   # a 4xx is a dead link, not a maybe
     except Exception:  # noqa: BLE001
         return True          # can't tell: let yt-dlp try it
-    if ctype.startswith(("video/", "audio/", "application/vnd.apple.mpegurl",
-                         "application/x-mpegurl")):
+    if ctype.startswith(("video/", "audio/")):
         return clen == 0 or clen > min_bytes
+    if ctype.startswith(("application/vnd.apple.mpegurl", "application/x-mpegurl",
+                         "application/dash+xml")):
+        return True      # a playlist only points at the file, so it has no size of its own
     return False
 
 

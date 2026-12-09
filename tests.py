@@ -28,6 +28,7 @@ import storage as ST  # noqa: E402
 import keyboards as KB  # noqa: E402
 import sheets_calc as SC  # noqa: E402
 import failures as F  # noqa: E402
+import pagelane as P  # noqa: E402
 
 UID = 990001
 ROWS = []
@@ -2269,6 +2270,94 @@ def t_extractor_crash_is_named():
 
 
 
+def t_playlist_named_mp4_beats_the_thumbnail():
+    """A site that serves its HLS master under an .mp4 name: the video, not the preview."""
+    import http.server
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            port = self.server.server_address[1]
+            if self.path == "/v/clip":
+                body = ('<html><head><title>clip</title>'
+                        '<meta property="og:title" content="Clip"></head><body>'
+                        '<script>window.initials={"sources":{'
+                        '"auto":"https:\\/\\/127.0.0.1:%d\\/hls\\/multi=1080p\\/_TPL_.av1.mp4",'
+                        '"thumb":"https:\\/\\/127.0.0.1:%d\\/t\\/526x298.94.t.mp4"}};</script>'
+                        '</body></html>' % (port, port)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/hls/"):
+                body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n480p.m3u8\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/t/"):
+                body = b"\0" * 200000
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = {"nets": N.PRIVATE_NETS, "probe": B.ydl_probe, "gallery": B.gallery_resolve}
+    try:
+        N.PRIVATE_NETS = _loopback_allowed()
+        url = "http://127.0.0.1:%d/v/clip" % port
+        master = "https://127.0.0.1:%d/hls/multi=1080p/_TPL_.av1.mp4" % port
+        assert P._media_ok(master), \
+            "a 60-byte playlist served as .mp4 was refused for being small"
+
+        got = P.page_routes(url, deadline=time.time() + 20)
+        routes = [m for _r, m in got["routes"]]
+        assert routes, "the page lane found nothing on a page that names its stream"
+        assert routes[0] == master, "the wrong route won: %s" % (routes,)
+
+        async def probe(target, *a, **k):
+            if "/hls/" in target:
+                return ({"title": "Clip", "duration": 492, "formats": []}, "ok", "")
+            raise RuntimeError("An extractor error has occurred. (caused by KeyError('videoModel'))")
+
+        async def gallery(u, timeout=0, **k):
+            return ([], 0.0)
+
+        B.ydl_probe = probe
+        B.gallery_resolve = gallery
+        info, how, _tried, _raw = asyncio.run(
+            asyncio.wait_for(B.resolve_media(url, "xhamster", None), 40))
+        assert info, "the cascade produced nothing on a page that names its stream"
+        assert info.get("url") == master, info.get("url")
+        assert how != "ytdlp", how
+    finally:
+        N.PRIVATE_NETS = saved["nets"]
+        B.ydl_probe = saved["probe"]
+        B.gallery_resolve = saved["gallery"]
+        srv.shutdown()
+    return "HLS master named .mp4 chosen over the thumbnail, through the page lane"
+
+
+def t_xhamster_prefers_the_page_lane():
+    """The site file exists, and it does not lean on the extractor that is broken upstream."""
+    row = B.SITES.find("https://xhamster.com/videos/anything-xh1")
+    assert row, "xhamster has no site file"
+    lanes = row.get("lanes") or []
+    assert "page" in lanes, "the page lane is not listed for xhamster: %s" % lanes
+    assert lanes[0] == "page", "the broken extractor is tried first: %s" % lanes
+    return "xhamster: page lane first, extractor not relied on"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2356,6 +2445,8 @@ def main():
     check("deen: section fully removed", t_deen_removed)
     check("sites: samples match the registry", t_samples_in_registry)
     check("sites: samples still resolve", t_samples_resolve_online)
+    check("page: a playlist named .mp4 beats the thumb", t_playlist_named_mp4_beats_the_thumbnail)
+    check("sites: xhamster leans on the page lane", t_xhamster_prefers_the_page_lane)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("cascade: a crash opens the held lanes", t_crashed_ytdlp_opens_the_held_lanes)
     check("failures: a crash is named F-14", t_extractor_crash_is_named)

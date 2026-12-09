@@ -1,0 +1,14 @@
+{
+  "id": "xhamster",
+  "name": "إكس هامستر",
+  "hosts": [
+    "xhamster.com"
+  ],
+  "lanes": [
+    "page",
+    "ytdlp"
+  ],
+  "cookies": "no",
+  "note": "الفيديو بيتقرا من الصفحة نفسها",
+  "verified": "2026-12-09"
+}
