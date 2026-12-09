@@ -1150,6 +1150,25 @@ IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")
 VID_EXT = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ts")
 
 
+def _is_playlist_url(url):
+    """A link that points at an HLS playlist, not at a page."""
+    try:
+        path = urllib.parse.urlsplit(url).path.lower()
+    except Exception:  # noqa: BLE001
+        return False
+    return path.endswith((".m3u8", ".m3u"))
+
+
+def _playlist_ok(url, timeout=10):
+    """Only take a pasted master as a master when the file really is one."""
+    try:
+        text = _get_text(url, timeout=timeout, limit=65536)
+    except Exception as e:  # noqa: BLE001
+        log.info("playlist check failed %s :: %s", url[:80], str(e)[:120])
+        return False
+    return bool(text) and text.lstrip().startswith("#EXTM3U")
+
+
 def _is_image(u):
     return u.lower().split("?")[0].endswith(IMG_EXT)
 
@@ -1495,6 +1514,17 @@ async def resolve_media(url, site, status=None, diag=None):
         if memo["how"].endswith("+direct") and _plain_ok(media) and _media_ok(media, min_bytes=50000):
             return pack(None, media, True, **kept), memo["how"], tried, raw
         log.info("remembered way failed for %s, full cascade", host)
+
+    # 0) a supplied playlist: read the file itself, no page, no cookies, no referer
+    if _is_playlist_url(url):
+        if await asyncio.to_thread(_playlist_ok, url):
+            info = await probe(url)
+            if info:
+                log.info("playlist taken directly for %s", host)
+                return pack(info, url), "playlist", tried, raw
+            say("الصفحة", "اللينك بلاي ليست، بس مش قادر أقرا الفيديوهات منه")
+        else:
+            say("الصفحة", "اللينك شكله بلاي ليست بس مش راضي ينزل")
 
     # 1) three lanes at once. The first one that produces usable media wins and the others are
     #    cancelled on the spot — a lane that has not answered yet is not worth waiting for.

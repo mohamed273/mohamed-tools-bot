@@ -2919,6 +2919,78 @@ def t_matrix_winner_is_stored_per_host():
 
 
 
+def t_pasted_playlist_is_read_directly():
+    """A supplied master downloads without any page read, cookies or referer."""
+    import http.server
+    import urllib.parse as up
+
+    MASTER = ("#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=722959,"
+              "RESOLUTION=1280x720\n720p.av1.mp4.m3u8\n")
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = MASTER.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = {"probe": B.ydl_probe, "page": B.page_routes, "gallery": B.gallery_resolve,
+             "generic": B._probe_generic, "nets": N.PRIVATE_NETS}
+    seen = {"page": 0}
+
+    async def probe(target, *a, **k):
+        if target.endswith(".m3u8"):
+            return ({"title": "Clip", "duration": 492, "url": target}, "ok", "")
+        raise RuntimeError("nope")
+
+    def page(*a, **k):
+        seen["page"] += 1
+        raise AssertionError("the page lane ran on a playlist link")
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    try:
+        N.PRIVATE_NETS = _loopback_allowed()
+        B.ydl_probe = probe
+        B.page_routes = page
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        url = "http://127.0.0.1:%d/master.m3u8" % port
+        assert B._is_playlist_url(url) and B._playlist_ok(url), "the master was not recognised"
+        link, how, tried, raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media(url, "", None), 30))
+        assert link, "a plain master resolved to nothing"
+        assert how == "playlist", "resolved by %r" % how
+        assert seen["page"] == 0, "the page lane ran on a playlist link"
+    finally:
+        N.PRIVATE_NETS = saved["nets"]
+        B.ydl_probe = saved["probe"]
+        B.page_routes = saved["page"]
+        B.gallery_resolve = saved["gallery"]
+        B._probe_generic = saved["generic"]
+        srv.shutdown()
+    return "a pasted master goes straight to the file"
+
+
+def t_a_link_that_only_looks_like_a_playlist_falls_through():
+    """A .m3u8 link that is not a playlist must not skip the other lanes."""
+    assert B._is_playlist_url("https://cdn.example/v/master.m3u8") is True
+    assert B._is_playlist_url("https://example.com/videos/x-xh1") is False
+    assert B._is_playlist_url("https://cdn.example/v/master.m3u8?token=1") is True
+    return "only a real .m3u8 link is treated as a playlist"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -3019,6 +3091,8 @@ def main():
     check("matrix: stops at the first win", t_matrix_stops_at_the_first_win)
     check("matrix: the budget ends the pass", t_matrix_budget_stops_the_pass)
     check("matrix: the winner is kept per host", t_matrix_winner_is_stored_per_host)
+    check("playlist: a pasted master is read directly", t_pasted_playlist_is_read_directly)
+    check("playlist: only a real m3u8 link counts", t_a_link_that_only_looks_like_a_playlist_falls_through)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)
