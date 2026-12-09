@@ -5069,6 +5069,173 @@ def t_a_big_result_sends_a_link_not_a_failure():
     return "a link for a big file, a real reason when it fails, the chat for a small one"
 
 
+def t_the_parts_go_out_in_order_and_are_cleaned_up():
+    """Both hosts refused: the file arrives in parts under the cap, named so they order
+    in his chat, with a line when the last one has gone, and nothing left on the disk.
+    A part that will not go is named rather than dropped."""
+    import upbox as U
+    sent = []
+    saved_split = U.split
+    saved = {k: getattr(B, k) for k in ("FFMPEG", "FFPROBE")}
+    parts_dir = os.path.join(TMP, "parts_check")
+    os.makedirs(parts_dir, exist_ok=True)
+    src = os.path.join(TMP, "whole.mp4")
+    with open(src, "wb") as fh:
+        fh.truncate(B.MAX_OUT + 4096)
+    parts = []
+    for i in range(2):
+        p = os.path.join(parts_dir, "part_%03d.mp4" % i)
+        with open(p, "wb") as fh:
+            fh.write(b"p" * 4096)
+        parts.append(p)
+
+    class _Msg:
+        async def reply_text(self, text, **k):
+            sent.append(("text", text))
+
+        async def reply_document(self, **k):
+            sent.append(("doc", k.get("filename"), k.get("caption"), k["document"].name))
+
+        async def reply_voice(self, **k):
+            sent.append(("voice", k.get("caption")))
+
+    class _Update:
+        effective_message = _Msg()
+
+    U.split = lambda *a, **k: {"ok": True, "parts": parts, "sizes": [4096, 4096],
+                               "durations": [10.0, 10.0]}
+    try:
+        ok, why = asyncio.run(B.send_parts(_Update(), src, "اتضغط ✅"))
+        assert ok and why == "", (ok, why)
+        docs = [row for row in sent if row[0] == "doc"]
+        assert len(docs) == 2, sent
+        assert "جزء ١ من ٢" in docs[0][1] and "whole" in docs[0][1], docs[0][1]
+        assert "جزء ٢ من ٢" in docs[1][1], docs[1][1]
+        assert "اتضغط ✅" in docs[0][2] and "جزء ١ من ٢" in docs[0][2], docs[0][2]
+        assert docs[0][3].endswith("part_000.mp4") and docs[1][3].endswith("part_001.mp4"), docs
+        closing = [row[1] for row in sent if row[0] == "text"]
+        assert len(closing) == 1 and "وصلت كل الأجزاء" in closing[0], closing
+        assert "جزء ٢ من ٢" in closing[0], closing[0]
+        for p in parts:
+            assert not os.path.exists(p), "a part was left on the disk: %s" % p
+
+        # a part that will not go is named, and the others are still sent
+        sent.clear()
+        os.makedirs(parts_dir, exist_ok=True)
+        parts2 = []
+        for i in range(2):
+            p = os.path.join(parts_dir, "part_%03d.mp4" % i)
+            with open(p, "wb") as fh:
+                fh.write(b"p" * 4096)
+            parts2.append(p)
+        U.split = lambda *a, **k: {"ok": True, "parts": parts2, "sizes": [4096, 4096],
+                                   "durations": [10.0, 10.0]}
+
+        class _Bad(_Msg):
+            async def reply_document(self, **k):
+                if "جزء ١ من ٢" in k.get("filename", ""):
+                    raise RuntimeError("telegram said no")
+                await _Msg.reply_document(self, **k)
+
+        class _BadUpdate:
+            effective_message = _Bad()
+
+        saved_tries = B._retry_net
+        B._retry_net = _one_try(saved_tries)
+        try:
+            ok, why = asyncio.run(B.send_parts(_BadUpdate(), src, "cap"))
+        finally:
+            B._retry_net = saved_tries
+        assert ok is False and why == "", (ok, why)
+        texts = [row[1] for row in sent if row[0] == "text"]
+        assert len(texts) == 1 and "جزء ١ من ٢" in texts[0], texts
+        assert "جرّب تاني" in texts[0], texts[0]
+        for p in parts2:
+            assert not os.path.exists(p), "a part was left on the disk: %s" % p
+
+        # nothing at all: a plain line with a next step, not a stack of them
+        sent.clear()
+        U.split = lambda *a, **k: {"ok": False, "reason": "الملف مش صوت ولا فيديو"}
+        ok, why = asyncio.run(B.send_parts(_Update(), src, "cap"))
+        assert ok is False and "مش صوت" in why, (ok, why)
+        assert not sent, sent
+    finally:
+        U.split = saved_split
+        for k, v in saved.items():
+            setattr(B, k, v)
+        shutil.rmtree(parts_dir, ignore_errors=True)
+        if os.path.exists(src):
+            os.remove(src)
+    return "two parts in order, the last one announced, the disk clean, a bad part named"
+
+
+def _one_try(real):
+    """The real retry with a single attempt, so a test does not wait three times."""
+    async def go(make, tries=3, pause=1.5):
+        return await real(make, tries=1, pause=0)
+
+    return go
+
+
+def t_a_part_over_the_cap_is_cut_again():
+    """A stream copy cuts on keyframes, so a part can come out over the cap. The sizes
+    are measured and the cut is made smaller until every part fits."""
+    import upbox as U
+    work = os.path.join(TMP, "retry_split")
+    os.makedirs(work, exist_ok=True)
+    src = os.path.join(TMP, "retry_src.mp4")
+    with open(src, "wb") as fh:
+        fh.truncate(60 * 1024 * 1024)
+    log = os.path.join(work, "calls.txt")
+    ff = os.path.join(work, "fake_ffmpeg.py")
+    fp = os.path.join(work, "fake_ffprobe.py")
+    ff_src = f"""#!{sys.executable}
+import sys
+a = sys.argv[1:]
+seg = int(a[a.index('-segment_time') + 1])
+open({log!r}, 'a').write('%d\\n' % seg)
+pat = a[-1]
+for n in range(4):
+    open(pat % n, 'wb').write(b'y' * (seg * 1024 * 1024))
+"""
+    fp_src = f"""#!{sys.executable}
+import sys, json
+p = sys.argv[-1]
+d = 600.0 if p.endswith('retry_src.mp4') else 60.0
+print(json.dumps({{'format': {{'duration': str(d)}},
+                 'streams': [{{'codec_type': 'video', 'codec_name': 'h264'}}]}}))
+"""
+    with open(ff, "w") as fh:
+        fh.write(ff_src)
+    with open(fp, "w") as fh:
+        fh.write(fp_src)
+    os.chmod(ff, 0o755)
+    os.chmod(fp, 0o755)
+    try:
+        got = U.split(src, ff, fp, 4 * 1024 * 1024, os.path.join(work, "out"))
+        assert got.get("ok"), got
+        segs = [int(x) for x in open(log).read().split()]
+        assert len(segs) >= 2, segs
+        assert segs[1] < segs[0], "the cut was not made smaller: %s" % segs
+        assert max(got["sizes"]) <= 4 * 1024 * 1024, got["sizes"]
+        assert len(got["parts"]) == 4, got["parts"]
+        U.cleanup(got["parts"])
+        for p in got["parts"]:
+            assert not os.path.exists(p), p
+        # a document is not media: a clear reason, never a crash
+        doc = os.path.join(TMP, "doc.bin")
+        with open(doc, "wb") as fh:
+            fh.truncate(60 * 1024 * 1024)
+        bad = U.split(doc, ff, B.FFPROBE, 4 * 1024 * 1024, os.path.join(work, "out2"))
+        os.remove(doc)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if os.path.exists(src):
+            os.remove(src)
+    assert bad.get("ok") is False and bad.get("reason"), bad
+    return "the cut shrank %s and every part fits" % segs
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -5795,6 +5962,8 @@ def main():
     check("upload: the second host is the fallback", t_the_second_host_is_the_fallback)
     check("upload: the body is built right", t_the_upload_body_is_built_right)
     check("upload: a big result gets a link", t_a_big_result_sends_a_link_not_a_failure)
+    check("upload: parts in order, disk clean", t_the_parts_go_out_in_order_and_are_cleaned_up)
+    check("upload: a part over the cap is cut again", t_a_part_over_the_cap_is_cut_again)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)

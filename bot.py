@@ -411,6 +411,46 @@ async def edit_status(msg, text, markup=None):
         pass
 
 
+async def send_parts(update, path, caption, as_voice=False):
+    """A file neither host would take: cut it into parts under the cap and send them
+    in order, named, then say plainly that the last one has gone.
+
+    Returns (sent_all, reason). A part that will not go is named, never dropped.
+    """
+    msg = update.effective_message
+    workdir = os.path.join(WORK, "parts_%d" % int(time.time()))
+    async with JOB_LOCK:
+        got = await asyncio.to_thread(upbox.split, path, FFMPEG, FFPROBE, MAX_OUT, workdir)
+    if not got.get("ok"):
+        return False, got.get("reason") or ""
+    parts = got.get("parts") or []
+    total = len(parts)
+    failed = []
+    try:
+        for i, part in enumerate(parts, 1):
+            name = upbox.part_name(path, i, total, part)
+            cap = (caption + "\n" if caption else "") + upbox.part_label(i, total)
+
+            async def opener():
+                with open(part, "rb") as fh:
+                    return await (msg.reply_voice(voice=fh, caption=cap) if as_voice else
+                                  msg.reply_document(document=fh, filename=name, caption=cap))
+
+            try:
+                await _retry_net(opener, tries=3, pause=3.0)
+            except Exception as e:  # noqa: BLE001
+                log.warning("part %d of %d did not go: %s", i, total, str(e)[:200])
+                failed.append(i)
+    finally:
+        await asyncio.to_thread(upbox.cleanup, parts)
+    if failed:
+        for i in failed:
+            await msg.reply_text(upbox.failed_part_message(i, total, others_ok=len(failed) < total))
+        return False, ""
+    await msg.reply_text(upbox.parts_message(total))
+    return True, ""
+
+
 async def send_result(update, path, caption, as_voice=False, thumb=None):
     msg = update.effective_message
     size = os.path.getsize(path)
@@ -421,7 +461,13 @@ async def send_result(update, path, caption, as_voice=False, thumb=None):
             await msg.reply_text(upbox.link_message(path, got), parse_mode=None)
             return
         if size > MAX_OUT:
-            await msg.reply_text(upbox.too_big_message(path, got.get("reason") or ""))
+            # both hosts refused: parts under the cap, so a file that is fine still
+            # arrives instead of ending in a failure line
+            sent, why = await send_parts(update, path, caption, as_voice=as_voice)
+            if sent:
+                return
+            reasons = " · ".join(x for x in (got.get("reason") or "", why or "") if x)
+            await msg.reply_text(upbox.too_big_message(path, reasons))
             return
         # under the chat limit after all: the normal send below is still the best answer
     try:
