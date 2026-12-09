@@ -9130,6 +9130,7 @@ async def on_error(update, ctx):
 # --------------------------------------------------------------------------
 LOCAL_API_ENV = "LOCAL_BOT_API"
 LOCAL_API_PATH_ENV = "LOCAL_BOT_API_PATH_MAP"
+LOCAL_API_MODE_ENV = "LOCAL_BOT_API_LOCAL_MODE"
 
 
 def local_api_urls():
@@ -9212,7 +9213,12 @@ def build_app(token=None):
     base, file_base = local_api_urls()
     if base:
         # opt-in only: without the variable the cloud path is exactly as it was
-        builder = builder.base_url(base).base_file_url(file_base).local_mode(True)
+        builder = builder.base_url(base).base_file_url(file_base)
+        if (os.environ.get(LOCAL_API_MODE_ENV) or "").strip().lower() in ("1", "true", "on", "yes"):
+            # local_mode only when the server runs with --local AND shares this
+            # filesystem: it makes PTB send a file:// path instead of the bytes,
+            # and a server in Termux cannot read a path inside proot
+            builder = builder.local_mode(True)
     app = builder.build()
 
     async def route_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

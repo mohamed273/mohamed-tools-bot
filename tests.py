@@ -5339,7 +5339,7 @@ def t_the_download_lane_takes_the_link_and_the_parts():
 def t_the_local_api_is_off_until_asked():
     """A local Bot API server only when the variable is set: the cloud default keeps the
     same base url, the same file url and local_mode off."""
-    keys = (B.LOCAL_API_ENV, B.LOCAL_API_PATH_ENV)
+    keys = (B.LOCAL_API_ENV, B.LOCAL_API_PATH_ENV, B.LOCAL_API_MODE_ENV)
     saved = {k: os.environ.get(k) for k in keys}
     for k in keys:
         os.environ.pop(k, None)
@@ -5355,7 +5355,14 @@ def t_the_local_api_is_off_until_asked():
         assert local.bot.base_url.startswith("http://127.0.0.1:8081/bot"), local.bot.base_url
         assert local.bot.base_file_url.startswith("http://127.0.0.1:8081/file/bot"), \
             local.bot.base_file_url
-        assert local.bot.local_mode is True, local.bot.local_mode
+        # the address alone must not turn on local_mode: a server in Termux cannot
+        # read a file:// path inside proot, so that stays a separate decision
+        assert local.bot.local_mode is False, "local_mode came on with the address alone"
+        os.environ[B.LOCAL_API_MODE_ENV] = "1"
+        both = B.build_app("123456:TESTTOKEN")
+        assert both.bot.local_mode is True, both.bot.local_mode
+        assert both.bot.base_url.startswith("http://127.0.0.1:8081/bot"), both.bot.base_url
+        os.environ.pop(B.LOCAL_API_MODE_ENV, None)
 
         # a bare host is enough: /bot and /file/bot are filled in
         os.environ[B.LOCAL_API_ENV] = "http://127.0.0.1:8081"
