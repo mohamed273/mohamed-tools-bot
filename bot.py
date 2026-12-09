@@ -3272,7 +3272,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     out = os.path.join(d, "page_%s.png" % stamp)
     try:
         f = await att.get_file()
-        await f.download_to_drive(src)
+        await save_api_file(f, src)
     except Exception as e:  # noqa: BLE001
         log.warning("photo download failed: %s", e)
         await edit_status(status, "مش قادر أسحب الصورة. جرّب تبعتها تاني.")
@@ -4236,7 +4236,7 @@ async def on_xlsx(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     path = os.path.join(d, "in_%d%s" % (int(time.time() * 1000), ext))
     try:
         f = await doc.get_file()
-        await f.download_to_drive(path)
+        await save_api_file(f, path)
     except Exception as e:  # noqa: BLE001
         log.warning("xlsx download failed: %s", e)
         await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
@@ -6634,7 +6634,7 @@ async def on_cookie_file(update, ctx):
     path = os.path.join(WORK, "incoming_cookies.txt")
     try:
         f = await doc.get_file()
-        await f.download_to_drive(path)
+        await save_api_file(f, path)
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read(CK_MAX)
     except Exception as e:  # noqa: BLE001
@@ -7554,7 +7554,7 @@ async def on_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     path = os.path.join(d, "pdf_%d.pdf" % int(time.time() * 1000))
     try:
         f = await doc.get_file()
-        await f.download_to_drive(path)
+        await save_api_file(f, path)
     except Exception as e:  # noqa: BLE001
         log.warning("pdf download failed: %s", e)
         await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
@@ -7945,7 +7945,7 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     path = os.path.join(user_dir, f"in_{int(time.time())}{ext}")
     try:
         tg_file = await att.get_file()
-        await tg_file.download_to_drive(path)
+        await save_api_file(tg_file, path)
     except Exception as e:
         log.exception("download failed")
         log.warning("download from telegram failed: %s", e)
@@ -8725,7 +8725,7 @@ async def on_audio_for_reel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     path = os.path.join(user_dir, "reelaudio_%d%s" % (int(time.time()), ext))
     try:
         tg_file = await att.get_file()
-        await tg_file.download_to_drive(path)
+        await save_api_file(tg_file, path)
     except Exception as e:  # noqa: BLE001
         log.warning("reel audio download failed: %s", e)
         await msg.reply_text("مش قادر أسحب الملف الصوتي. جرّب تبعته تاني.")
@@ -8749,7 +8749,7 @@ async def on_audio_for_merge(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     os.makedirs(user_dir, exist_ok=True)
     path = os.path.join(user_dir, f"merge_{int(time.time())}.mp3")
     tg_file = await att.get_file()
-    await tg_file.download_to_drive(path)
+    await save_api_file(tg_file, path)
     ctx.user_data["await"] = None
     await run_op(update, ctx, "merge", audio=path)
     return True
@@ -9125,6 +9125,67 @@ async def on_error(update, ctx):
     log.error("handler failed (%s): %s", name, str(err)[:300], exc_info=err)
 
 
+# --------------------------------------------------------------------------
+# a local Bot API server: the phone can then take files up to 2000 MB
+# --------------------------------------------------------------------------
+LOCAL_API_ENV = "LOCAL_BOT_API"
+LOCAL_API_PATH_ENV = "LOCAL_BOT_API_PATH_MAP"
+
+
+def local_api_urls():
+    """(base_url, base_file_url) for a local Bot API server, or ("", "") when unset."""
+    raw = (os.environ.get(LOCAL_API_ENV) or "").strip()
+    if not raw:
+        return "", ""
+    base = raw.rstrip("/")
+    if not base.endswith("/bot"):
+        base += "/bot"
+    return base, base[: -len("/bot")] + "/file/bot"
+
+
+def api_path_map():
+    """The termux-prefix:proot-prefix pair, or None when unset."""
+    raw = (os.environ.get(LOCAL_API_PATH_ENV) or "").strip()
+    if ":" not in raw:
+        return None
+    src, dst = raw.split(":", 1)
+    src, dst = src.strip().rstrip("/"), dst.strip().rstrip("/")
+    return (src, dst) if src else None
+
+
+def map_api_path(path):
+    """A path the local server handed back, in the filesystem the bot itself sees.
+
+    The server runs in Termux and the bot inside proot, so the same file has two
+    names. Unset means the path comes back exactly as it arrived.
+    """
+    p = str(path or "")
+    got = api_path_map()
+    if not p or not got:
+        return p
+    src, dst = got
+    if p == src:
+        return dst or "/"
+    if p.startswith(src + "/"):
+        return (dst + p[len(src):]) or "/"
+    return p
+
+
+async def save_api_file(tg_file, dest):
+    """Save a file Telegram handed us, wherever the Bot API server keeps it.
+
+    A local server hands back its own absolute path, which inside proot is a
+    different name: when the mapping changes it, the file is copied from there
+    instead of being pulled over HTTP.
+    """
+    raw = getattr(tg_file, "file_path", None) or ""
+    src = map_api_path(raw)
+    if src and src != raw:
+        await asyncio.to_thread(shutil.copyfile, src, dest)
+        return dest
+    return await tg_file.download_to_drive(dest)
+
+
 def build_app(token=None):
     """Build the Application and register every handler. No network, no polling.
 
@@ -9135,7 +9196,7 @@ def build_app(token=None):
     token = token or TOKEN
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing")
-    app = (
+    builder = (
         Application.builder()
         .token(token)
         .concurrent_updates(True)
@@ -9147,8 +9208,12 @@ def build_app(token=None):
         .media_write_timeout(float(os.environ.get("TG_MEDIA_WRITE_TIMEOUT", "300")))
         .pool_timeout(float(os.environ.get("TG_POOL_TIMEOUT", "10")))
         .post_init(post_init)
-        .build()
     )
+    base, file_base = local_api_urls()
+    if base:
+        # opt-in only: without the variable the cloud path is exactly as it was
+        builder = builder.base_url(base).base_file_url(file_base).local_mode(True)
+    app = builder.build()
 
     async def route_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         doc = update.message.document if update.message else None
@@ -9305,7 +9370,7 @@ async def on_backup_zip(update, ctx):
     path = os.path.join(d, "restore_%d.zip" % int(time.time()))
     try:
         f = await doc.get_file()
-        await f.download_to_drive(path)
+        await save_api_file(f, path)
     except Exception as e:  # noqa: BLE001
         log.warning("restore download failed: %s", e)
         try:

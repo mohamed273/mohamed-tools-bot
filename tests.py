@@ -5336,6 +5336,87 @@ def t_the_download_lane_takes_the_link_and_the_parts():
     return "a link with the buttons, then parts, then one honest line"
 
 
+def t_the_local_api_is_off_until_asked():
+    """A local Bot API server only when the variable is set: the cloud default keeps the
+    same base url, the same file url and local_mode off."""
+    keys = (B.LOCAL_API_ENV, B.LOCAL_API_PATH_ENV)
+    saved = {k: os.environ.get(k) for k in keys}
+    for k in keys:
+        os.environ.pop(k, None)
+    try:
+        cloud = B.build_app("123456:TESTTOKEN")
+        assert cloud.bot.base_url.startswith("https://api.telegram.org/bot"), cloud.bot.base_url
+        assert cloud.bot.base_file_url.startswith("https://api.telegram.org/file/bot"), \
+            cloud.bot.base_file_url
+        assert cloud.bot.local_mode is False, cloud.bot.local_mode
+
+        os.environ[B.LOCAL_API_ENV] = "http://127.0.0.1:8081/bot"
+        local = B.build_app("123456:TESTTOKEN")
+        assert local.bot.base_url.startswith("http://127.0.0.1:8081/bot"), local.bot.base_url
+        assert local.bot.base_file_url.startswith("http://127.0.0.1:8081/file/bot"), \
+            local.bot.base_file_url
+        assert local.bot.local_mode is True, local.bot.local_mode
+
+        # a bare host is enough: /bot and /file/bot are filled in
+        os.environ[B.LOCAL_API_ENV] = "http://127.0.0.1:8081"
+        bare = B.build_app("123456:TESTTOKEN")
+        assert bare.bot.base_url.startswith("http://127.0.0.1:8081/bot"), bare.bot.base_url
+        assert bare.bot.base_file_url.startswith("http://127.0.0.1:8081/file/bot"), \
+            bare.bot.base_file_url
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return "cloud untouched when unset, localhost only when asked"
+
+
+def t_a_termux_path_is_mapped_for_the_bot():
+    """The server runs in Termux and the bot inside proot: the same file has two names,
+    and unset must leave every path exactly as it arrived."""
+    root = "/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/ubuntu"
+    key = B.LOCAL_API_PATH_ENV
+    saved = os.environ.get(key)
+    work = os.path.join(TMP, "pathmap")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(os.path.join(work, "proot", "root", "tba"), exist_ok=True)
+    real = os.path.join(work, "proot", "root", "tba", "f.mp4")
+    with open(real, "wb") as fh:
+        fh.write(b"video bytes")
+    termux_side = os.path.join(work, "termux", "root", "tba", "f.mp4")
+
+    class _File:
+        file_path = termux_side
+
+        async def download_to_drive(self, dest):
+            raise AssertionError("pulled it over HTTP instead of copying the local file")
+
+    try:
+        os.environ.pop(key, None)
+        assert B.map_api_path(termux_side) == termux_side, "unset changed a path"
+        os.environ[key] = os.path.join(work, "termux") + ":" + os.path.join(work, "proot")
+        assert B.map_api_path(termux_side) == real, B.map_api_path(termux_side)
+        assert B.map_api_path(os.path.join(work, "termux")) == os.path.join(work, "proot")
+        assert B.map_api_path("/etc/passwd") == "/etc/passwd", "a foreign path was touched"
+        assert B.map_api_path("") == ""
+        dest = os.path.join(work, "saved.mp4")
+        asyncio.run(B.save_api_file(_File(), dest))
+        assert open(dest, "rb").read() == b"video bytes", "the mapped file was not copied"
+        # the real proot shape, with the root mapped to /
+        os.environ[key] = root + ":"
+        assert B.map_api_path(root + "/root/tba/f.mp4") == "/root/tba/f.mp4", \
+            B.map_api_path(root + "/root/tba/f.mp4")
+        assert B.map_api_path(root) == "/", B.map_api_path(root)
+    finally:
+        if saved is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = saved
+        shutil.rmtree(work, ignore_errors=True)
+    return "termux paths become proot paths, unset changes nothing"
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -6065,6 +6146,8 @@ def main():
     check("upload: parts in order, disk clean", t_the_parts_go_out_in_order_and_are_cleaned_up)
     check("upload: a part over the cap is cut again", t_a_part_over_the_cap_is_cut_again)
     check("upload: the download lane takes the link", t_the_download_lane_takes_the_link_and_the_parts)
+    check("local api: off until asked", t_the_local_api_is_off_until_asked)
+    check("local api: a termux path is mapped", t_a_termux_path_is_mapped_for_the_bot)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)
