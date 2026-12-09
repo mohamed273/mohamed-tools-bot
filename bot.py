@@ -1513,8 +1513,10 @@ async def resolve_media(url, site, status=None, diag=None):
             say("الصفحة", "ما قدرتش أفتح الصفحة: " + str(e)[:90])
             return None
         if not got["routes"]:
-            say("الصفحة", "الصفحة نزلت %s كيلو ومفيش فيها لينك فيديو"
-                % _ar(max(1, int(got.get("size") or 0) // 1024)))
+            head = (got.get("title") or "").strip()[:60]
+            say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"
+                % (_ar(max(1, int(got.get("size") or 0) // 1024)),
+                   (" — «%s»" % head) if head else " من غير عنوان"))
             return None
         refused = ""
         for route, media in got["routes"]:

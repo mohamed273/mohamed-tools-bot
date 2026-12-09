@@ -102,7 +102,9 @@ def _peer_problem(resp):
 
 def open_url(url, timeout=20, headers=None, method=None, data=None):
     """Open a user-supplied URL: scheme and address checked, redirects re-checked one by one."""
-    hdrs = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
+    # Ask for a plain body: a compressed page read without decoding is a page with no
+    # markers in it, which looks exactly like a site that stopped working.
+    hdrs = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8", "Accept-Encoding": "identity"}
     hdrs.update(headers or {})
     hops = 0
     while True:

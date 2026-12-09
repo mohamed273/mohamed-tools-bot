@@ -2408,6 +2408,56 @@ def t_failure_block_names_every_lane():
 
 
 
+def t_compressed_page_is_still_read():
+    """A server that compresses anyway must not hand us a page with nothing in it."""
+    import gzip as _gzip
+    import http.server
+
+    seen = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["ae"] = self.headers.get("Accept-Encoding") or ""
+            page = ('<html><head><title>Clip</title>'
+                    '<script type="application/ld+json">'
+                    '{"@type":"VideoObject","contentUrl":"https://cdn.example.test/clip.mp4"}'
+                    "</script></head><body></body></html>").encode()
+            if self.path == "/gz":
+                body = _gzip.compress(page)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = N.PRIVATE_NETS
+    try:
+        N.PRIVATE_NETS = _loopback_allowed()
+        url = "http://127.0.0.1:%d/gz" % port
+        text = P._get_text(url)
+        assert "<title>Clip</title>" in text, "a gzip body came back as unreadable bytes"
+        got = P.page_routes(url, deadline=time.time() + 20)
+        assert any(m.endswith("/clip.mp4") for _r, m in got["routes"]), got["routes"]
+        assert "identity" in seen["ae"].lower(), \
+            "we no longer ask for a plain body: %r" % seen["ae"]
+    finally:
+        N.PRIVATE_NETS = saved
+        srv.shutdown()
+    return "gzip page decoded, plain body requested"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2495,6 +2545,7 @@ def main():
     check("deen: section fully removed", t_deen_removed)
     check("sites: samples match the registry", t_samples_in_registry)
     check("sites: samples still resolve", t_samples_resolve_online)
+    check("page: a gzip body is still read", t_compressed_page_is_still_read)
     check("page: a playlist named .mp4 beats the thumb", t_playlist_named_mp4_beats_the_thumbnail)
     check("sites: xhamster leans on the page lane", t_xhamster_prefers_the_page_lane)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)

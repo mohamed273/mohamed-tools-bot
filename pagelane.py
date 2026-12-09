@@ -4,11 +4,13 @@ Moved out of bot.py without changes. This is the fallback that runs when yt-dlp
 has no extractor for a link: the publisher's own patterns, iframes, a generic
 sweep of anything that looks like a media file, and finally its JSON-LD.
 """
+import gzip
 import html as html_lib
 import json
 import logging
 import re
 import time
+import zlib
 import urllib.error
 import urllib.parse
 
@@ -77,13 +79,30 @@ def _bbc_media(vpid):
     return best[1] if best else ""
 
 
+def _text_of(raw, encoding=""):
+    """A body as text, decompressed if the server compressed it anyway."""
+    enc = str(encoding or "").lower()
+    if raw[:2] == b"\x1f\x8b" or "gzip" in enc:
+        try:
+            raw = gzip.decompress(raw)
+        except Exception:  # noqa: BLE001
+            pass
+    elif raw[:1] == b"\x78" or "deflate" in enc:
+        try:
+            raw = zlib.decompress(raw)
+        except Exception:  # noqa: BLE001
+            pass
+    return raw.decode("utf-8", "replace")
+
+
 def _get_text(url, referer="", timeout=20, limit=2000000):
     """Fetch a page as text, through the URL guard (scheme, address, every redirect hop)."""
     headers = {"Referer": referer} if referer else {}
     cap = min(int(limit), URL_MAX_BYTES)          # no page may exceed the global ceiling
     try:
         with http_fetch(url, timeout=timeout, headers=headers, limit=cap) as resp:
-            return resp.read(cap).decode("utf-8", "replace")
+            raw = resp.read(cap)
+            return _text_of(raw, resp.headers.get("Content-Encoding") or "")
     except ValueError:
         raise                           # blocked address: the caller must tell the user
     except Exception as e:  # noqa: BLE001
