@@ -1144,6 +1144,8 @@ def _plain_ok(media):
 
 
 GALLERY_MAX = 10
+GALLERY_TOTAL_BYTES = int(os.environ.get("GALLERY_TOTAL_MB", "60") or 60) * 1024 * 1024
+MIN_FREE_BYTES = int(os.environ.get("MIN_FREE_MB", "150") or 150) * 1024 * 1024
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")
 VID_EXT = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ts")
 
@@ -1631,21 +1633,32 @@ async def send_gallery(update, ctx, link, status):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     urls = (link.get("gallery") or [])[:GALLERY_MAX]
     title = (link.get("title") or "").strip()[:80]
+    why = free_space_problem()
+    if why:
+        await edit_status(status, why)
+        return
     await edit_status(status, "بنزّل %s ملف... ⏳" % _ar(len(urls)))
-    outdir = os.path.join(WORK, str(update.effective_user.id), "gal")
-    os.makedirs(outdir, exist_ok=True)
     stamp = int(time.time())
+    outdir = os.path.join(WORK, str(update.effective_user.id),
+                          "gal_%d_%s" % (stamp, os.urandom(2).hex()))
+    os.makedirs(outdir, exist_ok=True)
     quiet = _Quiet()
-    paths = []
-    for i, u in enumerate(urls):
-        ext = os.path.splitext(u.split("?")[0])[1].lower() or ".jpg"
-        path = os.path.join(outdir, "g_%s_%d%s" % (stamp, i, ext))
-        try:
-            await download_direct(u, path, status if i == 0 else quiet)
-            if os.path.getsize(path) > 0:
-                paths.append(path)
-        except Exception as e:  # noqa: BLE001
-            log.info("gallery item failed %s :: %s", u[:90], str(e)[:120])
+    paths, total = [], 0
+    async with JOB_LOCK:                  # a gallery is a download too: it takes a slot
+        for i, u in enumerate(urls):
+            if total > GALLERY_TOTAL_BYTES:
+                log.info("gallery stopped at the size cap after %d file(s)", len(paths))
+                break
+            ext = os.path.splitext(u.split("?")[0])[1].lower() or ".jpg"
+            path = os.path.join(outdir, "g_%s_%d%s" % (stamp, i, ext))
+            try:
+                await download_direct(u, path, status if i == 0 else quiet)
+                size = os.path.getsize(path)
+                if size > 0:
+                    paths.append(path)
+                    total += size
+            except Exception as e:  # noqa: BLE001
+                log.info("gallery item failed %s :: %s", u[:90], str(e)[:120])
     if not paths:
         await edit_status(status, "لقيت اللينكات بس التنزيل فشل. جرّب تاني.")
         return
@@ -1856,6 +1869,28 @@ async def do_playlist(update, ctx, want, jid=None):
         job_unmark(uid, jid)
 
 
+PLAIN_SKIP_EXT = (".m3u8", ".mpd")
+
+
+async def _plain_fallback(url, outdir, stamp, status, stop=None):
+    """The tool failed on a URL that is just a file: fetch it ourselves before giving up."""
+    low = (url or "").lower().split("?")[0]
+    if not url or low.endswith(PLAIN_SKIP_EXT):
+        return None
+    path = os.path.join(outdir, "lnk_%s_fallback.mp4" % stamp)
+    try:
+        await download_direct(url, path, status, stop)
+    except dlseg.Stopped:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.info("plain fallback failed %s :: %s", url[:80], str(e)[:120])
+        return None
+    try:
+        return path if os.path.getsize(path) > 50000 else None
+    except OSError:
+        return None
+
+
 async def _grab(link, want, outdir, stamp, status, stop=None):
     """Produce one file: the video, or its mp3. Returns (path, arabic_error)."""
     site = link.get("site") or ""
@@ -1903,8 +1938,11 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
                     made.append(p)
         if not made:
             log.warning("download failed rc=%s killed=%s :: %s", rc, killed, (out or "")[-500:])
-            return None, ydl_reason(out, "timeout" if killed else "error", site)
-        path = made[0]
+            path = await _plain_fallback(link["url"], outdir, stamp, status, stop)
+            if not path:
+                return None, ydl_reason(out, "timeout" if killed else "error", site)
+        else:
+            path = made[0]
 
     if want == "a" and not path.lower().endswith(".mp3"):
         mp3 = os.path.splitext(path)[0] + ".mp3"
@@ -2057,6 +2095,20 @@ async def sweep_stale_downloads(app):
                     pass
 
 
+def free_space_problem():
+    """None when there is room for a job, or the line he should read instead."""
+    try:
+        info = storage_info()
+    except Exception:  # noqa: BLE001
+        return None
+    free = int(info.get("free") or 0)
+    if free and free < MIN_FREE_BYTES:
+        return ("المساحة على السيرفر قربت تخلص (فاضل %s).\n"
+                "امسح كام ملف من «🗂️ ملفاتي» أو من الأرشيف، وبعدها ابعت اللينك تاني."
+                % _human(free))
+    return None
+
+
 async def job_slot(jid, status):
     """Take one of the JOB_SLOTS slots; while waiting, show the user their place."""
     job = DL_JOBS.get(jid) or {}
@@ -2154,6 +2206,11 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
     title = (link.get("title") or "").strip()
     site = link.get("site") or ""
     stop = lambda: bool(job.get("cancelled"))
+    why = free_space_problem()
+    if why:
+        dl_history_add(job.get("uid"), link, "failed", note="disk")
+        await edit_status(status, why)
+        return
     try:
         path, err = await _grab(link, want, outdir, stamp, status, stop)
     except dlseg.Stopped:

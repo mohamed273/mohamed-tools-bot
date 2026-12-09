@@ -2458,6 +2458,128 @@ def t_compressed_page_is_still_read():
 
 
 
+class _FakeMsg:
+    async def reply_photo(self, *a, **k):
+        return None
+
+    async def reply_media_group(self, *a, **k):
+        return None
+
+    async def reply_text(self, *a, **k):
+        return None
+
+
+class _FakeUpd:
+    def __init__(self, uid=770001):
+        self.effective_user = type("U", (), {"id": uid})()
+        self.callback_query = type("C", (), {"message": _FakeMsg()})()
+        self.effective_message = _FakeMsg()
+
+
+class _FakeStatus:
+    def __init__(self):
+        self.lines = []
+
+    async def edit_text(self, text, **k):
+        self.lines.append(str(text))
+
+
+def t_gallery_takes_a_slot_and_stops_at_the_cap():
+    """A gallery is a download: it waits for a slot, and the size cap stops it mid-way."""
+    saved = {"lock": B.JOB_LOCK, "dd": B.download_direct, "cap": B.GALLERY_TOTAL_BYTES}
+    calls = []
+
+    async def dd(url, path, status, stop=None):
+        calls.append(url)
+        with open(path, "wb") as fh:
+            fh.write(b"\0" * (40 * 1024 * 1024))
+
+    async def go():
+        B.JOB_LOCK = asyncio.Semaphore(1)
+        await B.JOB_LOCK.acquire()
+        link = {"gallery": ["https://c.example.test/%d.jpg" % i for i in range(5)],
+                "title": "set"}
+        task = asyncio.create_task(B.send_gallery(_FakeUpd(), None, link, _FakeStatus()))
+        await asyncio.sleep(0.4)
+        assert not calls, "the gallery downloaded while the only slot was taken"
+        B.JOB_LOCK.release()
+        await asyncio.wait_for(task, 30)
+
+    B.download_direct = dd
+    B.GALLERY_TOTAL_BYTES = 60 * 1024 * 1024
+    try:
+        asyncio.run(go())
+        assert len(calls) == 2, "the size cap did not stop the gallery: %d files" % len(calls)
+    finally:
+        B.JOB_LOCK = saved["lock"]
+        B.download_direct = saved["dd"]
+        B.GALLERY_TOTAL_BYTES = saved["cap"]
+    return "waited for the slot, then stopped at the size cap after 2 files"
+
+
+def t_job_refuses_when_the_disk_is_full():
+    """A job does not start on a full disk: he gets the reason and a next step."""
+    saved = {"storage": B.storage_info, "grab": B._grab, "hist": B.dl_history_add}
+    grabbed = []
+
+    async def grab(*a, **k):
+        grabbed.append(1)
+        return None, "should not run"
+
+    B.storage_info = lambda: {"free": 10 * 1024 * 1024, "total": 10 ** 9, "path": "/x"}
+    B._grab = grab
+    B.dl_history_add = lambda *a, **k: None
+    status = _FakeStatus()
+    job = {"id": "aaaaaa", "uid": 770001, "want": "v", "cancelled": False,
+           "link": {"url": "https://cdn.example.test/a.mp4",
+                    "direct": "https://cdn.example.test/a.mp4", "site": "x"}}
+    try:
+        asyncio.run(asyncio.wait_for(
+            B._download_and_send(_FakeUpd(), None, job, status, "/tmp/nowhere", 1), 20))
+        assert not grabbed, "the job downloaded on a full disk"
+        assert status.lines, "he was told nothing"
+        assert "ملفاتي" in status.lines[-1], "no next step in the message: %r" % status.lines[-1]
+    finally:
+        B.storage_info = saved["storage"]
+        B._grab = saved["grab"]
+        B.dl_history_add = saved["hist"]
+    return "refused before starting, with a next step"
+
+
+def t_plain_fallback_when_the_tool_fails():
+    """yt-dlp failing on a plain file URL does not lose the file: we fetch it ourselves."""
+    saved = {"run": B.run_ydl_smart, "dd": B.download_direct}
+    out = os.path.join(B.WORK, "tests", "fallback")
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+
+    async def run_ydl(args, timeout, on_line=None, url=""):
+        return (1, "ERROR: [generic] boom", False)
+
+    async def dd(url, path, status, stop=None):
+        with open(path, "wb") as fh:
+            fh.write(b"\0" * (60 * 1024))
+
+    B.run_ydl_smart = run_ydl
+    B.download_direct = dd
+    try:
+        path, err = asyncio.run(asyncio.wait_for(
+            B._grab({"url": "https://cdn.example.test/clip.mp4", "site": "x"},
+                    "v", out, 42, _FakeStatus()), 30))
+        assert path and os.path.exists(path), "the plain fetch never ran: %r" % (err,)
+        assert err is None, err
+        path2, err2 = asyncio.run(asyncio.wait_for(
+            B._grab({"url": "https://cdn.example.test/live.m3u8", "site": "x"},
+                    "v", out, 43, _FakeStatus()), 30))
+        assert path2 is None and err2, "a playlist must still go through the tool"
+    finally:
+        B.run_ydl_smart = saved["run"]
+        B.download_direct = saved["dd"]
+        shutil.rmtree(out, ignore_errors=True)
+    return "plain file recovered by our own fetch, playlists still left to yt-dlp"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2549,6 +2671,9 @@ def main():
     check("page: a playlist named .mp4 beats the thumb", t_playlist_named_mp4_beats_the_thumbnail)
     check("sites: xhamster leans on the page lane", t_xhamster_prefers_the_page_lane)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
+    check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
+    check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)
+    check("download: plain fallback when the tool fails", t_plain_fallback_when_the_tool_fails)
     check("cascade: a crash opens the held lanes", t_crashed_ytdlp_opens_the_held_lanes)
     check("failures: a crash is named F-14", t_extractor_crash_is_named)
     check("failures: the block names every lane", t_failure_block_names_every_lane)
