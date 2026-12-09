@@ -1,8 +1,8 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-09 11:55.
+اتولّد من `python3 tests.py --online` في 2026-12-09 11:58.
 
-## شغال (87)
+## شغال (89)
 
 | الأداة | الدليل |
 | --- | --- |
@@ -13,7 +13,7 @@
 | download: probe and plan | probe + plan: every path decided, parts tile the file exactly (0.0s) |
 | download: parts land byte for byte | 3 parts byte-identical, a 200 and a short read both refused (0.0s) |
 | download: resume only its own partial | resume only on a matching validator, and only from a 206 (0.0s) |
-| jobs: quality button binding | lnk:09309a:q720, legacy kept (0.0s) |
+| jobs: quality button binding | lnk:26df26:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
 | jobs: cancel stops the copy | stream, parts and resume all stop; the partial and its note are gone (0.0s) |
@@ -23,12 +23,12 @@
 | storage: route stated | 💾 التخزين: مساحة مؤقتة (/tmp/botwork) — ممكن يتمسح مع أي ريستارت (0.0s) |
 | storage: backup roundtrip | 15 files zipped, 15 restored, cookies excluded (0.0s) |
 | storage: backup refuses traversal | ../ refused (0.0s) |
-| tools: sheet ops | 19/19 sheet tools (0.1s) |
+| tools: sheet ops | 19/19 sheet tools (0.2s) |
 | tools: media ops | 9/9 media tools (0.5s) |
 | tools: image ops | collage 33468 B, compress 13813 B (0.0s) |
 | tools: pdf ops | 2 page image(s), sheet pdf 10587 B (0.1s) |
 | tools: calc + archive + table | calc 40, archive ok, 50 B csv (0.5s) |
-| menu suite (selftest) | OK (0.4s) |
+| menu suite (selftest) | OK (0.5s) |
 | sheets: create + list | 1 workbook(s) (0.0s) |
 | sheets: save + reopen | 3 data rows back from disk (0.0s) |
 | sheets: apply edit ops | column added, 2 note(s) (0.0s) |
@@ -45,12 +45,12 @@
 | ui: one home for the keyboards | 51 builders moved, 5 stayed (0.0s) |
 | sheets: one home for the reading helpers | helpers moved, sheet still read (0.0s) |
 | links: json-ld stream found | extension-less contentUrl found through json-ld (0.5s) |
-| ocr: arabic + english | فاتورة 2 ~ ‎wh‏ _ ” > النور / اسم الصنف: أرز مصري / ‎Total: 500 EGP‏ (0.7s) |
+| ocr: arabic + english | فاتورة 2 ~ ‎wh‏ _ ” > النور / اسم الصنف: أرز مصري / ‎Total: 500 EGP‏ (0.6s) |
 | pdf: build + merge | 34966 bytes, 2 pages after merge (0.0s) |
 | qr: generate | 709 bytes (0.0s) |
 | media: mp4 -> mp3 | 33583 bytes, 2.0s audio (0.0s) |
 | media: thumbnail | 8943 bytes (0.0s) |
-| media: 9:16 | 720x1280 (0.3s) |
+| media: 9:16 | 720x1280 (0.4s) |
 | media: gif | 132467 bytes (0.0s) |
 | guard: refuse internal addresses | 23/23 refused (0.0s) |
 | guard: public sites still allowed | public http/https still allowed (0.0s) |
@@ -75,6 +75,8 @@
 | page: a gzip body is still read | gzip page decoded, plain body requested (0.5s) |
 | page: a playlist named .mp4 beats the thumb | HLS master named .mp4 chosen over the thumbnail, through the page lane (0.5s) |
 | sites: xhamster leans on the page lane | xhamster: page lane first, extractor not relied on (0.0s) |
+| sites: a site file can ask for a desktop page | xhamster asks for a desktop agent and the lane sends it (0.5s) |
+| page: a shell goes to the log | shell logged with its first characters, nothing of it in his message (0.5s) |
 | cascade: a yt-dlp crash falls through | yt-dlp crashed, the page lane still resolved the file (0.5s) |
 | gallery: one slot, cap during the download | waited for the slot, then stopped at the size cap after 2 files (0.5s) |
 | jobs: a full disk stops a job early | refused before starting, with a next step (0.0s) |
@@ -85,7 +87,7 @@
 | cache: one entry per link | one entry per link, old host rows dropped (0.0s) |
 | cache: ttl, cap, clear | ttl drops old rows, cap keeps 200, clear empties it (0.1s) |
 | cache: shown and clearable | stats line + a confirm-guarded clear button (0.0s) |
-| resources: numbers in stats | ram 166 MB of 256, bot folder 97 MB (0.0s) |
+| resources: numbers in stats | ram 167 MB of 256, bot folder 337 MB (0.0s) |
 | resources: warn once | one per crossing, re-armed after it drops (0.0s) |
 | resources: message + next step | one message, with the files screen as the next step (0.0s) |
 | helpers: one parser, one escaper | one _num, one _esc, sheet stats clean (0.0s) |

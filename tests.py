@@ -2367,8 +2367,9 @@ def t_failure_block_names_every_lane():
         raise RuntimeError("ERROR: [xhamster] 1: An extractor error has occurred. "
                            "(caused by KeyError('videoModel'))")
 
-    def page(url, deadline=None):
-        return {"title": "Clip", "dur": 0, "routes": [], "size": 245120}
+    def page(url, deadline=None, headers=None):
+        return {"title": "Clip", "dur": 0, "routes": [], "size": 245120,
+                "head": "<html><head><title>Clip</title></head><body>loading</body></html>"}
 
     async def gallery(u, timeout=0, **k):
         return ([], 0.0)
@@ -2580,6 +2581,100 @@ def t_plain_fallback_when_the_tool_fails():
 
 
 
+def t_site_can_ask_for_a_desktop_page():
+    """A site file may ask for a desktop agent, and the page lane sends it."""
+    ua = B.SITES.ua_for("https://xhamster.com/videos/x-xh1")
+    assert ua.startswith("Mozilla/5.0 (Windows NT"), "xhamster has no desktop agent: %r" % ua
+    assert B.SITES.ua_for("https://vimeo.com/76979871") == "", "a site without the flag got one"
+    import http.server
+
+    seen = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["ua"] = self.headers.get("User-Agent") or ""
+            body = b"<html><head><title>t</title></head><body></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = N.PRIVATE_NETS
+    try:
+        N.PRIVATE_NETS = _loopback_allowed()
+        P.page_routes("http://127.0.0.1:%d/v" % port, None, {"User-Agent": ua})
+        assert seen["ua"] == ua, "the lane did not send the agent it was given: %r" % seen["ua"]
+    finally:
+        N.PRIVATE_NETS = saved
+        srv.shutdown()
+    return "xhamster asks for a desktop agent and the lane sends it"
+
+
+def t_page_shell_is_logged():
+    """A page with nothing in it leaves its first characters in the log, not in his message."""
+    import http.server
+
+    shell = ('<html><head><title>xHamster</title></head><body>'
+             '<div id="app-root" data-state="loading"></div>'
+             '<script src="/static/app.js"></script></body></html>')
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = shell.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv, port = _local_server(H)
+    saved = {"nets": N.PRIVATE_NETS, "ops": B.ops_log, "probe": B.ydl_probe,
+             "gallery": B.gallery_resolve, "generic": B._probe_generic}
+    recs = []
+
+    async def probe(target, *a, **k):
+        raise RuntimeError("no extractor")
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    try:
+        N.PRIVATE_NETS = _loopback_allowed()
+        B.ops_log = lambda kind, ok=True, secs=0.0, note="": recs.append((kind, note))
+        B.ydl_probe = probe
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        url = "http://127.0.0.1:%d/v/xh1" % port
+        diag = {}
+        out = asyncio.run(asyncio.wait_for(B.resolve_media(url, "xhamster", None, diag), 40))
+        assert out[0] is None, "a shell resolved to something"
+        kinds = [k for k, _n in recs]
+        assert "page:shell" in kinds, "the shell never reached the log: %s" % kinds
+        note = [n for k, n in recs if k == "page:shell"][0]
+        assert "xHamster" in note or "app-root" in note, "the log line says nothing about it: %r" % note
+        assert "app-root" not in (diag.get("الصفحة") or ""), "page content leaked into his message"
+    finally:
+        N.PRIVATE_NETS = saved["nets"]
+        B.ops_log = saved["ops"]
+        B.ydl_probe = saved["probe"]
+        B.gallery_resolve = saved["gallery"]
+        B._probe_generic = saved["generic"]
+        srv.shutdown()
+    return "shell logged with its first characters, nothing of it in his message"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2670,6 +2765,8 @@ def main():
     check("page: a gzip body is still read", t_compressed_page_is_still_read)
     check("page: a playlist named .mp4 beats the thumb", t_playlist_named_mp4_beats_the_thumbnail)
     check("sites: xhamster leans on the page lane", t_xhamster_prefers_the_page_lane)
+    check("sites: a site file can ask for a desktop page", t_site_can_ask_for_a_desktop_page)
+    check("page: a shell goes to the log", t_page_shell_is_logged)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)

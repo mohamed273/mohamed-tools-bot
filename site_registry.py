@@ -151,6 +151,16 @@ def lanes_for(url):
     return (find(url) or {}).get("lanes")
 
 
+DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def ua_for(url):
+    """A per-site fetch user agent, or "" to use the bot's own."""
+    row = find(url) or {}
+    return DESKTOP_UA if str(row.get("fetch_ua") or "").lower() == "desktop" else ""
+
+
 def ydl_args_for(url):
     return list((find(url) or {}).get("ydl_args") or [])
 

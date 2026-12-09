@@ -1507,14 +1507,27 @@ async def resolve_media(url, site, status=None, diag=None):
         return pack(info, url), "ytdlp"
 
     async def lane_page():
+        ua = ""
+        try:
+            ua = SITES.ua_for(url)          # a site file may ask for a desktop agent
+        except Exception:  # noqa: BLE001
+            ua = ""
+        hdrs = {"User-Agent": ua} if ua else None
         try:
             got = await asyncio.to_thread(page_routes, url,
-                                          min(deadline, time.time() + PAGE_BUDGET))
+                                          min(deadline, time.time() + PAGE_BUDGET), hdrs)
         except Exception as e:  # noqa: BLE001
             log.info("page routes failed %s :: %s", url[:80], str(e)[:150])
             say("الصفحة", "ما قدرتش أفتح الصفحة: " + str(e)[:90])
             return None
         if not got["routes"]:
+            head300 = (got.get("head") or "")[:300]
+            try:                            # what a shell looks like: the log, never his message
+                ops_log("page:shell", False, 0.0, "%s :: %r" % (host, head300[:90]))
+            except Exception:  # noqa: BLE001
+                pass
+            log.warning("page shell %s (%d bytes, title %r) :: %r", host,
+                        int(got.get("size") or 0), (got.get("title") or "")[:40], head300)
             head = (got.get("title") or "").strip()[:60]
             say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"
                 % (_ar(max(1, int(got.get("size") or 0) // 1024)),

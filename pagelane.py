@@ -95,9 +95,11 @@ def _text_of(raw, encoding=""):
     return raw.decode("utf-8", "replace")
 
 
-def _get_text(url, referer="", timeout=20, limit=2000000):
+def _get_text(url, referer="", timeout=20, limit=2000000, headers=None):
     """Fetch a page as text, through the URL guard (scheme, address, every redirect hop)."""
-    headers = {"Referer": referer} if referer else {}
+    headers = dict(headers or {})
+    if referer:
+        headers["Referer"] = referer
     cap = min(int(limit), URL_MAX_BYTES)          # no page may exceed the global ceiling
     try:
         with http_fetch(url, timeout=timeout, headers=headers, limit=cap) as resp:
@@ -174,12 +176,12 @@ def _find_media(page, base, deadline, tries=3):
     return ""
 
 
-def page_routes(url, deadline=None):
+def page_routes(url, deadline=None, headers=None):
     """Read the page once and collect every media URL we can justify, best guess first."""
     deadline = deadline or (time.time() + PAGE_BUDGET)
-    page = _get_text(url, timeout=20)
+    page = _get_text(url, timeout=20, headers=headers)
     if not page:
-        return {"title": "", "dur": 0, "routes": []}
+        return {"title": "", "dur": 0, "routes": [], "size": 0, "head": ""}
     title = ""
     m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
     if m:
@@ -268,4 +270,5 @@ def page_routes(url, deadline=None):
             name = obj.get("name")
             if not title and isinstance(name, str) and name.strip():
                 title = name.strip()[:120]
-    return {"title": title, "dur": dur, "routes": routes, "size": len(page)}
+    return {"title": title, "dur": dur, "routes": routes, "size": len(page),
+            "head": page[:300]}
