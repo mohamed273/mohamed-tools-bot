@@ -2242,7 +2242,7 @@ def t_dlseg_decisions():
     assert DS.covers(ok.size, spans), spans
     assert sum(e - s + 1 for s, e in spans) == ok.size, spans
 
-    assert DS.plan(ok, conns=1).mode == "single", "parts must be off by default"
+    assert DS.plan(ok, conns=1).mode == "single", "SEG_CONNS=1 must still turn the split off"
     assert DS.plan(DS.Target("u", size=10 << 20, ranges_ok=False), conns=3).mode == "single"
     assert DS.plan(DS.Target("u", size=1 << 20, ranges_ok=True), conns=3).mode == "single"
     assert DS.plan(DS.Target("u", size=60 << 20, ranges_ok=True), conns=3).mode == "single"
@@ -2304,6 +2304,121 @@ class _SliceResp:
 
     def close(self):
         self.closed = True
+
+
+def t_download_uses_parts_when_the_site_allows_it():
+    """A server that takes byte ranges gets parallel parts, and nothing else moves."""
+    import dlseg as DS
+
+    big = DS.Target("https://cdn.test/f.mp4", size=20 << 20, ranges_ok=True)
+    plan = DS.plan(big)
+    assert plan.mode == "parts" and plan.conns >= 2, "the default is still one stream: %r" % (plan,)
+    # every case that was one stream before is still one stream, for the same reasons
+    assert DS.plan(DS.Target("u", size=20 << 20, ranges_ok=False)).mode == "single"
+    assert DS.plan(DS.Target("u", size=2 << 20, ranges_ok=True)).mode == "single"
+    assert DS.plan(DS.Target("u", size=200 << 20, ranges_ok=True)).mode == "single"
+    assert DS.plan(DS.Target("u")).mode == "single"
+    saved = DS.SEG_CONNS
+    try:
+        for off in (1, 0, -3):
+            DS.SEG_CONNS = off
+            assert DS.plan(big).mode == "single", "the off switch stopped working at %r" % off
+    finally:
+        DS.SEG_CONNS = saved
+    # a raised ceiling (the local Bot API server) lets a big file split too
+    lifted = DS.plan(DS.Target("u", size=200 << 20, ranges_ok=True), max_bytes=1900 << 20)
+    assert lifted.mode == "parts", lifted
+    # a broken SEG_CONNS never takes the bot down
+    os.environ["SEG_CONNS"] = "three"
+    try:
+        assert DS._env_conns() == DS.SEG_CONNS_DEFAULT, "a bad value was not survived"
+    finally:
+        del os.environ["SEG_CONNS"]
+
+    # the lane itself: parts are used, and the file is exactly right
+    d = os.path.join(TMP, "parts_lane")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "v.mp4")
+    body = b"R" * (5 << 20)
+    seen = {}
+    saved_all = (B.dlseg.probe, B.dlseg.download_parts, B._download_to, B.url_problem)
+
+    def fake_probe(url):
+        return DS.Target(url, size=len(body), ranges_ok=True)
+
+    def fake_parts(url, p, target, conns, state=None, fetch=None, chunk=65536, stop=None):
+        seen["conns"] = conns
+        with open(p, "wb") as fh:
+            fh.write(body)
+        return True
+
+    def single_never(url, p, state, stop=None):
+        raise AssertionError("the single stream ran although the parts worked")
+
+    B.dlseg.probe, B.dlseg.download_parts = fake_probe, fake_parts
+    B._download_to, B.url_problem = single_never, lambda u: ""
+    try:
+        got = asyncio.run(B.download_direct("https://cdn.test/v.mp4", path, B._Quiet()))
+    finally:
+        B.dlseg.probe, B.dlseg.download_parts, B._download_to, B.url_problem = saved_all
+    assert seen.get("conns", 0) >= 2, "the lane did not use parts: %r" % seen
+    assert got == path and os.path.getsize(path) == len(body), "the parts file is wrong"
+    return "%d connections by default, every old case still one stream" % seen["conns"]
+
+
+def t_download_falls_back_without_a_word():
+    """Parts that fail, or a server without ranges: the same file over one stream, no error."""
+    import dlseg as DS
+
+    d = os.path.join(TMP, "parts_fallback")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "v.mp4")
+    body = b"F" * (5 << 20)
+    seen = {}
+    saved_all = (B.dlseg.probe, B.dlseg.download_parts, B._download_to, B.url_problem)
+
+    def single(url, p, state, stop=None):
+        seen["single"] = seen.get("single", 0) + 1
+        with open(p, "wb") as fh:
+            fh.write(body)
+        return p
+
+    def no_parts(url, p, target, conns, state=None, fetch=None, chunk=65536, stop=None):
+        raise AssertionError("parts were tried on a server that refuses ranges")
+
+    # a) the server does not take ranges: the parts path is never even tried
+    B.dlseg.probe = lambda url: DS.Target(url, size=len(body), ranges_ok=False)
+    B.dlseg.download_parts = no_parts
+    B._download_to, B.url_problem = single, lambda u: ""
+    try:
+        got = asyncio.run(B.download_direct("https://cdn.test/v.mp4", path, B._Quiet()))
+    finally:
+        B.dlseg.probe, B.dlseg.download_parts, B._download_to, B.url_problem = saved_all
+    assert got == path and os.path.getsize(path) == len(body), "the plain download broke"
+    assert seen.get("single") == 1, seen
+
+    # b) ranges offered but the split fails: the half file is thrown away, one stream follows
+    seen.clear()
+    os.remove(path)
+
+    def failing_parts(url, p, target, conns, state=None, fetch=None, chunk=65536, stop=None):
+        with open(p, "wb") as fh:                  # a half file, like a real failed split
+            fh.write(body[:1000])
+        return False
+
+    B.dlseg.probe = lambda url: DS.Target(url, size=len(body), ranges_ok=True)
+    B.dlseg.download_parts = failing_parts
+    B._download_to, B.url_problem = single, lambda u: ""
+    try:
+        got = asyncio.run(B.download_direct("https://cdn.test/v.mp4", path, B._Quiet()))
+    finally:
+        B.dlseg.probe, B.dlseg.download_parts, B._download_to, B.url_problem = saved_all
+    assert got == path, "a failed split turned into a failure"
+    assert os.path.getsize(path) == len(body), "the fallback file is the half file"
+    assert seen.get("single") == 1, seen
+    return "no ranges: never tried; failed split: silent one stream, whole file"
 
 
 def t_dlseg_parts():
@@ -6259,6 +6374,9 @@ def main():
     check("link: each failure has its own code", t_failure_codes)
     check("link: the details block keeps no secret", t_failure_redaction)
     check("backup: silent unless it fails", t_backup_silent)
+    check("download: parts by default when ranges are offered",
+          t_download_uses_parts_when_the_site_allows_it)
+    check("download: silent fallback to one stream", t_download_falls_back_without_a_word)
     check("download: probe and plan", t_dlseg_decisions)
     check("download: parts land byte for byte", t_dlseg_parts)
     check("download: resume only its own partial", t_dlseg_resume)

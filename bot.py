@@ -6509,6 +6509,8 @@ if MAX_OUT > 49 * 1024 * 1024:
     # the ceiling moved, so the link threshold moves with it: a file the chat can
     # take is sent natively, and only what is above the new ceiling gets a link
     upbox.LINK_AT = max(45 * 1024 * 1024, MAX_OUT - 50 * 1024 * 1024)
+    # and a bigger file is worth splitting: the parts cap follows the same ceiling
+    dlseg.SEG_MAX_BYTES = MAX_OUT
 
 import probe_matrix  # noqa: E402  the one-pass probe behind /matrix
 

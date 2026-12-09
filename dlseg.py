@@ -1,8 +1,9 @@
 """How a direct link gets downloaded: probe the server, then choose one stream or parts.
 
-Off by default. SEG_CONNS=1 means every direct download keeps the single-stream
-path it has today; SEG_CONNS=2..4 allows that many parts, and only when the
-server advertises byte ranges and the size is worth splitting.
+Parallel by default: a direct download runs in up to SEG_CONNS parts when the
+server advertises byte ranges and the size is worth splitting. Every other case
+keeps the single stream it has always used, silently. SEG_CONNS=1 turns the
+split off entirely.
 
 This module only decides. The downloader that acts on the decision lives with
 the rest of the media pipeline in bot.py.
@@ -13,15 +14,28 @@ import re
 import threading
 import urllib.parse
 
-# One stream is the default: the split is only turned on after it is measured
-# on the live host.
-SEG_CONNS = max(1, min(4, int(os.environ.get("SEG_CONNS", "1") or 1)))
+SEG_CONNS_DEFAULT = 3               # a phone link often caps one connection, not three
+
+
+def _env_conns(default=SEG_CONNS_DEFAULT):
+    """SEG_CONNS from the environment, and a value nobody can break the bot with."""
+    raw = (os.environ.get("SEG_CONNS") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(1, min(4, int(raw)))
+    except ValueError:
+        return default
+
+
+SEG_CONNS = _env_conns()
 
 
 class Stopped(Exception):
     """The caller asked the download to stop. The partial file is thrown away, not kept."""
 SEG_MIN_BYTES = 4 * 1024 * 1024      # below this, parts cost more than they save
-SEG_MAX_BYTES = 49 * 1024 * 1024     # Telegram will not take a bigger file anyway
+SEG_MAX_BYTES = 49 * 1024 * 1024     # Telegram will not take a bigger file anyway;
+                                    # bot.py raises it to MAX_OUT when that is higher
 
 _CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
 
@@ -140,9 +154,12 @@ def probe(url, fetch=None, timeout=20):
     return target
 
 
-def plan(target, conns=None, min_bytes=SEG_MIN_BYTES, max_bytes=SEG_MAX_BYTES):
+def plan(target, conns=None, min_bytes=None, max_bytes=None):
     """Decide between one stream and parts. Every reason is one a person could read."""
     conns = SEG_CONNS if conns is None else max(1, int(conns))
+    min_bytes = SEG_MIN_BYTES if min_bytes is None else int(min_bytes)
+    # read at call time, so a raised ceiling (the local Bot API server) moves with it
+    max_bytes = SEG_MAX_BYTES if max_bytes is None else int(max_bytes)
     if conns <= 1:
         return Plan("single", 1, "parts are off")
     if not target or not target.size:
