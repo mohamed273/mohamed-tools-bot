@@ -1216,6 +1216,43 @@ def _expiry_note(url):
     return "⏳ اللينك ده شغال كمان %s." % _left_ar(left)
 
 
+def _reader_safe(url):
+    """A reader may fetch a public page; it must never be handed an inside address.
+
+    A host that does not resolve from here is exactly the case a reader is for, so
+    this looks at the shape only: no name lookup, and no size or title test that a
+    shell could slip past.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").strip(".").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    if (parts.scheme or "").lower() not in ("http", "https") or not host:
+        return False
+    if host in BAD_HOSTS or host.endswith(".local") or host.endswith(".internal"):
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return True                     # a name: the reader can reach it even when we cannot
+    return not any(addr in net for net in PRIVATE_NETS if net.version == addr.version)
+
+
+def _reader_line(a):
+    """What one reader attempt did, in one short line for the failure block."""
+    if not a.get("ok"):
+        return ("مش موصل: " + (a.get("error") or "مفيش رد"))[:110]
+    kb = max(1, int(a.get("bytes") or 0) // 1024)
+    st = _ar(a.get("status") or 0)
+    if not a.get("validated"):
+        return "وصل %s · %s كيلو · مش صفحة" % (st, _ar(kb))
+    n = int(a.get("routes") or 0)
+    if not n:
+        return "وصل %s · %s كيلو · صفحة بس مفيش مسارات" % (st, _ar(kb))
+    return "وصل %s · %s كيلو · %s مسار" % (st, _ar(kb), _ar(n))
+
+
 def _is_image(u):
     return u.lower().split("?")[0].endswith(IMG_EXT)
 
@@ -1509,6 +1546,8 @@ async def resolve_media(url, site, status=None, diag=None):
 
     def say(name, text):
         diag[name] = str(text or "").strip()[:140]
+    if _READER_PROBE.get("line"):
+        say("reader:probe", _READER_PROBE["line"])
     deadline = time.time() + CASCADE_BUDGET
     memo = _memo_read().get(_memo_key(url)) or {}
 
@@ -1605,6 +1644,38 @@ async def resolve_media(url, site, status=None, diag=None):
                 pass
             log.warning("page shell %s (%d bytes, title %r) :: %r", host,
                         int(got.get("size") or 0), (got.get("title") or "")[:40], head300)
+            # The site refuses this host: the fetch above came back with a page that has
+            # no media in it. A reader service fetches the same page from its own IP. Only
+            # the page moves; the media it yields is fetched from the CDN by us. It runs
+            # here, before the other domains, so it always gets its few seconds.
+            if _reader_safe(url):
+                report = []
+                t1 = time.time()
+
+                def _take(body):
+                    res = page_routes(url, min(deadline, time.time() + 2), hdrs, body)
+                    return res if (res or {}).get("routes") else None
+
+                try:
+                    pname, again = await asyncio.to_thread(
+                        pageproxy.read, url, _take,
+                        min(9.0, max(2.0, deadline - time.time())), report)
+                except Exception as e:  # noqa: BLE001
+                    pname, again = "", None
+                    log.info("reader read failed %s :: %s", host, str(e)[:120])
+                for a in report:            # every attempt, win or lose, in the block
+                    say("reader:" + str(a.get("proxy")), _reader_line(a))
+                if again and again.get("routes"):
+                    again["routes"] = [("proxy:" + r, m) for r, m in again["routes"]]
+                    got = again
+                    log.info("page through %s for %s -> %d bytes, %d route(s), %.1fs",
+                             pname, host, int(again.get("size") or 0),
+                             len(again["routes"]), time.time() - t1)
+                    try:
+                        ops_log("page:proxy", True, time.time() - t1,
+                                "%s via %s" % (host, pname))
+                    except Exception:  # noqa: BLE001
+                        pass
             # the same page often still comes whole from the site's own other domains
             try:
                 alts = SITES.alt_urls(url)
@@ -1650,36 +1721,6 @@ async def resolve_media(url, site, status=None, diag=None):
                         got = again
                 except Exception as e:  # noqa: BLE001
                     log.info("page phone agent failed %s :: %s", host, str(e)[:90])
-        if (not got["routes"] and time.time() < deadline - 1
-                and not url_problem(url)):        # never hand an inside address to a reader
-            # The site refuses this host outright: every fetch above got a stub, so the
-            # token stream never arrived. A reader service fetches the same page from its
-            # own IP. Only the page moves; the media it yields is fetched from the CDN by
-            # us, with no cookies and no referer. A reader body that does not give media
-            # is refused and the next reader is tried, then the honest failure below.
-            def _take(body):
-                return page_routes(url, min(deadline, time.time() + 2), hdrs, body)
-
-            t1 = time.time()
-            try:
-                pname, again = await asyncio.to_thread(
-                    pageproxy.read, url, _take,
-                    min(9.0, max(2.0, deadline - time.time())))
-            except Exception as e:  # noqa: BLE001
-                pname, again = "", None
-                log.info("reader read failed %s :: %s", host, str(e)[:120])
-            if again and again.get("routes"):
-                again["routes"] = [("proxy:" + r, m) for r, m in again["routes"]]
-                got = again
-                log.info("page through %s for %s -> %d bytes, %d route(s), %.1fs",
-                         pname, host, int(again.get("size") or 0), len(again["routes"]),
-                         time.time() - t1)
-                try:
-                    ops_log("page:proxy", True, time.time() - t1,
-                            "%s via %s" % (host, pname))
-                except Exception:  # noqa: BLE001
-                    pass
-
         if not got["routes"]:
             head = (got.get("title") or "").strip()[:60]
             say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"
@@ -8210,6 +8251,93 @@ def start_health():
 
 
 # --------------------------------------------------------------------------
+_READER_PROBE = {"line": "", "at": 0.0}
+
+
+def _probe_url():
+    """The last link he really sent, so the probe answers the real question."""
+    try:
+        uid = _owner_uid()
+        links = [v for v in (_last_link(uid) or {}).values()
+                 if isinstance(v, str) and v.startswith("http")]
+    except Exception:  # noqa: BLE001
+        links = []
+    for u in links:
+        if "xhamster" in u:
+            return u
+    return links[0] if links else "https://example.com/"
+
+
+async def reader_selfcheck():
+    """One line in the log on every deploy: can this host reach a reader at all?
+
+    Not just "is the reader up": does it hand this host the page (how many bytes,
+    is the token stream in it), does the page scan find media in it, and does the
+    master it yields actually answer yt-dlp. The same line rides in every failure
+    block, so it reaches a report without him running anything.
+    """
+    url = await asyncio.to_thread(_probe_url)
+
+    def take(body):
+        res = page_routes(url, time.time() + 4, None, body)
+        return res if (res or {}).get("routes") else None
+
+    t0 = time.time()
+    report, routes = [], []
+    try:
+        _name, got = await asyncio.to_thread(pageproxy.read, url, take, 25.0, report)
+        routes = (got or {}).get("routes") or []
+    except Exception as e:  # noqa: BLE001
+        log.info("reader probe crashed :: %s", str(e)[:140])
+    chain = "no-master"
+    if routes:
+        try:
+            info, state, _out = await asyncio.wait_for(ydl_probe(routes[0][1]), 45)
+            chain = "master=ok" if (state == "ok" and info) else "master=" + (state or "fail")
+        except Exception as e:  # noqa: BLE001
+            chain = "master=err:" + str(e)[:40]
+    a = report[0] if report else {}
+    line = ("reader=%s reachable=%s status=%s bytes=%d initials=%s validated=%s "
+            "routes=%d %s %.1fs host=%s" % (
+                a.get("proxy") or "-", "yes" if a.get("ok") else "no",
+                a.get("status") or 0, int(a.get("bytes") or 0),
+                "yes" if a.get("initials") else "no",
+                "yes" if a.get("validated") else "no", len(routes), chain,
+                time.time() - t0, _host_of(url)))
+    _READER_PROBE["line"] = line
+    _READER_PROBE["at"] = time.time()
+    log.warning("reader probe :: %s", line)
+    try:
+        ops_log("reader:probe", bool(routes), time.time() - t0, line[:200])
+    except Exception:  # noqa: BLE001
+        pass
+    return line
+
+
+async def _reader_probe_later():
+    """Let the bot settle after a deploy, then answer the reader question once."""
+    await asyncio.sleep(60)
+    try:
+        await reader_selfcheck()
+    except Exception as e:  # noqa: BLE001
+        log.warning("reader probe failed: %s", e)
+
+
+async def cmd_reader(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner only: what this host can do with a reader, right now."""
+    uid = update.effective_user.id if update.effective_user else 0
+    owner = await asyncio.to_thread(_owner_uid)
+    if not owner or uid != owner:
+        return                      # not his command, and not a dead end: it stays silent
+    await update.message.reply_text("بختبر القارئ من السيرفر... ⏳")
+    try:
+        line = await reader_selfcheck()
+    except Exception as e:  # noqa: BLE001
+        await update.message.reply_text("الاختبار وقع: %s" % str(e)[:200])
+        return
+    await update.message.reply_text(line[:3500])
+
+
 async def post_init(app: Application):
     rc, out, _ = await run_ydl(["--version"], 60)
     log.info("yt-dlp version rc=%s :: %s", rc, (out or "").strip().splitlines()[-1:] or "")
@@ -8230,6 +8358,10 @@ async def post_init(app: Application):
         app.bot_data["res_task"] = asyncio.create_task(res_loop(app))
     except Exception as e:  # noqa: BLE001
         log.warning("resource loop start failed: %s", e)
+    try:
+        app.bot_data["reader_task"] = asyncio.create_task(_reader_probe_later())
+    except Exception as e:  # noqa: BLE001
+        log.warning("reader probe start failed: %s", e)
     try:
         await sweep_stale_downloads(app)
     except Exception as e:  # noqa: BLE001
@@ -8320,6 +8452,7 @@ def build_app(token=None):
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("matrix", cmd_matrix))
+    app.add_handler(CommandHandler("reader", cmd_reader))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(
         filters.Document.FileExtension("xlsx") | filters.Document.FileExtension("xlsm"),

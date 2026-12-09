@@ -1,10 +1,10 @@
 """Read a page through a third-party reader when the site refuses this host.
 
 Some sites decide by IP: his host is served a stub page, so the token stream
-never arrives and every lane on his host dead-ends on a page that has no media
-in it. A reader service fetches the same page from its own IP and hands the
-html back, token stream included. Only the page moves; the media URL it yields
-is still fetched straight from the CDN, by the bot, with no cookies.
+never arrives and every lane on his host dead-ends on a page with no media in
+it. A reader service fetches the same page from its own IP and hands the html
+back, token stream included. Only the page moves; the media URL it yields is
+still fetched straight from the CDN, by the bot, with no cookies.
 
 Tested 2026-12-09 from a normal host, html mode:
   r.jina.ai                 200, 578 KB, token stream present, ~0.4 s
@@ -18,6 +18,9 @@ Tested 2026-12-09 from a normal host, html mode:
   translate.goog            400
 So the list below is deliberately short. Add an entry only after it returns a
 real page with the token stream in it, and say when it was tested.
+
+Every attempt is recorded, win or lose, so a failure block can say which reader
+was reached, what came back and whether it was the page.
 """
 
 import logging
@@ -53,42 +56,71 @@ def looks_real(body):
     return "<" in body and any(m in body for m in MARKERS)
 
 
-def read(url, take, budget=9.0):
+def _fetch(tpl, hdr, url, timeout):
+    """One reader, one page. Never raises: the attempt comes back either way."""
+    target = tpl.format(url=url)
+    req = urllib.request.Request(target, headers={"User-Agent": UA,
+                                                 "Accept": "*/*", **hdr})
+    t0 = time.time()
+    got = {"ok": False, "status": 0, "bytes": 0, "error": "", "body": "",
+           "initials": False}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(MAX_BYTES).decode("utf-8", "replace")
+            got["status"] = int(getattr(resp, "status", 0) or 0)
+    except Exception as e:  # noqa: BLE001
+        got["error"] = "%s: %s" % (type(e).__name__, str(e)[:90])
+        got["ms"] = int((time.time() - t0) * 1000)
+        return got
+    got["ok"] = True
+    got["bytes"] = len(body)
+    got["body"] = body
+    got["initials"] = "window.initials" in body
+    got["ms"] = int((time.time() - t0) * 1000)
+    return got
+
+
+def read(url, take, budget=9.0, report=None):
     """Try each reader until take(body) accepts one.
 
-    take(body) is the caller's validation: it reads the html and returns
-    whatever it extracted, or a falsy value to mean "this is not the page".
+    take(body) is the caller's validation: it reads the html and returns whatever
+    it extracted, or a falsy value to mean "this is not the page". Every attempt is
+    appended to `report` (a list) so the caller can say what each reader did.
     Returns (name, value), or ("", None) when no reader gave a usable page.
     """
+    report = report if report is not None else []
     stop = time.time() + max(1.5, float(budget))
     for name, tpl, hdr in PROXIES:
         left = stop - time.time()
         if left < 1.5:
             break
-        target = tpl.format(url=url)
-        req = urllib.request.Request(target, headers={"User-Agent": UA,
-                                                     "Accept": "*/*", **hdr})
-        t0 = time.time()
-        try:
-            with urllib.request.urlopen(req, timeout=min(20.0, left)) as resp:
-                body = resp.read(MAX_BYTES).decode("utf-8", "replace")
-        except Exception as e:  # noqa: BLE001
-            log.info("reader %s failed for %s in %.1fs :: %s", name,
-                     urllib.parse.urlsplit(url).netloc, time.time() - t0, str(e)[:110])
+        got = _fetch(tpl, hdr, url, min(20.0, left))
+        body = got.pop("body", "")
+        attempt = {"proxy": name, "routes": 0, "validated": False}
+        attempt.update(got)
+        report.append(attempt)
+        if not attempt["ok"]:
+            log.info("reader %s failed for %s in %sms :: %s", name,
+                     urllib.parse.urlsplit(url).netloc, attempt["ms"],
+                     attempt["error"])
             continue
-        if not looks_real(body):
+        attempt["validated"] = looks_real(body)
+        if not attempt["validated"]:
             log.info("reader %s gave %d bytes for %s but not the page (challenge or stub)",
-                     name, len(body), urllib.parse.urlsplit(url).netloc)
+                     name, attempt["bytes"], urllib.parse.urlsplit(url).netloc)
             continue
         try:
-            got = take(body)
+            value = take(body)
         except Exception as e:  # noqa: BLE001
             log.info("reader %s body did not parse :: %s", name, str(e)[:110])
             continue
-        if got:
-            log.info("reader %s won for %s: %d bytes in %.1fs", name,
-                     urllib.parse.urlsplit(url).netloc, len(body), time.time() - t0)
-            return name, got
+        if value:
+            attempt["routes"] = len((value or {}).get("routes") or [])
+            attempt["winner"] = True
+            log.info("reader %s won for %s: %d bytes, %d route(s), %sms", name,
+                     urllib.parse.urlsplit(url).netloc, attempt["bytes"],
+                     attempt["routes"], attempt["ms"])
+            return name, value
         log.info("reader %s gave the page for %s but no media came out of it",
                  name, urllib.parse.urlsplit(url).netloc)
     return "", None

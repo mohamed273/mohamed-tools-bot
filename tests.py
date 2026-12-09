@@ -2233,9 +2233,15 @@ def t_a_blocked_page_is_read_through_the_reader():
         return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000,
                 "head": "<html>shell"}
 
-    def read(url, take, budget=9.0):
+    def read(url, take, budget=9.0, report=None):
         seen["reader"] += 1
-        got = take("<html>" + "x" * 40000 + ' "sources" window.initials ')
+        body = "<html>" + "x" * 40000 + ' "sources" window.initials '
+        got = take(body)
+        if report is not None:
+            report.append({"proxy": "jina", "ok": True, "status": 200,
+                           "bytes": len(body), "error": "", "initials": True,
+                           "validated": True, "ms": 40,
+                           "routes": len((got or {}).get("routes") or [])})
         return ("jina", got) if got else ("", None)
 
     async def gallery(u, timeout=0, **k):
@@ -2282,8 +2288,12 @@ def t_a_reader_that_gives_no_page_is_not_trusted():
     def page(url, deadline=None, headers=None, page=""):
         return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000, "head": "<html>"}
 
-    def read(url, take, budget=9.0):
+    def read(url, take, budget=9.0, report=None):
         seen["reader"] += 1
+        if report is not None:
+            report.append({"proxy": "jina", "ok": False, "status": 0, "bytes": 0,
+                           "error": "URLError: timed out", "initials": False,
+                           "validated": False, "routes": 0, "ms": 20000})
         return ("", None)
 
     async def gallery(u, timeout=0, **k):
@@ -2300,11 +2310,14 @@ def t_a_reader_that_gives_no_page_is_not_trusted():
         B._memo_read = lambda: {}
         B._memo_write = lambda *a, **k: None
         B.pageproxy.read = read
+        diag = {}
         link, how, tried, raw = asyncio.run(asyncio.wait_for(
-            B.resolve_media("https://xhamster.com/videos/some-clip-abc123", "", None), 60))
+            B.resolve_media("https://xhamster.com/videos/some-clip-abc123", "", None, diag), 60))
         assert link is None, "a reader that gave nothing still produced a link"
         assert how == "", "how was %r" % how
         assert seen["reader"] >= 1, "the reader was never tried"
+        line = diag.get("reader:jina") or ""
+        assert "مش موصل" in line, "the failure block says nothing about the reader: %r" % line
     finally:
         B.ydl_probe = saved["ydl_probe"]
         B.page_routes = saved["page_routes"]
@@ -2341,6 +2354,98 @@ def t_a_stream_link_says_how_long_it_lives():
     text = B._offer_text("Clip", "site", 300, 0, ask="اختار الجودة:", note=note)
     assert note in text, text
     assert text.index(note) < text.index("اختار الجودة:"), "the note came after the question"
+
+
+def t_reader_never_gets_an_inside_address():
+    """The reader gate looks at the shape only: a name is fine, an inside address is not."""
+    ok = ("https://xhamster.com/videos/x-abc", "http://example.com/a",
+          "https://no-such-host.invalid/x")
+    for u in ok:
+        assert B._reader_safe(u), "a public link was refused: " + u
+    bad = ("http://127.0.0.1:8000/x", "http://10.1.2.3/x", "http://192.168.1.1/x",
+           "http://169.254.169.254/latest/meta-data/", "http://metadata.google.internal/x",
+           "ftp://example.com/x", "http://localhost.local/x", "")
+    for u in bad:
+        assert not B._reader_safe(u), "an inside address was allowed: " + u
+
+
+def t_reader_attempt_is_one_readable_line():
+    """What a reader attempt did, in one line he can forward."""
+    dead = B._reader_line({"proxy": "jina", "ok": False, "error": "URLError: timed out"})
+    assert "مش موصل" in dead and "timed out" in dead, dead
+    stub = B._reader_line({"proxy": "jina", "ok": True, "status": 200, "bytes": 34000,
+                           "validated": False})
+    assert "مش صفحة" in stub and "٣٣" in stub, stub
+    page = B._reader_line({"proxy": "jina", "ok": True, "status": 200, "bytes": 578394,
+                           "validated": True, "routes": 0})
+    assert "مفيش مسارات" in page and "٥٦٤" in page, page
+    win = B._reader_line({"proxy": "jina", "ok": True, "status": 200, "bytes": 578394,
+                          "validated": True, "routes": 4})
+    assert "٤ مسار" in win, win
+
+
+def t_the_deploy_probe_answers_the_reader_question():
+    """The startup probe writes one line, and every failure block carries it."""
+    saved = {k: getattr(B, k) for k in ("ydl_probe", "_probe_url", "page_routes",
+                                        "gallery_resolve", "_probe_generic",
+                                        "_memo_read", "_memo_write")}
+    saved["read"] = B.pageproxy.read
+    saved["line"] = dict(B._READER_PROBE)
+    MASTER = "https://cdn.example.test/v/abc/master.m3u8"
+    body = "<html>" + "x" * 40000 + "window.initials"
+
+    def read(url, take, budget=9.0, report=None):
+        got = take(body)
+        if report is not None:
+            report.append({"proxy": "jina", "ok": True, "status": 200, "bytes": len(body),
+                           "error": "", "initials": True, "validated": True, "ms": 300,
+                           "routes": len((got or {}).get("routes") or [])})
+        return ("jina", got) if got else ("", None)
+
+    def page(url, deadline=None, headers=None, page=""):
+        if page:
+            return {"title": "Clip", "dur": 300, "routes": [("token", MASTER)],
+                    "size": len(page), "head": ""}
+        return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000, "head": "<html>"}
+
+    async def probe(target, *a, **k):
+        if target == MASTER:
+            return ({"title": "Clip", "duration": 300, "url": target}, "ok", "")
+        raise RuntimeError("nope")
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    try:
+        B._probe_url = lambda: "https://xhamster.com/videos/some-clip-abc123"
+        B.pageproxy.read = read
+        B.page_routes = page
+        B.ydl_probe = probe
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        B._memo_read = lambda: {}
+        B._memo_write = lambda *a, **k: None
+        line = asyncio.run(asyncio.wait_for(B.reader_selfcheck(), 60))
+        assert "reachable=yes" in line and "status=200" in line, line
+        assert "initials=yes" in line and "validated=yes" in line, line
+        assert "routes=1" in line and "master=ok" in line, line
+        assert B._READER_PROBE["line"] == line, "the probe line was not kept"
+        diag = {}
+        asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/some-clip-abc123", "", None, diag), 60))
+        assert "reader:probe" in diag, "the failure block does not carry the probe line: %r" % diag
+    finally:
+        for k, v in saved.items():
+            if k == "read":
+                B.pageproxy.read = v
+            elif k == "line":
+                B._READER_PROBE.clear()
+                B._READER_PROBE.update(v)
+            else:
+                setattr(B, k, v)
 
 def t_extractor_crash_falls_through():
     """A yt-dlp extractor crash is not the end: the page lane still gets the file."""
@@ -3229,6 +3334,9 @@ def main():
     check("reader: a page that never arrives is not trusted", t_a_reader_that_gives_no_page_is_not_trusted)
     check("reader: only a real page counts", t_reader_body_must_look_like_a_page)
     check("playlist: a stream link says how long it lives", t_a_stream_link_says_how_long_it_lives)
+    check("reader: never handed an inside address", t_reader_never_gets_an_inside_address)
+    check("reader: one readable line per attempt", t_reader_attempt_is_one_readable_line)
+    check("reader: the deploy probe answers the question", t_the_deploy_probe_answers_the_reader_question)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)
