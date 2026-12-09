@@ -5691,6 +5691,10 @@ storage.WORK = WORK
 import ydl
 
 ydl.WORK = WORK
+
+import probe_matrix  # noqa: E402  the one-pass probe behind /matrix
+
+probe_matrix.WORK = WORK
 ydl.owner_uid = _owner_uid
 from ydl import (YDL_PROBE_TIMEOUT, YDL_FORMAT_VIDEO, _ydl_env, _deno_path,  # noqa: E402
                  _yt_js_on, _yt_on, ydl_version, _ydl_cookies, _drain, run_ydl,
@@ -8130,6 +8134,37 @@ async def post_init(app: Application):
     ])
 
 
+async def cmd_matrix(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner only: try every way we have on one link and report the winner."""
+    uid = update.effective_user.id if update.effective_user else 0
+    owner = await asyncio.to_thread(_owner_uid)
+    if not owner or uid != owner:
+        return                      # not his command, and not a dead end: it stays silent
+    arg = " ".join(ctx.args or []).strip()
+    if not arg.startswith(("http://", "https://")):
+        await update.message.reply_text("ابعت الأمر مع لينك: /matrix https://...")
+        return
+    await update.message.reply_text("بجرب كل الطرق على اللينك ده... ⏳")
+    try:
+        res = await asyncio.to_thread(_run_matrix, arg)
+    except Exception as e:  # noqa: BLE001
+        await update.message.reply_text("المصفوفة وقعت: %s" % str(e)[:200])
+        return
+    text = probe_matrix.report(res)
+    if len(text) > 3500:
+        text = text[:3500] + "\n..."
+    await update.message.reply_text(text[:4000])
+
+
+def _run_matrix(url):
+    prober = probe_matrix.Prober(url, budget=90.0, attempt_timeout=10.0,
+                                 log=lambda line: log.info("matrix %s", line))
+    res = prober.run()
+    if res.get("winner"):
+        probe_matrix.save_winner(res["winner"])
+    return res
+
+
 def build_app(token=None):
     """Build the Application and register every handler. No network, no polling.
 
@@ -8171,6 +8206,7 @@ def build_app(token=None):
     app.add_handler(CallbackQueryHandler(on_fail_details, pattern=r"^fd:"))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("matrix", cmd_matrix))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(
         filters.Document.FileExtension("xlsx") | filters.Document.FileExtension("xlsm"),

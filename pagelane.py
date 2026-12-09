@@ -208,6 +208,13 @@ def page_routes(url, deadline=None, headers=None):
     m = re.search(r'"versionId":"(p[0-9a-z]{6,})"', page)
     if m:
         add("bbc", _bbc_media(m.group(1)))
+    if "xhcdn" in page or '"sources"' in page:
+        try:                            # some pages ship the stream url as a token, not a url
+            import xhdecipher
+            for u in xhdecipher.urls_in(page, limit=3):
+                add("token", u)
+        except Exception as e:  # noqa: BLE001
+            log.info("token decode skipped :: %s", str(e)[:120])
     for pat in MEDIA_PATS:
         hit = ""
         for mm in re.finditer(pat, page):

@@ -2793,6 +2793,132 @@ def t_page_shell_names_every_domain_it_tried():
 
 
 
+def t_token_page_gives_a_stream_url():
+    """A page that ships its stream as a token still yields a url we can use."""
+    import xhdecipher as X
+    token = "nWnIH4KKWJsW2ZDoaa8zBIkNPEgNvWSPbpsxuN1MbJtxVLGtvLQYWJN_lVmma1cyxwPMPlbWBsPUHEeRemGvjIWcZd8YYhqaLPEWoIcDqP6cmlAr0lMqPODUTY3qcaoyDEDhSPFA6jWyKTFjP1wkx_UQSL4ZmuM-MS_SNnd-5X5EhYagUmXNoax7zEM4t9X-BjME30pgATRIj9js984cG3Nx0W_5hZwkwRKAL_eGGfSPfLNXx7n2JIRPFkdzTtRh"
+    url = X.decode_token(token)
+    assert url.startswith("https://video-nss-h.xhcdn.com/"), url[:80]
+    assert "media=hls4" in url, url[:80]
+    assert X.decode_token("https://example.com/a.mp4") == "", "a plain url was read as a token"
+    assert X.decode_token("") == "", "an empty value decoded to something"
+    assert X.decode_token("nope") == "", "a short value decoded to something"
+    page = '<script>{"sources":{"hls":{"av1":{"url":"' + token + '"}}}}</script>'
+    got = X.urls_in(page, limit=3)
+    assert got and got[0].startswith("https://"), got
+    return "one token decodes to its stream url"
+
+
+def t_page_lane_reads_token_urls():
+    """The page lane asks the decipher when a page carries tokens."""
+    import pagelane, xhdecipher
+    saved = {"get": pagelane._get_text, "urls": xhdecipher.urls_in,
+             "ok": pagelane._media_ok, "find": pagelane._find_media}
+    hits = []
+
+    def fake_urls(page, limit=4):
+        hits.append(limit)
+        return ["https://cdn.example.invalid/stream.m3u8"]
+
+    pagelane._get_text = lambda *a, **k: (
+        '<html><head><title>t</title></head><body>xhcdn "sources"</body></html>')
+    xhdecipher.urls_in = fake_urls
+    pagelane._media_ok = lambda *a, **k: True
+    pagelane._find_media = lambda *a, **k: ""
+    try:
+        got = pagelane.page_routes("https://xhamster.com/videos/x-xh1", time.time() + 5)
+        assert any(r[0] == "token" for r in got["routes"]), got["routes"]
+        assert hits, "the decipher was never asked"
+    finally:
+        pagelane._get_text = saved["get"]
+        xhdecipher.urls_in = saved["urls"]
+        pagelane._media_ok = saved["ok"]
+        pagelane._find_media = saved["find"]
+    return "a token route is read before the generic sweep"
+
+
+def t_matrix_shape_and_ranking():
+    """The matrix has 38 methods, and a thumbnail never outranks a real stream."""
+    import probe_matrix as P
+    p = P.Prober("https://site.example/v/x", fetch=lambda *a: {"html": ""},
+                 ydl=lambda *a: [], download=lambda *a: (False, "no"),
+                 log=lambda line: None)
+    c = p.counts()
+    assert c["techniques"] == 23, c
+    assert c["methods"] == (c["techniques"] + c["domains"] + c["agents"]
+                            + c["cookie_states"] + c["referers"]), c
+    assert c["shapes"] == 10 and c["ydl_profiles"] == 8 and c["download_paths"] == 3
+    ranked = P.rank_media([
+        "https://cdn.example/a/526x298.94.3.3.t.av1.mp4",
+        "https://cdn.example/b/720/_TPL_.av1.mp4",
+        "https://cdn.example/c/master.m3u8",
+    ])
+    assert ranked[0].endswith("master.m3u8"), ranked
+    assert ranked[-1].startswith("https://cdn.example/a/"), ranked
+    return "38 methods, best stream first"
+
+
+def t_matrix_stops_at_the_first_win():
+    """The first usable media URL ends the pass: no yt-dlp after a page win."""
+    import probe_matrix as P
+    calls = []
+
+    def fetch(url, agent, cookies, referer, timeout):
+        return {"status": 200,
+                "html": '<video src="https://cdn.example.invalid/a.mp4">'}
+
+    def download(path, media):
+        calls.append(("dl", path))
+        return True, "200 65536 bytes"
+
+    def ydl(profile, url):
+        calls.append(("ydl", profile))
+        return []
+
+    res = P.Prober("https://site.example/v/x", fetch=fetch, ydl=ydl, download=download,
+                   log=lambda line: None).run()
+    assert res["winner"], res["rows"][:3]
+    assert not [c for c in calls if c[0] == "ydl"], "yt-dlp ran after a page win"
+    assert res["winner"]["method"].startswith("page:"), res["winner"]
+    return "the pass stops at the first win"
+
+
+def t_matrix_budget_stops_the_pass():
+    """An empty site cannot make the matrix run forever."""
+    import probe_matrix as P
+
+    def fetch(url, agent, cookies, referer, timeout):
+        return {"status": 200, "html": "<html>nothing here</html>"}
+
+    res = P.Prober("https://site.example/v/x", fetch=fetch, ydl=lambda *a: [],
+                   download=lambda *a: (False, "no"), log=lambda line: None,
+                   budget=0.5, attempt_timeout=0.2).run()
+    assert res["winner"] is None, "an empty site produced a winner"
+    assert res["counts"]["attempts"] < 150, res["counts"]
+    return "the budget ends the pass"
+
+
+def t_matrix_winner_is_stored_per_host():
+    """A winner is remembered for its host, case-insensitively."""
+    import shutil
+    import probe_matrix as P
+    saved = P.WORK
+    P.WORK = "/tmp/pm-" + str(os.getpid())
+    try:
+        win = {"host": "xhamster.com", "method": "page:token", "url": "https://x/a.m3u8",
+               "domain": "xhamster.com", "agent": "android", "cookies": "cold",
+               "referer": "none"}
+        assert P.save_winner(win), "the winner was not written"
+        got = P.winner_for("XHAMSTER.com")
+        assert got and got["method"] == "page:token", got
+        assert P.winner_for("other.example") is None
+    finally:
+        P.WORK = saved
+        shutil.rmtree("/tmp/pm-" + str(os.getpid()), ignore_errors=True)
+    return "the winner is kept per host"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2887,6 +3013,12 @@ def main():
     check("page: a shell goes to the log", t_page_shell_is_logged)
     check("page: a shell tries other domains and the phone page", t_page_shell_tries_other_domains_and_the_phone_page)
     check("page: a shell names every domain it tried", t_page_shell_names_every_domain_it_tried)
+    check("page: a token page still gives a stream url", t_token_page_gives_a_stream_url)
+    check("page: the lane reads token urls", t_page_lane_reads_token_urls)
+    check("matrix: 38 methods, best stream first", t_matrix_shape_and_ranking)
+    check("matrix: stops at the first win", t_matrix_stops_at_the_first_win)
+    check("matrix: the budget ends the pass", t_matrix_budget_stops_the_pass)
+    check("matrix: the winner is kept per host", t_matrix_winner_is_stored_per_host)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)
