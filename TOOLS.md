@@ -1,8 +1,8 @@
 # أدوات البوت — إيه الشغال وإيه لأ
 
-اتولّد من `python3 tests.py --online` في 2026-12-09 12:20.
+اتولّد من `python3 tests.py --online` في 2026-12-09 12:28.
 
-## شغال (90)
+## شغال (91)
 
 | الأداة | الدليل |
 | --- | --- |
@@ -13,7 +13,7 @@
 | download: probe and plan | probe + plan: every path decided, parts tile the file exactly (0.0s) |
 | download: parts land byte for byte | 3 parts byte-identical, a 200 and a short read both refused (0.0s) |
 | download: resume only its own partial | resume only on a matching validator, and only from a 206 (0.0s) |
-| jobs: quality button binding | lnk:2e40ae:q720, legacy kept (0.0s) |
+| jobs: quality button binding | lnk:5be615:q720, legacy kept (0.0s) |
 | jobs: capped + queued | max 2 at once, 3 own folders, queue card: في الطابور... جايلك الدور ⏳ (1.0s) |
 | jobs: cancel isolation | cancel stayed on its own download; neighbour finished (1.0s) |
 | jobs: cancel stops the copy | stream, parts and resume all stop; the partial and its note are gone (0.0s) |
@@ -59,7 +59,7 @@
 | guard: redirect hop | redirect to 169.254.169.254 refused (0.5s) |
 | guard: response size cap | 3145728 bytes, capped at 3145728 (0.5s) |
 | files: one list of what he keeps | 6 files, kinds ['archive', 'dl', 'sheet'] (0.0s) |
-| files: rename + delete | renamed, refused empty + duplicate, deleted once (0.0s) |
+| files: rename + delete | renamed, refused empty + duplicate, deleted once (0.1s) |
 | files: delete a sheet | sheet folder removed (0.0s) |
 | files: menu + paging | 9 files over 2 pages (0.0s) |
 | files: find by name | 2 of 3 found by a loosely typed name (0.0s) |
@@ -78,6 +78,7 @@
 | sites: a site file can ask for a desktop page | xhamster asks for a desktop agent and the lane sends it (0.5s) |
 | page: a shell goes to the log | shell logged with its first characters, nothing of it in his message (0.5s) |
 | page: a shell tries other domains and the phone page | shell -> other domains -> phone page, resolved by the page lane (0.0s) |
+| page: a shell names every domain it tried | every domain and the phone agent leave a log line (0.0s) |
 | cascade: a yt-dlp crash falls through | yt-dlp crashed, the page lane still resolved the file (0.5s) |
 | gallery: one slot, cap during the download | waited for the slot, then stopped at the size cap after 2 files (0.5s) |
 | jobs: a full disk stops a job early | refused before starting, with a next step (0.0s) |
@@ -86,9 +87,9 @@
 | failures: a crash is named F-14 | extractor crash -> F-14 with the update sentence, F-99 kept for the re (0.0s) |
 | failures: the block names every lane | every lane reports one line into the forwarded block (0.0s) |
 | cache: one entry per link | one entry per link, old host rows dropped (0.0s) |
-| cache: ttl, cap, clear | ttl drops old rows, cap keeps 200, clear empties it (0.0s) |
+| cache: ttl, cap, clear | ttl drops old rows, cap keeps 200, clear empties it (0.1s) |
 | cache: shown and clearable | stats line + a confirm-guarded clear button (0.0s) |
-| resources: numbers in stats | ram 162 MB of 256, bot folder 657 MB (0.0s) |
+| resources: numbers in stats | ram 162 MB of 256, bot folder 817 MB (0.0s) |
 | resources: warn once | one per crossing, re-armed after it drops (0.0s) |
 | resources: message + next step | one message, with the files screen as the next step (0.0s) |
 | helpers: one parser, one escaper | one _num, one _esc, sheet stats clean (0.0s) |

@@ -1533,15 +1533,21 @@ async def resolve_media(url, site, status=None, diag=None):
                 alts = SITES.alt_urls(url)
             except Exception:  # noqa: BLE001
                 alts = []
+            log.info("page shell %s: %d other domain(s) then the phone page", host, len(alts))
+            alt_until = min(deadline, time.time() + 8)   # the domains share one window
             for alt in alts:
-                if time.time() > deadline - 2:
+                if time.time() > alt_until - 1:
                     break
+                t1 = time.time()
                 try:
                     again = await asyncio.to_thread(page_routes, alt,
-                                                   min(deadline, time.time() + 8), hdrs)
+                                                   min(alt_until, time.time() + 4), hdrs)
                 except Exception as e:  # noqa: BLE001
                     log.info("page alt %s failed :: %s", _host_of(alt), str(e)[:90])
                     continue
+                log.info("page alt %s -> %d bytes, %d route(s), %.1fs", _host_of(alt),
+                         int(again.get("size") or 0), len(again.get("routes") or []),
+                         time.time() - t1)
                 if again.get("routes"):
                     log.info("page shell on %s, full page on %s", host, _host_of(alt))
                     got = again
@@ -1554,10 +1560,14 @@ async def resolve_media(url, site, status=None, diag=None):
             except Exception:  # noqa: BLE001
                 mob = ""
             if mob and time.time() < deadline - 2:
+                t1 = time.time()
                 try:
                     again = await asyncio.to_thread(page_routes, url,
-                                                   min(deadline, time.time() + 8),
+                                                   min(deadline, time.time() + 5),
                                                    {"User-Agent": mob})
+                    log.info("page phone agent %s -> %d bytes, %d route(s), %.1fs", host,
+                             int(again.get("size") or 0), len(again.get("routes") or []),
+                             time.time() - t1)
                     if again.get("routes"):
                         log.info("page shell on %s with the desktop agent, full page with the phone one", host)
                         got = again

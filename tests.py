@@ -2736,6 +2736,63 @@ def t_page_shell_tries_other_domains_and_the_phone_page():
 
 
 
+def t_page_shell_names_every_domain_it_tried():
+    """Every retry after a shell leaves a line in the log, even when all of them fail."""
+    import logging as _lg
+    lines = []
+
+    class _Grab(_lg.Handler):
+        def emit(self, rec):
+            try:
+                lines.append(rec.getMessage())
+            except Exception:  # noqa: BLE001
+                pass
+
+    saved = {"probe": B.ydl_probe, "page": B.page_routes, "gallery": B.gallery_resolve,
+             "generic": B._probe_generic, "ops": B.ops_log}
+
+    def page(u, deadline=None, headers=None):
+        return {"title": "xHamster", "dur": 0, "size": 34790, "head": "<html>shell",
+                "routes": []}
+
+    async def probe(target, *a, **k):
+        raise RuntimeError("ERROR: [xhamster] x: An extractor error has occurred.")
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    h = _Grab()
+    B.ydl_probe = probe
+    B.page_routes = page
+    B.gallery_resolve = gallery
+    B._probe_generic = generic
+    B.ops_log = lambda *a, **k: None
+    B.log.addHandler(h)
+    try:
+        diag = {}
+        out = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/zzz-xh" + os.urandom(3).hex(),
+                            "xhamster", None, diag), 40))
+        assert out[0] is None, "a shell resolved to something"
+    finally:
+        B.log.removeHandler(h)
+        B.ydl_probe = saved["probe"]
+        B.page_routes = saved["page"]
+        B.gallery_resolve = saved["gallery"]
+        B._probe_generic = saved["generic"]
+        B.ops_log = saved["ops"]
+    alt_lines = [ln for ln in lines if ln.startswith("page alt ")]
+    assert len(alt_lines) >= 2, "the other domains left no trace: %s" % lines
+    assert any("xhvid.com" in ln for ln in alt_lines), "xhvid.com was not tried: %s" % alt_lines
+    assert any(ln.startswith("page phone agent xhamster.com") for ln in lines), \
+        "the phone agent was not tried: %s" % lines
+    return "every domain and the phone agent leave a log line"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2829,6 +2886,7 @@ def main():
     check("sites: a site file can ask for a desktop page", t_site_can_ask_for_a_desktop_page)
     check("page: a shell goes to the log", t_page_shell_is_logged)
     check("page: a shell tries other domains and the phone page", t_page_shell_tries_other_domains_and_the_phone_page)
+    check("page: a shell names every domain it tried", t_page_shell_names_every_domain_it_tried)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)
