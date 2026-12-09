@@ -71,6 +71,7 @@ from net import (UA, URL_MAX_BYTES, URL_MAX_REDIRECTS, DL_MAX_BYTES, PRIVATE_NET
                 BAD_HOSTS, BLOCK_MSG, url_problem, open_url, HttpResponse, http_fetch,
                 http_json as _http_json)
 import pagelane  # noqa: E402
+import pageproxy  # noqa: E402
 from pagelane import (page_routes, _get_text, _media_candidates, _media_ok,  # noqa: E402
                       _find_media, _bbc_media, MEDIA_PATS, MEDIA_SKIP, IFRAME_RE,
                       PLAYER_HINT, MEDIA_ANY, MEDIA_SCORE, MEDIA_EXT, PAGE_BUDGET, BBC_API)
@@ -1603,6 +1604,36 @@ async def resolve_media(url, site, status=None, diag=None):
                         got = again
                 except Exception as e:  # noqa: BLE001
                     log.info("page phone agent failed %s :: %s", host, str(e)[:90])
+        if (not got["routes"] and time.time() < deadline - 1
+                and not url_problem(url)):        # never hand an inside address to a reader
+            # The site refuses this host outright: every fetch above got a stub, so the
+            # token stream never arrived. A reader service fetches the same page from its
+            # own IP. Only the page moves; the media it yields is fetched from the CDN by
+            # us, with no cookies and no referer. A reader body that does not give media
+            # is refused and the next reader is tried, then the honest failure below.
+            def _take(body):
+                return page_routes(url, min(deadline, time.time() + 2), hdrs, body)
+
+            t1 = time.time()
+            try:
+                pname, again = await asyncio.to_thread(
+                    pageproxy.read, url, _take,
+                    min(9.0, max(2.0, deadline - time.time())))
+            except Exception as e:  # noqa: BLE001
+                pname, again = "", None
+                log.info("reader read failed %s :: %s", host, str(e)[:120])
+            if again and again.get("routes"):
+                again["routes"] = [("proxy:" + r, m) for r, m in again["routes"]]
+                got = again
+                log.info("page through %s for %s -> %d bytes, %d route(s), %.1fs",
+                         pname, host, int(again.get("size") or 0), len(again["routes"]),
+                         time.time() - t1)
+                try:
+                    ops_log("page:proxy", True, time.time() - t1,
+                            "%s via %s" % (host, pname))
+                except Exception:  # noqa: BLE001
+                    pass
+
         if not got["routes"]:
             head = (got.get("title") or "").strip()[:60]
             say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"

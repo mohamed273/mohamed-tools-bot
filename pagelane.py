@@ -176,10 +176,16 @@ def _find_media(page, base, deadline, tries=3):
     return ""
 
 
-def page_routes(url, deadline=None, headers=None):
-    """Read the page once and collect every media URL we can justify, best guess first."""
+def page_routes(url, deadline=None, headers=None, page=""):
+    """Read the page once and collect every media URL we can justify, best guess first.
+
+    `page` is the html itself, for when something else already fetched it (a reader
+    service, when the site refuses this host). Nothing else changes: the same scan
+    runs on the same text.
+    """
     deadline = deadline or (time.time() + PAGE_BUDGET)
-    page = _get_text(url, timeout=20, headers=headers)
+    if not page:
+        page = _get_text(url, timeout=20, headers=headers)
     if not page:
         return {"title": "", "dur": 0, "routes": [], "size": 0, "head": ""}
     title = ""

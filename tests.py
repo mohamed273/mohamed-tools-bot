@@ -2210,6 +2210,121 @@ def _restore_lanes(saved):
     B.SITES.lanes_for = saved["lanes"]
 
 
+
+def t_a_blocked_page_is_read_through_the_reader():
+    """When the site hands back a stub, the page is read through a reader instead."""
+    MASTER = "https://cdn.example.test/v/abc/master.m3u8"
+    saved = {k: getattr(B, k) for k in ("ydl_probe", "page_routes", "gallery_resolve",
+                                        "_probe_generic", "_memo_read", "_memo_write")}
+    saved["read"] = B.pageproxy.read
+    seen = {"direct": 0, "reader": 0, "take": 0}
+
+    async def probe(target, *a, **k):
+        if target == MASTER:
+            return ({"title": "Clip", "duration": 300, "url": target}, "ok", "")
+        raise RuntimeError("nope")
+
+    def page(url, deadline=None, headers=None, page=""):
+        if page:                        # the html the reader handed us
+            seen["take"] += 1
+            return {"title": "Clip", "dur": 300, "routes": [("token", MASTER)],
+                    "size": len(page), "head": ""}
+        seen["direct"] += 1             # his host: a stub with no media in it
+        return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000,
+                "head": "<html>shell"}
+
+    def read(url, take, budget=9.0):
+        seen["reader"] += 1
+        got = take("<html>" + "x" * 40000 + ' "sources" window.initials ')
+        return ("jina", got) if got else ("", None)
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    try:
+        B.ydl_probe = probe
+        B.page_routes = page
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        B._memo_read = lambda: {}
+        B._memo_write = lambda *a, **k: None
+        B.pageproxy.read = read
+        link, how, tried, raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/some-clip-abc123", "", None), 60))
+        assert link, "a blocked page resolved to nothing even with a reader"
+        assert how == "proxy:token", "resolved by %r" % how
+        assert seen["direct"] >= 1, "the direct page was never tried first"
+        assert seen["reader"] == 1, "the reader ran %d times" % seen["reader"]
+        assert seen["take"] == 1, "the reader body was not parsed"
+    finally:
+        B.ydl_probe = saved["ydl_probe"]
+        B.page_routes = saved["page_routes"]
+        B.gallery_resolve = saved["gallery_resolve"]
+        B._probe_generic = saved["_probe_generic"]
+        B._memo_read = saved["_memo_read"]
+        B._memo_write = saved["_memo_write"]
+        B.pageproxy.read = saved["read"]
+
+
+def t_a_reader_that_gives_no_page_is_not_trusted():
+    """A reader that hands back a challenge or nothing leaves the honest failure."""
+    saved = {k: getattr(B, k) for k in ("ydl_probe", "page_routes", "gallery_resolve",
+                                        "_probe_generic", "_memo_read", "_memo_write")}
+    saved["read"] = B.pageproxy.read
+    seen = {"reader": 0}
+
+    async def probe(target, *a, **k):
+        raise RuntimeError("nope")
+
+    def page(url, deadline=None, headers=None, page=""):
+        return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000, "head": "<html>"}
+
+    def read(url, take, budget=9.0):
+        seen["reader"] += 1
+        return ("", None)
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    try:
+        B.ydl_probe = probe
+        B.page_routes = page
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        B._memo_read = lambda: {}
+        B._memo_write = lambda *a, **k: None
+        B.pageproxy.read = read
+        link, how, tried, raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/some-clip-abc123", "", None), 60))
+        assert link is None, "a reader that gave nothing still produced a link"
+        assert how == "", "how was %r" % how
+        assert seen["reader"] >= 1, "the reader was never tried"
+    finally:
+        B.ydl_probe = saved["ydl_probe"]
+        B.page_routes = saved["page_routes"]
+        B.gallery_resolve = saved["gallery_resolve"]
+        B._probe_generic = saved["_probe_generic"]
+        B._memo_read = saved["_memo_read"]
+        B._memo_write = saved["_memo_write"]
+        B.pageproxy.read = saved["read"]
+
+
+def t_reader_body_must_look_like_a_page():
+    """A reader's own error page or a stub is never taken as the page."""
+    import pageproxy as PP
+    assert not PP.looks_real(""), "empty accepted"
+    assert not PP.looks_real("<html>" + "x" * 40000), "a page with no media in it accepted"
+    assert not PP.looks_real("<html>Just a moment..." + "x" * 40000), "a challenge accepted"
+    assert PP.looks_real("<html>" + "x" * 40000 + "window.initials"), "a real page refused"
+    assert PP.looks_real("<html>" + "x" * 40000 + '".m3u8"'), "a page with a stream refused"
+
+
 def t_extractor_crash_falls_through():
     """A yt-dlp extractor crash is not the end: the page lane still gets the file."""
     srv, port = _crash_page_server()
@@ -3093,6 +3208,9 @@ def main():
     check("matrix: the winner is kept per host", t_matrix_winner_is_stored_per_host)
     check("playlist: a pasted master is read directly", t_pasted_playlist_is_read_directly)
     check("playlist: only a real m3u8 link counts", t_a_link_that_only_looks_like_a_playlist_falls_through)
+    check("reader: a blocked page is read through the reader", t_a_blocked_page_is_read_through_the_reader)
+    check("reader: a page that never arrives is not trusted", t_a_reader_that_gives_no_page_is_not_trusted)
+    check("reader: only a real page counts", t_reader_body_must_look_like_a_page)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)
