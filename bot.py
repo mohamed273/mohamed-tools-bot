@@ -414,12 +414,16 @@ async def edit_status(msg, text, markup=None):
 async def send_result(update, path, caption, as_voice=False, thumb=None):
     msg = update.effective_message
     size = os.path.getsize(path)
-    if size > MAX_OUT:
-        await msg.reply_text(
-            f"الملف الناتج {mb(size)} وده أكبر من حد تيليجرام (50 ميجا).\n"
-            "جرّب الضغط أو قسّم الملف لأجزاء أصغر."
-        )
-        return
+    if size > upbox.LINK_AT:
+        # he chose the link over splitting: the file goes up, the chat gets the link
+        got = await asyncio.to_thread(upbox.upload, path)
+        if got.get("ok"):
+            await msg.reply_text(upbox.link_message(path, got), parse_mode=None)
+            return
+        if size > MAX_OUT:
+            await msg.reply_text(upbox.too_big_message(path, got.get("reason") or ""))
+            return
+        # under the chat limit after all: the normal send below is still the best answer
     try:
         if as_voice:
             with open(path, "rb") as f:
@@ -6338,6 +6342,8 @@ import ydl
 ydl.WORK = WORK
 
 import engineauto  # noqa: E402  the daily engine update, with a rollback
+
+import upbox  # noqa: E402  a link instead of a failure when the file is too big
 
 import probe_matrix  # noqa: E402  the one-pass probe behind /matrix
 

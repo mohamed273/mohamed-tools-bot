@@ -3,11 +3,14 @@
 Every outbound fetch in the bot goes through http_fetch(). Moved out of bot.py
 without changes; bot.py imports the names back, so no call site moved.
 """
+import io
 import ipaddress
 import json
+import os
 import socket
 import urllib.error
 import urllib.parse
+import uuid
 import urllib.request
 
 UA = "Mozilla/5.0 (Linux; Android 13; SM-A536B) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
@@ -204,6 +207,108 @@ def http_fetch(target, timeout=20, headers=None, method=None, limit=URL_MAX_BYTE
             method = "POST"
     resp = open_url(url, timeout=timeout, headers=hdrs, method=method, data=body)
     return HttpResponse(resp, limit, url)
+
+
+class _Multipart:
+    """A multipart body streamed off disk: envelope, then the file, then the tail.
+
+    http.client reads this with read(n), so a 300 MB file never sits in memory, and
+    the length is known up front so the request carries a real Content-Length.
+    """
+
+    def __init__(self, path, head, tail):
+        self._path = path
+        self._head = io.BytesIO(head)
+        self._tail = io.BytesIO(tail)
+        self._fh = None
+        self._file_done = False
+        self._done = False
+
+    def read(self, n=-1):
+        if self._done:
+            return b""
+        chunk = self._head.read(n)
+        if chunk:
+            return chunk
+        if not self._file_done:
+            if self._fh is None:
+                self._fh = open(self._path, "rb")
+            chunk = self._fh.read(n)
+            if chunk:
+                return chunk
+            self._fh.close()
+            self._fh = None
+            self._file_done = True
+        chunk = self._tail.read(n)
+        if chunk:
+            return chunk
+        self._done = True
+        return b""
+
+    def close(self):
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._fh = None
+
+
+def _part_head(fields):
+    out = []
+    for k, v in (fields or {}).items():
+        out.append('Content-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (k, v))
+    return "".join(out)
+
+
+def upload_file(target, path, field="file", filename=None, fields=None, headers=None,
+                timeout=900, raw_body=False):
+    """Send a file out through the one exit: guarded, streamed, and capped by the caller.
+
+    Two shapes, because the hosts differ: a multipart form (gofile) and a raw body
+    (filebin). The address guard and the peer check are the same as every other
+    request, and redirects are still refused rather than followed with the file.
+    """
+    url = str(target)
+    why = url_problem(url)
+    if why:
+        raise ValueError(why)
+    size = os.path.getsize(path)
+    hdrs = {"User-Agent": UA, "Accept": "application/json"}
+    hdrs.update(headers or {})
+    if raw_body:
+        body = open(path, "rb")
+        hdrs.setdefault("Content-Length", str(size))
+        req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+        try:
+            resp = _OPENER.open(req, timeout=timeout)
+        finally:
+            pass
+    else:
+        boundary = "----bot%s" % uuid.uuid4().hex
+        head = ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n"
+                % (boundary, field, filename or os.path.basename(path)))
+        tail = "\r\n--%s--\r\n" % boundary
+        body = _Multipart(path, head.encode("utf-8"), tail.encode("utf-8"))
+        total = len(head.encode("utf-8")) + size + len(tail.encode("utf-8"))
+        hdrs["Content-Type"] = "multipart/form-data; boundary=%s" % boundary
+        hdrs["Content-Length"] = str(total)
+        req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+        resp = _OPENER.open(req, timeout=timeout)
+    try:
+        peer = _peer_problem(resp)
+        if peer:
+            raise ValueError(peer)
+        wrapped = HttpResponse(resp, 64 * 1024, url)
+        return wrapped.read()
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if hasattr(body, "close"):
+            body.close()
 
 
 def http_json(target, timeout=25, limit=8 * 1024 * 1024):

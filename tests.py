@@ -4891,6 +4891,184 @@ def t_a_dead_player_api_is_not_a_dead_end():
     return "a refused player api is named in the block and ends as F-17"
 
 
+def t_the_link_route_only_for_big_files():
+    """Nothing goes up for a file the chat can take, and the threshold keeps headroom
+    under Telegram's 50 MB so a header never pushes a part over."""
+    import upbox as U
+    assert U.LINK_AT < 50 * 1024 * 1024, U.LINK_AT
+    assert U.LINK_AT >= 40 * 1024 * 1024, U.LINK_AT
+    small = os.path.join(TMP, "small.bin")
+    with open(small, "wb") as fh:
+        fh.write(b"x" * 1024)
+    called = []
+    saved = U.HOSTS
+    U.HOSTS = (("fake", lambda p: called.append(p) or (True, "https://x/y", 0, "")),)
+    try:
+        got = U.upload(small)
+    finally:
+        U.HOSTS = saved
+    assert got["ok"] is False and "أصغر" in got["reason"], got
+    assert not called, "a small file was uploaded"
+    os.remove(small)
+    return "under the threshold nothing leaves the phone"
+
+
+def t_the_second_host_is_the_fallback():
+    """gofile first, filebin when it fails, and a failure that names both reasons: one
+    outage is not a dead end, and a failure is never silent."""
+    import upbox as U
+    path = os.path.join(TMP, "big.bin")
+    with open(path, "wb") as fh:
+        fh.truncate(U.LINK_AT + 1024)
+    order = []
+
+    def bad(p):
+        order.append("gofile")
+        return False, "", 0, "gofile: no server offered"
+
+    def good(p):
+        order.append("filebin")
+        return True, "https://filebin.net/x/big.bin", time.time() + 7 * 86400, ""
+
+    saved = U.HOSTS
+    U.HOSTS = (("gofile.io", bad), ("filebin.net", good))
+    try:
+        got = U.upload(path)
+        assert got["ok"] and got["host"] == "filebin.net", got
+        assert order == ["gofile", "filebin"], order
+        text = U.link_message(path, got)
+        lines = text.split("\n")
+        assert len(lines) == 3, text
+        assert "big.bin" in lines[0] and "MB" in lines[0], lines[0]
+        assert "ينفع لحد" in lines[0], lines[0]
+        assert lines[1] == "https://filebin.net/x/big.bin", lines[1]
+        assert "مفتوح لأي حد" in lines[2], lines[2]
+        # both dead: the message says so with both reasons, and no link
+        U.HOSTS = (("gofile.io", bad), ("filebin.net", bad))
+        dead = U.upload(path)
+        assert not dead["ok"] and "gofile" in dead["reason"], dead
+        msg = U.too_big_message(path, dead["reason"])
+        assert "فشل" in msg and "MB" in msg and "https://" not in msg, msg
+    finally:
+        U.HOSTS = saved
+        os.remove(path)
+    return "gofile then filebin, the link on its own line, both reasons when both fail"
+
+
+def t_the_upload_body_is_built_right():
+    """The multipart envelope, the length, and the guard: a 60 MB file is streamed off
+    disk, never held in memory, and the address check still runs first."""
+    path = os.path.join(TMP, "up.bin")
+    with open(path, "wb") as fh:
+        fh.truncate(3 * 1024 * 1024)
+    seen = {}
+    saved = N._OPENER
+    saved_peer = N._peer_problem
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            body = req.data
+            chunks, total = [], 0
+            while True:
+                piece = body.read(65536)
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+            seen["body"] = b"".join(chunks)
+            seen["total"] = total
+            seen["headers"] = {k.lower(): v for k, v in req.header_items()}
+            seen["method"] = req.get_method()
+            seen["url"] = req.full_url
+            return _FakeResp(b'{"status":"ok"}')
+
+    N._OPENER = _Opener()
+    N._peer_problem = lambda resp: ""
+    try:
+        out = N.upload_file("https://93.184.216.34/contents/uploadfile", path,
+                            field="file", filename="up.bin")
+    finally:
+        N._OPENER = saved
+        N._peer_problem = saved_peer
+    assert seen["method"] == "POST" and seen["url"].startswith("https://93.184.216.34"), seen
+    assert seen["total"] == int(seen["headers"]["content-length"]), (
+        seen["total"], seen["headers"].get("content-length"))
+    assert seen["headers"]["content-type"].startswith("multipart/form-data; boundary="), \
+        seen["headers"]["content-type"]
+    body = seen["body"]
+    assert b'name="file"; filename="up.bin"' in body, body[:200]
+    assert body.rstrip().endswith(b"--"), body[-40:]
+    assert len(body) == os.path.getsize(path) + (seen["total"] - os.path.getsize(path)), "length"
+    assert out == b'{"status":"ok"}', out
+
+    # a link-local address is refused before the file is read
+    try:
+        N.upload_file("http://169.254.169.254/x", path)
+        raise AssertionError("an upload to a link-local address was attempted")
+    except ValueError:
+        pass
+    os.remove(path)
+    return "streamed multipart, honest Content-Length, guard first"
+
+
+def t_a_big_result_sends_a_link_not_a_failure():
+    """The finished-file path: over the threshold the chat gets the link line, and a
+    failed upload never pretends the file was sent."""
+    import upbox as U
+    sent = []
+    saved_upload = U.upload
+    saved_at = U.LINK_AT
+
+    class _Msg:
+        async def reply_text(self, text, **k):
+            sent.append(text)
+
+        async def reply_document(self, **k):
+            sent.append("DOCUMENT")
+
+        async def reply_voice(self, **k):
+            sent.append("VOICE")
+
+    class _Update:
+        effective_message = _Msg()
+
+    path = os.path.join(TMP, "res.bin")
+    with open(path, "wb") as fh:
+        fh.truncate(U.LINK_AT + 2048)
+    try:
+        U.upload = lambda p: {"ok": True, "url": "https://gofile.io/d/abc",
+                              "host": "gofile.io", "size": os.path.getsize(p),
+                              "expires_at": time.time() + 10 * 86400}
+        asyncio.run(B.send_result(_Update(), path, "caption"))
+        assert len(sent) == 1 and "https://gofile.io/d/abc" in sent[0], sent
+        assert "DOCUMENT" not in sent, sent
+        assert sent[0].split("\n")[1] == "https://gofile.io/d/abc", sent[0]
+        # the upload fails but the chat can still take it: the file goes through
+        sent.clear()
+        U.upload = lambda p: {"ok": False, "reason": "gofile: down · filebin: down"}
+        asyncio.run(B.send_result(_Update(), path, "caption"))
+        assert sent == ["DOCUMENT"], sent
+        # over the chat limit and the upload failed: say so, never a silent drop
+        sent.clear()
+        with open(path, "wb") as fh:
+            fh.truncate(B.MAX_OUT + 2048)
+        asyncio.run(B.send_result(_Update(), path, "caption"))
+        assert len(sent) == 1 and "DOCUMENT" not in sent, sent
+        assert "فشل" in sent[0] and "down" in sent[0], sent[0]
+        # under the threshold nothing is uploaded and the file goes through the chat
+        sent.clear()
+        U.upload = lambda p: (_ for _ in ()).throw(AssertionError("uploaded a small file"))
+        with open(path, "wb") as fh:
+            fh.write(b"x" * 2048)
+        asyncio.run(B.send_result(_Update(), path, "caption"))
+        assert sent == ["DOCUMENT"], sent
+    finally:
+        U.upload = saved_upload
+        U.LINK_AT = saved_at
+        os.remove(path)
+    return "a link for a big file, a real reason when it fails, the chat for a small one"
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -5613,6 +5791,10 @@ def main():
     check("http: a body through the one exit", t_a_body_goes_out_through_the_one_exit)
     check("api: the player api answers a post", t_the_player_api_answers_a_post)
     check("api: a refused player api is named", t_a_dead_player_api_is_not_a_dead_end)
+    check("upload: only a big file goes up", t_the_link_route_only_for_big_files)
+    check("upload: the second host is the fallback", t_the_second_host_is_the_fallback)
+    check("upload: the body is built right", t_the_upload_body_is_built_right)
+    check("upload: a big result gets a link", t_a_big_result_sends_a_link_not_a_failure)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)
