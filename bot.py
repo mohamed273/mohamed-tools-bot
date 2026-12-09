@@ -970,7 +970,7 @@ async def download_direct(url, path, status, stop=None):
     return path
 
 
-def _offer_text(title, site, dur, size, ask="تنزّل إيه؟"):
+def _offer_text(title, site, dur, size, ask="تنزّل إيه؟", note=""):
     bits = [("🔗 " + title) if title else "🔗 اللينك جاهز"]
     if site:
         bits.append("من: " + site)
@@ -978,6 +978,8 @@ def _offer_text(title, site, dur, size, ask="تنزّل إيه؟"):
         bits.append("المدة: " + hms(dur))
     if size:
         bits.append("الحجم التقريبي: " + mb(size))
+    if note:
+        bits.append(note)
     bits.append("")
     bits.append(ask)
     return "\n".join(bits)
@@ -1168,6 +1170,50 @@ def _playlist_ok(url, timeout=10):
         log.info("playlist check failed %s :: %s", url[:80], str(e)[:120])
         return False
     return bool(text) and text.lstrip().startswith("#EXTM3U")
+
+
+def _playlist_expiry(url):
+    """The epoch a stream path carries, or 0 when it carries none."""
+    try:
+        path = urllib.parse.urlsplit(url).path
+    except Exception:  # noqa: BLE001
+        return 0
+    for part in re.split(r"[/,=]", path):
+        if part.isdigit() and len(part) == 10:
+            n = int(part)
+            if 1600000000 <= n <= 4102444800:      # 2020..2100, not a random number
+                return n
+    return 0
+
+
+def _left_ar(sec):
+    """A length of time in his words."""
+    mins = max(0, int(sec // 60))
+    h, m = divmod(mins, 60)
+    def word(n, one, two, few, many):
+        if n == 1:
+            return one
+        if n == 2:
+            return two
+        return _ar(n) + (" " + few if 3 <= n <= 10 else " " + many)
+
+    bits = []
+    if h:
+        bits.append(word(h, "ساعة", "ساعتين", "ساعات", "ساعة"))
+    if m or not h:
+        bits.append(word(m, "دقيقة", "دقيقتين", "دقايق", "دقيقة"))
+    return " و".join(bits)
+
+
+def _expiry_note(url):
+    """One line saying how long a stream link stays good, or '' when it carries no expiry."""
+    n = _playlist_expiry(url)
+    if not n:
+        return ""
+    left = n - time.time()
+    if left <= 60:
+        return "⚠️ وقت اللينك ده خلص، فمش هينفع. هات اللينك تاني وأنا أنزّله."
+    return "⏳ اللينك ده شغال كمان %s." % _left_ar(left)
 
 
 def _is_image(u):
@@ -1885,6 +1931,9 @@ async def handle_link(update, ctx, url):
              info.get("size") or 0, title)
 
     quals = _quality_menu(info)
+    note = _expiry_note(info.get("url") or "")     # a stream link says when it dies
+    if note:
+        info["note"] = note
     heights = [q for q in quals if q["k"].startswith("q") and q["k"] != "qw"]
     if len(heights) <= 1:
         # no real choice: skip the question and just download it
@@ -1895,7 +1944,8 @@ async def handle_link(update, ctx, url):
         await do_link_download(update, ctx, want, jid=jid)
         return
 
-    text = _offer_text(title, site, dur, info.get("size") or 0, ask="اختار الجودة:")
+    text = _offer_text(title, site, dur, info.get("size") or 0, ask="اختار الجودة:",
+                       note=note)
     kb = kb_quals(quals, jid)
     try:
         await status.edit_text(text, reply_markup=kb)
@@ -2288,7 +2338,9 @@ async def do_link_download(update, ctx, want, jid=None):
     os.makedirs(outdir, exist_ok=True)
     job_mark(update.effective_user.id, jid, link)
     stamp = int(time.time())
-    status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)",
+    note = (link or {}).get("note") or ""
+    status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)"
+                                  + (("\n" + note) if note else ""),
                                   reply_markup=kb_job(jid))
     job["status"] = status
     job["task"] = asyncio.current_task()

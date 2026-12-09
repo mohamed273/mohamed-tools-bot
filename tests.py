@@ -2325,6 +2325,23 @@ def t_reader_body_must_look_like_a_page():
     assert PP.looks_real("<html>" + "x" * 40000 + '".m3u8"'), "a page with a stream refused"
 
 
+
+def t_a_stream_link_says_how_long_it_lives():
+    """A link that carries an expiry epoch says how long he has, in his own words."""
+    import time as T
+    soon = int(T.time()) + 3 * 3600 + 19 * 60
+    url = "https://cdn.example.test/A==,%d/media=hls4/x.m3u8" % soon
+    note = B._expiry_note(url)
+    assert note, "a link with an expiry said nothing"
+    assert "ساع" in note and "⏳" in note, note
+    assert B._expiry_note("https://cdn.example.test/plain/x.m3u8") == "", \
+        "a link with no epoch in it still got a note"
+    dead = "https://cdn.example.test/A==,%d/x.m3u8" % (int(T.time()) - 3600)
+    assert "خلص" in B._expiry_note(dead), B._expiry_note(dead)
+    text = B._offer_text("Clip", "site", 300, 0, ask="اختار الجودة:", note=note)
+    assert note in text, text
+    assert text.index(note) < text.index("اختار الجودة:"), "the note came after the question"
+
 def t_extractor_crash_falls_through():
     """A yt-dlp extractor crash is not the end: the page lane still gets the file."""
     srv, port = _crash_page_server()
@@ -3211,6 +3228,7 @@ def main():
     check("reader: a blocked page is read through the reader", t_a_blocked_page_is_read_through_the_reader)
     check("reader: a page that never arrives is not trusted", t_a_reader_that_gives_no_page_is_not_trusted)
     check("reader: only a real page counts", t_reader_body_must_look_like_a_page)
+    check("playlist: a stream link says how long it lives", t_a_stream_link_says_how_long_it_lives)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)
