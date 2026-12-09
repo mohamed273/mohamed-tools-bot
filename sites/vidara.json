@@ -1,0 +1,26 @@
+{
+  "id": "vidara",
+  "name": "فيدارا",
+  "hosts": [
+    "vidara.to",
+    "www.vidara.to"
+  ],
+  "lanes": [
+    "page"
+  ],
+  "cookies": "no",
+  "id_pattern": "([A-Za-z0-9]+)$",
+  "post": [
+    {
+      "path": "/api/stream",
+      "body": {
+        "filecode": "{id}",
+        "device": "android",
+        "codecs": ["h264"]
+      },
+      "pick": "streaming_url"
+    }
+  ],
+  "note": "الفيديو جوه مشغل الموقع نفسه: بنطلب نفس الطلب اللي المشغل بيعمله ونجيب اللينك منه",
+  "verified": "2026-12-09"
+}

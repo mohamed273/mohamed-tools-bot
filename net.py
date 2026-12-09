@@ -109,11 +109,12 @@ def open_url(url, timeout=20, headers=None, method=None, data=None):
     hdrs = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8", "Accept-Encoding": "identity"}
     hdrs.update(headers or {})
     hops = 0
+    body, verb = data, method
     while True:
         why = url_problem(url)
         if why:
             raise ValueError(why)
-        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        req = urllib.request.Request(url, data=body, headers=hdrs, method=verb)
         try:
             resp = _OPENER.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -121,6 +122,11 @@ def open_url(url, timeout=20, headers=None, method=None, data=None):
             if e.code in (301, 302, 303, 307, 308) and loc and hops < URL_MAX_REDIRECTS:
                 hops += 1
                 url = urllib.parse.urljoin(url, loc)
+                if body is not None and e.code in (301, 302, 303):
+                    # a body belongs to the address we chose: 303 means "ask elsewhere
+                    # with a GET", and re-posting it to a redirect target would hand our
+                    # request to whatever host that redirect names
+                    body, verb = None, "GET"
                 continue
             raise
         why = _peer_problem(resp)
@@ -160,7 +166,11 @@ class HttpResponse:
         return False
 
 
-def http_fetch(target, timeout=20, headers=None, method=None, limit=URL_MAX_BYTES):
+MAX_POST_BYTES = 8192        # a body we send is our own small json, never a payload
+
+
+def http_fetch(target, timeout=20, headers=None, method=None, limit=URL_MAX_BYTES,
+               data=None):
     """The one way out of the bot. Every outbound fetch goes through here.
 
     Owns the URL guard (scheme, private and link-local addresses, every redirect
@@ -168,18 +178,31 @@ def http_fetch(target, timeout=20, headers=None, method=None, limit=URL_MAX_BYTE
     errors: a blocked address raises ValueError with the Arabic reason, so the
     caller can tell him what happened instead of guessing. A Request object is
     accepted, so a call site keeps whatever headers it already builds.
+
+    A body is allowed for the few sites whose player asks its own api with a POST.
+    It is capped hard: the bodies we send are our own small json, never a payload,
+    and a body that big is refused before a socket is opened.
     """
-    data = None
+    body = data
     if isinstance(target, urllib.request.Request):
         url = target.full_url
         hdrs = dict(target.header_items())
-        data = target.data                      # a POST keeps its body
+        if target.data is not None:
+            body = target.data                  # a POST keeps its body
         method = target.get_method() or method
     else:
         url = str(target)
         hdrs = {}
     hdrs.update(headers or {})
-    resp = open_url(url, timeout=timeout, headers=hdrs, method=method, data=data)
+    if body is not None:
+        if not isinstance(body, (bytes, bytearray)):
+            body = str(body).encode("utf-8")
+        body = bytes(body)
+        if len(body) > MAX_POST_BYTES:
+            raise ValueError("جسم الطلب أكبر من الحد المسموح، فمش هبعته.")
+        if not method:
+            method = "POST"
+    resp = open_url(url, timeout=timeout, headers=hdrs, method=method, data=body)
     return HttpResponse(resp, limit, url)
 
 

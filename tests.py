@@ -4653,6 +4653,244 @@ def t_an_expired_session_is_its_own_line():
     return "a stale session says so, and only when a session is saved"
 
 
+class _Peer:
+    def __init__(self, ip="93.184.216.34"):
+        self.ip = ip
+
+    def getpeername(self):
+        return (self.ip, 443)
+
+
+class _Raw:
+    def __init__(self, ip):
+        self._sock = _Peer(ip)
+
+
+class _Fp:
+    def __init__(self, ip):
+        self.raw = _Raw(ip)
+
+
+class _FakeResp:
+    """A response shaped like the one open_url hands back, socket and all."""
+
+    def __init__(self, body=b'{"ok":1}', ip="93.184.216.34", status=200):
+        self.fp = _Fp(ip)
+        self.status = status
+        self.headers = {"Content-Type": "application/json"}
+        self._body = body
+        self.closed = False
+
+    def read(self, n=None):
+        return self._body
+
+    def close(self):
+        self.closed = True
+
+
+def t_a_body_goes_out_through_the_one_exit():
+    """A site whose player asks its api with a POST needs a body on the single way out.
+    The body is capped, and every existing check still runs around it."""
+    import urllib.error
+
+    seen = []
+    saved = N._OPENER
+    saved_peer = N._peer_problem
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            seen.append({"method": req.get_method(), "data": req.data,
+                         "headers": dict(req.header_items()), "url": req.full_url})
+            return _FakeResp()
+
+    N._OPENER = _Opener()
+    N._peer_problem = lambda resp: ""
+    try:
+        with N.http_fetch("https://93.184.216.34/api/stream", data=b'{"filecode":"x"}',
+                          headers={"Content-Type": "application/json"}) as resp:
+            assert resp.read()
+        assert seen[-1]["method"] == "POST", seen[-1]["method"]
+        assert seen[-1]["data"] == b'{"filecode":"x"}', seen[-1]["data"]
+        assert seen[-1]["headers"].get("Content-type") == "application/json" or \
+            seen[-1]["headers"].get("Content-Type") == "application/json", seen[-1]["headers"]
+        seen.clear()
+        with N.http_fetch("https://93.184.216.34/api/stream", data='{"a":1}') as resp:
+            resp.read()
+        assert seen[-1]["method"] == "POST" and seen[-1]["data"] == b'{"a":1}', seen[-1]
+        seen.clear()
+        with N.http_fetch("https://93.184.216.34/e/x") as resp:
+            resp.read()
+        assert seen[-1]["method"] == "GET" and not seen[-1]["data"], seen[-1]
+
+        seen.clear()
+        try:
+            N.http_fetch("https://93.184.216.34/api/stream", data=b"x" * (N.MAX_POST_BYTES + 1))
+            raise AssertionError("an oversized body was sent")
+        except ValueError as e:
+            assert "الحد" in str(e), e
+        assert not seen, "an oversized body reached the opener"
+
+        try:
+            N.http_fetch("http://169.254.169.254/latest/meta-data/", data=b'{"a":1}')
+            raise AssertionError("a body to a link-local address was sent")
+        except ValueError:
+            pass
+        assert not seen, seen
+    finally:
+        N._OPENER = saved
+        N._peer_problem = saved_peer
+
+    hops = []
+    hdrs = {"Location": "https://93.184.216.35/elsewhere"}
+
+    class _Redirecting:
+        def __init__(self, code):
+            self.code = code
+            self.n = 0
+
+        def open(self, req, timeout=None):
+            self.n += 1
+            hops.append({"method": req.get_method(), "data": req.data, "url": req.full_url})
+            if self.n == 1:
+                raise urllib.error.HTTPError(req.full_url, self.code, "go", hdrs, None)
+            return _FakeResp()
+
+    N._peer_problem = lambda resp: ""
+    try:
+        for code, want_method, want_data in ((303, "GET", None), (307, "POST", b'{"a":1}')):
+            hops.clear()
+            N._OPENER = _Redirecting(code)
+            with N.http_fetch("https://93.184.216.34/api/stream", data=b'{"a":1}') as resp:
+                resp.read()
+            assert hops[-1]["method"] == want_method, (code, hops[-1])
+            assert hops[-1]["data"] == want_data, (code, hops[-1]["data"])
+            assert hops[-1]["url"] == "https://93.184.216.35/elsewhere", hops[-1]["url"]
+    finally:
+        N._OPENER = saved
+        N._peer_problem = saved_peer
+    return "body sent, capped, guarded, and dropped on a 303 but kept on a 307"
+
+
+def t_the_player_api_answers_a_post():
+    """vidara keeps its stream behind a POST the page's own player makes. The site file
+    says which path, which body and which field, so the probe is not a guess."""
+    assert B.SITES.find("https://vidara.to/v/ZD8Q6C28OpPsY"), "the site file does not match"
+    row = B.SITES.find("https://vidara.to/v/ZD8Q6C28OpPsY")
+    assert row["id"] == "vidara", row
+    assert B.SITES.lanes_for("https://vidara.to/v/ZD8Q6C28OpPsY") == ["page"], row
+    import apiprobe as A
+    assert A.video_id("https://vidara.to/v/ZD8Q6C28OpPsY") == "ZD8Q6C28OpPsY"
+    posts = A.post_candidates("https://vidara.to/v/ZD8Q6C28OpPsY")
+    assert len(posts) == 1, posts
+    path, target, body, pick = posts[0]
+    assert path == "/api/stream" and target == "https://vidara.to/api/stream", posts[0]
+    assert body["filecode"] == "ZD8Q6C28OpPsY", body
+    assert body["device"] == "android" and isinstance(body["codecs"], list), body
+    assert pick == "streaming_url", pick
+    assert A.post_candidates("https://vidara.to/") == []
+    assert A.post_candidates("https://www.youtube.com/watch?v=abc") == []
+
+    seen = {}
+    saved = A.net.http_fetch
+
+    class _Resp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def read(self, n=None):
+            return ('{"streaming_url":"https://cdn.example/master.m3u8?token=abc",'
+                    '"title":"x","subtitles":null}').encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_fetch(target, timeout=20, headers=None, method=None, limit=0, data=None):
+        seen["target"] = target
+        seen["headers"] = headers or {}
+        seen["data"] = data
+        return _Resp()
+
+    A.net.http_fetch = fake_fetch
+    try:
+        rows = A.run("https://vidara.to/v/ZD8Q6C28OpPsY", 2.5, 5.0)
+    finally:
+        A.net.http_fetch = saved
+    assert rows, "the post probe did not run"
+    facts = rows[0][1]
+    assert facts["post"] is True, facts
+    assert facts["media"] == "https://cdn.example/master.m3u8?token=abc", facts["media"]
+    assert facts["status"] == 200 and facts["kind"] == "json", facts
+    assert b"ZD8Q6C28OpPsY" in (seen.get("data") or b""), seen.get("data")
+    assert "vidara.to" in (seen.get("headers") or {}).get("Referer", ""), seen.get("headers")
+    return "the post body carries the id and the answer's streaming_url is the media"
+
+
+def t_a_dead_player_api_is_not_a_dead_end():
+    """When the site's own api refuses, the probe says so in the block, the cascade ends
+    with the honest line, and nothing hands a bad url to the download."""
+    saved = {"probe": B.ydl_probe, "page": B.page_routes, "gallery": B.gallery_resolve,
+             "generic": B._probe_generic, "api": B.apiprobe.run, "read": B.pageproxy.read,
+             "memo": B._memo_read, "memo_w": B._memo_write, "deep": dict(B.DEEP_DIAG)}
+
+    async def probe(target, *a, **k):
+        return None
+
+    def page(url, deadline=None, headers=None, page=""):
+        return {"title": "vidara", "dur": 0, "routes": [], "size": 46000, "head": "<html>",
+                "initials": False, "sources": 0, "script": 20, "gate": "",
+                "player": "jwplayer", "page": "<html>jwplayer</html>"}
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    def api(url, timeout=2.5, budget=4.0):
+        return [("/api/stream", {"path": "/api/stream", "tpl": "/api/stream", "post": True,
+                                 "status": 403, "bytes": 12, "kind": "json", "hint": False,
+                                 "media": "", "error": "", "ms": 30})]
+
+    B.ydl_probe = probe
+    B.page_routes = page
+    B.gallery_resolve = gallery
+    B._probe_generic = generic
+    B.apiprobe.run = api
+    B.pageproxy.read = lambda *a, **k: ("", None)
+    B._memo_read = lambda: {}
+    B._memo_write = lambda *a, **k: None
+    B.DEEP_DIAG["on"] = True          # the api probe lives behind this switch
+    try:
+        diag = {}
+        link, how, _tried, raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://vidara.to/v/ZD8Q6C28OpPsY", "vidara", None, diag), 90))
+        assert link is None and how == "", (link, how)
+        assert any(k.startswith("api:") for k in diag), diag
+        api_line = [v for k, v in diag.items() if k.startswith("api:")][0]
+        assert "٤٠٣" in api_line or "403" in api_line, api_line
+        code = F.classify(raw if isinstance(raw, str) else "", "error", diag)
+        assert code == "F-17", (code, diag)
+        line = "❌ %s · %s" % (code, F.sentence(code))
+        assert "\n" not in line, line
+        block = F.detail_block(code, "", "vidara.to", "b", "yt-dlp", lanes=diag)
+        assert "api:/api/stream" in block, block
+    finally:
+        B.ydl_probe = saved["probe"]
+        B.page_routes = saved["page"]
+        B.gallery_resolve = saved["gallery"]
+        B._probe_generic = saved["generic"]
+        B.apiprobe.run = saved["api"]
+        B.pageproxy.read = saved["read"]
+        B._memo_read = saved["memo"]
+        B._memo_write = saved["memo_w"]
+        B.DEEP_DIAG.clear()
+        B.DEEP_DIAG.update(saved["deep"])
+    return "a refused player api is named in the block and ends as F-17"
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -5372,6 +5610,9 @@ def main():
     check("cookies: gallery-dl reads the session file", t_gallery_reads_the_same_cookies_file)
     check("cookies: the steps work on Android", t_the_cookie_steps_work_on_android)
     check("cookies: a stale session says so", t_an_expired_session_is_its_own_line)
+    check("http: a body through the one exit", t_a_body_goes_out_through_the_one_exit)
+    check("api: the player api answers a post", t_the_player_api_answers_a_post)
+    check("api: a refused player api is named", t_a_dead_player_api_is_not_a_dead_end)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)

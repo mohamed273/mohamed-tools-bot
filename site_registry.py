@@ -57,6 +57,18 @@ def validate(entry):
                             % (", ".join(map(str, bad)), ", ".join(LANES)))
     if entry.get("cookies") is not None and entry.get("cookies") not in COOKIES:
         errs.append("cookies must be one of %s" % ", ".join(COOKIES))
+    posts = entry.get("post")
+    if posts is not None:
+        if not isinstance(posts, list) or not posts:
+            errs.append("post must be a non-empty list")
+        else:
+            for i, item in enumerate(posts):
+                if not isinstance(item, dict):
+                    errs.append("post[%d] must be an object" % i)
+                elif not str(item.get("path") or "").startswith("/"):
+                    errs.append("post[%d] needs a path that starts with /" % i)
+                elif not isinstance(item.get("body") or {}, dict):
+                    errs.append("post[%d].body must be an object" % i)
     args = entry.get("ydl_args")
     if args is not None and not (isinstance(args, list) and all(isinstance(a, str) for a in args)):
         errs.append("ydl_args must be a list of strings")
