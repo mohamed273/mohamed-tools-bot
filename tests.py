@@ -2478,6 +2478,36 @@ def t_the_reader_asks_for_a_fresh_render_after_an_empty_body():
     finally:
         PP._fetch, PP.PROXIES = saved
 
+
+def t_the_reader_tries_the_phone_page_last():
+    """Desktop, then a fresh render, then the phone version: each labelled."""
+    import pageproxy as PP
+    saved = (PP._fetch, PP.PROXIES)
+    real = "<html>" + "x" * 40000 + ' "sources" window.initials '
+
+    def fake(tpl, hdr, page, timeout):
+        mobile = "//m." in page
+        body = real if mobile else "<html>" + "x" * 40000 + "xhcdn"
+        return {"ok": True, "status": 200, "bytes": len(body), "error": "",
+                "body": body, "initials": "window.initials" in body,
+                "sources": body.count('"sources"'), "script": 1, "ms": 40,
+                "head": " ".join(body[:400].split())[:200]}
+
+    def take(body):
+        return ({"routes": [("token", "https://cdn.example.test/m.m3u8")]}
+                if '"sources"' in body else None)
+
+    report = []
+    try:
+        PP._fetch = fake
+        name, got = PP.read("https://xhamster.com/videos/x-abc", take, 12.0, report)
+        assert name == "jina-mobile", name
+        assert got and got["routes"], got
+        assert [r["proxy"] for r in report] == ["jina", "jina-fresh", "jina-mobile"], report
+        assert all(r.get("head") for r in report), "a body head was not kept for the log"
+    finally:
+        PP._fetch, PP.PROXIES = saved
+
 def t_extractor_crash_falls_through():
     """A yt-dlp extractor crash is not the end: the page lane still gets the file."""
     srv, port = _crash_page_server()
@@ -3369,6 +3399,7 @@ def main():
     check("reader: one readable line per attempt", t_reader_attempt_is_one_readable_line)
     check("reader: the deploy probe answers the question", t_the_deploy_probe_answers_the_reader_question)
     check("reader: a fresh render follows an empty body", t_the_reader_asks_for_a_fresh_render_after_an_empty_body)
+    check("reader: the phone page is the third try", t_the_reader_tries_the_phone_page_last)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)

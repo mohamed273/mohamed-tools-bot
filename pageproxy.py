@@ -33,13 +33,26 @@ log = logging.getLogger("pageproxy")
 UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
 
-# name, url template ({url} = the page, unencoded), extra headers
-# The second entry asks the same reader for a fresh render: its cache sometimes holds
-# an older body of the page, and a fresh one is what carries the player config today.
+def _mobile_url(url):
+    """The phone version of the same page: a smaller document, often rendered whole."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:  # noqa: BLE001
+        return ""
+    host = (parts.hostname or "").lower()
+    if not host or host.startswith("m."):
+        return ""
+    return urllib.parse.urlunsplit((parts.scheme, "m." + host, parts.path, parts.query, ""))
+
+
+# name, url template ({url} = the page, unencoded), extra headers, url transform.
+# The second asks the same reader for a fresh render: its cache can hold an older body
+# of the page. The third asks for the phone version, which some sites serve whole.
 PROXIES = (
-    ("jina", "https://r.jina.ai/{url}", {"x-respond-with": "html"}),
+    ("jina", "https://r.jina.ai/{url}", {"x-respond-with": "html"}, None),
     ("jina-fresh", "https://r.jina.ai/{url}",
-     {"x-respond-with": "html", "x-no-cache": "true"}),
+     {"x-respond-with": "html", "x-no-cache": "true"}, None),
+    ("jina-mobile", "https://r.jina.ai/{url}", {"x-respond-with": "html"}, _mobile_url),
 )
 
 MIN_BYTES = 20000
@@ -67,7 +80,7 @@ def _fetch(tpl, hdr, url, timeout):
                                                  "Accept": "*/*", **hdr})
     t0 = time.time()
     got = {"ok": False, "status": 0, "bytes": 0, "error": "", "body": "",
-           "initials": False, "sources": 0, "script": 0}
+           "initials": False, "sources": 0, "script": 0, "head": ""}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(MAX_BYTES).decode("utf-8", "replace")
@@ -82,6 +95,7 @@ def _fetch(tpl, hdr, url, timeout):
     got["initials"] = "window.initials" in body
     got["sources"] = body.count('"sources"')
     got["script"] = body.count("<script")
+    got["head"] = " ".join(body[:400].split())[:200]
     got["ms"] = int((time.time() - t0) * 1000)
     return got
 
@@ -96,11 +110,14 @@ def read(url, take, budget=9.0, report=None):
     """
     report = report if report is not None else []
     stop = time.time() + max(1.5, float(budget))
-    for name, tpl, hdr in PROXIES:
+    for name, tpl, hdr, url_fn in PROXIES:
         left = stop - time.time()
         if left < 1.5:
             break
-        got = _fetch(tpl, hdr, url, min(20.0, left))
+        page = url_fn(url) if url_fn else url
+        if not page:
+            continue                    # this shape does not apply to this link
+        got = _fetch(tpl, hdr, page, min(20.0, left))
         body = got.pop("body", "")
         attempt = {"proxy": name, "routes": 0, "validated": False}
         attempt.update(got)

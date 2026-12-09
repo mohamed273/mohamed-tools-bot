@@ -1668,6 +1668,12 @@ async def resolve_media(url, site, status=None, diag=None):
                     log.info("reader read failed %s :: %s", host, str(e)[:120])
                 for a in report:            # every attempt, win or lose, in the block
                     say("reader:" + str(a.get("proxy")), _reader_line(a))
+                if report and not (again and again.get("routes")):
+                    try:                    # what the body actually started with: log only
+                        ops_log("reader:none", False, time.time() - t1,
+                                "%s :: %s" % (host, str(report[-1].get("head") or "")[:200]))
+                    except Exception:  # noqa: BLE001
+                        pass
                 if again and again.get("routes"):
                     again["routes"] = [("proxy:" + r, m) for r, m in again["routes"]]
                     got = again
@@ -8312,14 +8318,16 @@ async def reader_selfcheck():
     log.warning("reader probe :: %s", line)
     try:
         ops_log("reader:probe", bool(routes), time.time() - t0, line[:200])
+        if not routes:
+            ops_log("reader:none", False, time.time() - t0,
+                    "%s :: %s" % (_host_of(url), str(a.get("head") or "")[:200]))
     except Exception:  # noqa: BLE001
         pass
     return line
 
 
-async def _reader_probe_later():
-    """Let the bot settle after a deploy, then answer the reader question once."""
-    await asyncio.sleep(60)
+async def _reader_probe_now():
+    """Answer the reader question on every boot, at once: a test can come in seconds."""
     try:
         await reader_selfcheck()
     except Exception as e:  # noqa: BLE001
@@ -8362,7 +8370,7 @@ async def post_init(app: Application):
     except Exception as e:  # noqa: BLE001
         log.warning("resource loop start failed: %s", e)
     try:
-        app.bot_data["reader_task"] = asyncio.create_task(_reader_probe_later())
+        app.bot_data["reader_task"] = asyncio.create_task(_reader_probe_now())
     except Exception as e:  # noqa: BLE001
         log.warning("reader probe start failed: %s", e)
     try:
