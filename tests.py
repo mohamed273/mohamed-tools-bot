@@ -1779,12 +1779,16 @@ def t_polling_restarts_instead_of_leaving_him_deaf():
     """A crash out of run_polling restarts polling at 5 s then 15 s; a clean stop is respected."""
     calls, sleeps = [], []
 
+    import inspect
+    real = inspect.signature(B.Application.run_polling)
+
     class App:
         def __init__(self, n):
             self.n = n
 
         def run_polling(self, **k):
-            calls.append(k.get("error_callback") is not None)
+            real.bind(self, **k)          # a keyword the real method rejects fails here
+            calls.append(True)
             if self.n < 2:
                 raise RuntimeError("polling died %d" % self.n)
             return None
@@ -1799,8 +1803,68 @@ def t_polling_restarts_instead_of_leaving_him_deaf():
         B.build_app, B.time.sleep = saved
     assert len(calls) == 3, calls
     assert sleeps == [5, 15], sleeps
-    assert all(calls), "run_polling was started without our error callback"
-    return "restarted at 5 s then 15 s, and stopped on a clean return"
+    return "restarted at 5 s then 15 s, stopped on a clean return, call signature bound"
+
+
+def t_run_polling_starts_and_survives_a_conflict():
+    """The real Application.run_polling, started and stopped, with Conflict on the wire.
+
+    A wrong keyword here put the phone in a crash loop, so this calls the same method
+    main() calls, with the same arguments, and lets PTB's real polling loop run: the
+    Conflict has to reach our error handler, the Arabic line has to go out once, and the
+    application has to shut down cleanly.
+    """
+    from telegram.error import Conflict
+    app = B.build_app("123456:TESTTOKEN")
+    bot_cls = type(app.bot)
+    saved = (bot_cls.get_updates, bot_cls.delete_webhook, bot_cls.set_my_commands,
+             bot_cls.send_message, bot_cls.get_me)
+    seen = {"conflicts": 0, "notices": 0}
+
+    async def fake_get_me(self, *a, **k):
+        from telegram import User
+        self._bot_user = User(id=123456, first_name="test", is_bot=True, username="testbot")
+        return self._bot_user
+
+    async def fake_get_updates(self, *a, **k):
+        await asyncio.sleep(0.05)
+        seen["conflicts"] += 1
+        raise Conflict("terminated by other getUpdates request")
+
+    async def fake_ok(self, *a, **k):
+        return True
+
+    async def fake_send(self, chat, text, **k):
+        seen["notices"] += 1
+        return None
+
+    async def short_life(application):
+        # the real loop stops the way PTB documents: from inside the running loop
+        asyncio.get_running_loop().call_later(3.6, application.stop_running)
+
+    app.post_init = short_life
+    bot_cls.get_updates = fake_get_updates
+    bot_cls.delete_webhook = fake_ok
+    bot_cls.set_my_commands = fake_ok
+    bot_cls.send_message = fake_send
+    bot_cls.get_me = fake_get_me
+    saved_owner = B._owner_uid
+    B._owner_uid = lambda: 770001
+    B._NET.update({"conflicts": 0, "fails": 0, "noticed_at": 0.0})
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        app.run_polling(allowed_updates=B.Update.ALL_TYPES, drop_pending_updates=False,
+                        stop_signals=None)
+    finally:
+        (bot_cls.get_updates, bot_cls.delete_webhook, bot_cls.set_my_commands,
+         bot_cls.send_message, bot_cls.get_me) = saved
+        B._owner_uid = saved_owner
+        asyncio.set_event_loop(None)
+    assert seen["conflicts"] >= 3, seen
+    assert seen["notices"] == 1, seen
+    assert B._NET["conflicts"] >= 3, B._NET
+    return "%d Conflicts survived in a real run_polling, one line sent, clean shutdown" % seen["conflicts"]
 
 
 def t_the_app_has_an_error_handler():
@@ -4497,6 +4561,7 @@ def main():
     check("polling: a Conflict keeps the bot alive", t_a_conflict_keeps_the_bot_alive)
     check("polling: restarts instead of leaving him deaf", t_polling_restarts_instead_of_leaving_him_deaf)
     check("polling: an error handler is registered", t_the_app_has_an_error_handler)
+    check("polling: a real run_polling survives a Conflict", t_run_polling_starts_and_survives_a_conflict)
     check("link: each failure has its own code", t_failure_codes)
     check("link: the details block keeps no secret", t_failure_redaction)
     check("download: probe and plan", t_dlseg_decisions)

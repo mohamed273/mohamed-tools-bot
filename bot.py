@@ -8962,7 +8962,7 @@ async def _conflict_notice(app):
 
 
 def _poll_error(exc, app=None):
-    """Every getUpdates failure lands here. It must never raise: raising stops the loop.
+    """Every getUpdates failure lands here, via on_error. It must never raise.
 
     python-telegram-bot retries on its own and backs off (1 s, then 1.5x up to 30 s), so
     a brief overlap with another poller heals itself with no action from him. What it
@@ -8999,13 +8999,19 @@ async def _net_ok(update, ctx):
 
 
 async def on_error(update, ctx):
-    """A handler blew up. Name it in the log instead of PTB's "no handlers" line."""
+    """The one place PTB 21.6 reports both handler errors and getUpdates errors.
+
+    run_polling() builds its own error_callback that forwards to the registered error
+    handlers with update=None, so this handler is where a Conflict is seen. It must
+    never raise: an exception here is another error, and the loop still has to live.
+    """
     err = getattr(ctx, "error", None)
     if err is None:
         return
     name = type(err).__name__
-    if _is_conflict(err):
-        log.warning("handler hit a Conflict (%s); polling carries on", str(err)[:160])
+    if _is_conflict(err) or update is None:
+        # polling itself failed, not a handler: count it, and tell him if it lasts
+        _poll_error(err, getattr(ctx, "application", None))
         return
     log.error("handler failed (%s): %s", name, str(err)[:300], exc_info=err)
 
@@ -9115,8 +9121,9 @@ def _poll_until_stopped():
         app = build_app()
         started = time.time()
         try:
-            app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False,
-                            error_callback=lambda exc, a=app: _poll_error(exc, a))
+            # run_polling takes no error_callback in 21.6; it forwards polling errors to
+            # the registered error handlers itself, which is where on_error picks them up.
+            app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
         except KeyboardInterrupt:
             log.info("stopped by hand, not restarting")
             return
