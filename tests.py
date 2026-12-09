@@ -4349,6 +4349,213 @@ def t_link_failed_sends_one_line_and_keeps_the_detail():
     return "one line in the chat, the block kept for the button"
 
 
+def t_engine_version_comes_from_the_index():
+    """The newest installable version is read from the PyPI JSON, and a release this
+    Python cannot install is never proposed. No `pip index versions` anywhere."""
+    import engineauto as EA
+    src = open(os.path.join(HERE, "engineauto.py"), encoding="utf-8").read()
+    assert '"index"' not in src, "the phone's pip cannot run that"
+
+    def payload(ver, req=">=3.10", wheel=True):
+        files = [{"packagetype": "bdist_wheel", "requires_python": req, "filename": "x.whl"}]
+        if not wheel:
+            files = [{"packagetype": "sdist", "requires_python": req, "filename": "x.tar.gz"}]
+        return {"info": {"version": ver}, "releases": {ver: files}}
+
+    assert EA.newest_from_pypi(payload("2026.12.20"), (3, 11, 18))[0] == "2026.12.20"
+    ver, why = EA.newest_from_pypi(payload("2027.01.05", ">=3.15"), (3, 11, 18))
+    assert ver == "" and "3.15" in why, (ver, why)
+    assert EA.newest_from_pypi(payload("2027.01.05", wheel=False))[0] == ""
+    assert EA.newest_from_pypi({})[0] == ""
+    assert EA.newest_from_pypi(None)[0] == ""
+    assert EA.py_allows("", (3, 11, 18)) and EA.py_allows(">=3.10", (3, 11, 18))
+    assert not EA.py_allows(">=3.12", (3, 11, 18))
+    assert EA.py_allows(">=3.10,<3.12", (3, 11, 18))
+    assert not EA.py_allows(">=3.10,<3.11", (3, 11, 18))
+    assert EA.py_allows(">=3.9", (3, 11, 18)) and not EA.py_allows("==3.12", (3, 11, 18))
+    return "index read, incompatible release skipped, pip index never used"
+
+
+def t_engine_update_is_daily_and_waits_for_a_quiet_moment():
+    """A day between attempts, never during a download, never for the same version,
+    and never on top of an update that a restart interrupted."""
+    import engineauto as EA
+    now = 1_800_000_000.0
+    st = {"engine": "2026.12.06"}
+    assert EA.should_try(st, now, "2026.12.20", True)[0]
+    assert not EA.should_try(st, now, "2026.12.06", True)[0]
+    assert not EA.should_try(st, now, "2026.12.20", False)[0], "a running job must stop it"
+    assert not EA.should_try(st, now, "", True)[0], "no answer from the index is a no-op"
+    busy = dict(st, last_try=now - 3600)
+    assert not EA.should_try(busy, now, "2026.12.20", True)[0], "once a day, not once an hour"
+    old = dict(st, last_try=now - 25 * 3600)
+    assert EA.should_try(old, now, "2026.12.20", True)[0]
+    pending = dict(st, installing={"to": "2026.12.20", "from": "2026.12.06"})
+    assert not EA.should_try(pending, now, "2026.12.20", True)[0]
+    return "daily, quiet, newer only, interrupted update left to the repair"
+
+
+def t_engine_a_regression_rolls_back_and_a_green_one_stays():
+    """The new engine must hold the sample set: one lost site sends the old one back,
+    and a clean run keeps it. Either way the state file says what really happened."""
+    import engineauto as EA
+    path = os.path.join(TMP, "engine_auto_test.json")
+    lock = asyncio.Lock()
+    calls = []
+    notes = []
+
+    def install(ver, run=None):
+        calls.append(ver)
+        return True, "installed %s" % ver
+
+    def version():
+        return calls[-1] if calls else "2026.12.06"
+
+    async def samples_bad():
+        return [{"site": "youtube", "ok": True, "needs_cookies": False},
+                {"site": "instagram", "ok": False, "needs_cookies": False}]
+
+    async def samples_good():
+        return [{"site": "youtube", "ok": True, "needs_cookies": False},
+                {"site": "instagram", "ok": True, "needs_cookies": False}]
+
+    async def tell(text):
+        notes.append(text)
+
+    state = {"engine": "2026.12.06", "baseline": {"youtube": True, "instagram": True}}
+    EA.save_state(state, path)
+    res = asyncio.run(EA.attempt(lock=lock, samples=samples_bad, tell=tell, path=path,
+                                 newest="2026.12.20", install=install, version=version))
+    assert res["action"] == "rolled-back" and res["lost"] == ["instagram"], res
+    assert calls == ["2026.12.20", "2026.12.06"], calls
+    assert not lock.locked(), "the lock must be handed back"
+    after = EA.load_state(path)
+    assert after.get("engine") == "2026.12.06" and not after.get("installing"), after
+    assert notes and "رجّعته" in notes[-1], notes
+
+    calls.clear()
+    notes.clear()
+    res = asyncio.run(EA.attempt(lock=lock, samples=samples_good, tell=tell, path=path,
+                                 newest="2026.12.20", install=install, version=version))
+    assert res["action"] == "moved", res
+    after = EA.load_state(path)
+    assert after["engine"] == "2026.12.20" and after["baseline"]["instagram"] is True, after
+    assert notes and "اتحدّث" in notes[-1], notes
+    os.remove(path)
+    return "a lost site rolls back, a clean set keeps the new engine"
+
+
+def t_engine_a_failed_update_is_a_noop():
+    """When pip or the install does not take, nothing changes: the old version stays,
+    the state file records no move, and the samples are never even asked."""
+    import engineauto as EA
+    path = os.path.join(TMP, "engine_auto_noop.json")
+    calls = []
+    asked = []
+    notes = []
+
+    def install(ver, run=None):
+        calls.append(ver)
+        return (False, "no network") if len(calls) == 1 else (True, "ok")
+
+    def version():
+        return "2026.12.06"
+
+    async def samples():
+        asked.append(1)
+        return []
+
+    async def tell(text):
+        notes.append(text)
+
+    EA.save_state({"engine": "2026.12.06"}, path)
+    res = asyncio.run(EA.attempt(lock=asyncio.Lock(), samples=samples, tell=tell, path=path,
+                                 newest="2026.12.20", install=install, version=version))
+    assert res["action"] == "failed", res
+    assert EA.load_state(path).get("engine") == "2026.12.06"
+    assert not asked, "a failed install must not spend the sample run"
+    assert notes and "زي ما هو" in notes[-1], notes
+
+    # install says ok but the running version never changed: still a no-op, and the
+    # old pin is put back so the venv cannot be left half-swapped
+    calls.clear()
+    notes.clear()
+
+    def install_liar(ver, run=None):
+        calls.append(ver)
+        return True, "ok"
+
+    res = asyncio.run(EA.attempt(lock=asyncio.Lock(), samples=samples, tell=tell, path=path,
+                                 newest="2026.12.20", install=install_liar, version=version))
+    assert res["action"] == "failed", res
+    assert calls == ["2026.12.20", "2026.12.06"], calls
+    assert EA.load_state(path).get("engine") == "2026.12.06"
+    os.remove(path)
+    return "pip failure and a silent no-swap are both no-ops"
+
+
+def t_engine_boot_repairs_an_interrupted_update():
+    """A phone killed mid-install must not boot into a half-written package: the boot
+    repair puts the version that was running back, before polling starts."""
+    import engineauto as EA
+    path = os.path.join(TMP, "engine_auto_repair.json")
+    calls = []
+
+    def install(ver, run=None):
+        calls.append(ver)
+        return True, "installed %s" % ver
+
+    EA.save_state({"engine": "2026.12.06",
+                   "installing": {"to": "2026.12.20", "from": "2026.12.06"}}, path)
+    got = EA.boot_check(path=path, install=install, version=lambda: "2026.12.06")
+    assert got["repaired"] and got["engine"] == "2026.12.06", got
+    assert calls == ["2026.12.06"], calls
+    after = EA.load_state(path)
+    assert not after.get("installing") and after["engine"] == "2026.12.06", after
+    # nothing pending, nothing done
+    calls.clear()
+    got = EA.boot_check(path=path, install=install, version=lambda: "2026.12.06")
+    assert got.get("repaired") is False and not calls, (got, calls)
+    os.remove(path)
+    return "a half-install is put back at boot, a clean boot does nothing"
+
+
+def t_engine_a_redeploy_puts_the_kept_engine_back():
+    """A kept update must not be undone by the next deploy: the host installs the repo's
+    pin, so the boot check puts the engine that passed the samples back."""
+    import engineauto as EA
+    path = os.path.join(TMP, "engine_auto_repin.json")
+    calls = []
+
+    def install(ver, run=None):
+        calls.append(ver)
+        return True, "installed %s" % ver
+
+    EA.save_state({"engine": "2026.12.20", "baseline": {"youtube": True}}, path)
+    got = EA.boot_check(path=path, install=install, version=lambda: "2026.12.06")
+    assert got.get("repinned") and got["engine"] == "2026.12.20", got
+    assert calls == ["2026.12.20"], calls
+    # already on it: nothing to do, nothing installed
+    calls.clear()
+    got = EA.boot_check(path=path, install=install, version=lambda: "2026.12.20")
+    assert not got.get("repinned") and not calls, (got, calls)
+    os.remove(path)
+    return "a downgrade by redeploy is put back, a clean boot installs nothing"
+
+
+def t_engine_wiring():
+    """The bot starts the updater at boot and the loop is the only caller of attempt."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    assert "engineauto.loop(app)" in src, "the loop is not started at boot"
+    assert "engineauto.boot_check" in src, "the boot check is not wired"
+    assert "engine_task" in src
+    ea = open(os.path.join(HERE, "engineauto.py"), encoding="utf-8").read()
+    assert "urlopen" not in ea and "net.http_json" in ea, "every fetch goes through net"
+    assert "CHECK_EVERY" in ea and "TRY_EVERY" in ea
+    assert "asyncio.sleep(CHECK_EVERY)" in ea, "the loop must sleep between checks"
+    return "loop started at boot, repair wired, one way out for the fetch"
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -5058,6 +5265,13 @@ def main():
           t_a_player_only_page_is_its_own_code)
     check("failures: one short line, detail kept", t_every_failure_is_one_short_line)
     check("failures: the chat gets one line", t_link_failed_sends_one_line_and_keeps_the_detail)
+    check("engine: the version comes from the index", t_engine_version_comes_from_the_index)
+    check("engine: daily, and only in a quiet moment", t_engine_update_is_daily_and_waits_for_a_quiet_moment)
+    check("engine: a regression rolls back", t_engine_a_regression_rolls_back_and_a_green_one_stays)
+    check("engine: a failed update is a no-op", t_engine_a_failed_update_is_a_noop)
+    check("engine: boot repairs a half-install", t_engine_boot_repairs_an_interrupted_update)
+    check("engine: a redeploy keeps the kept engine", t_engine_a_redeploy_puts_the_kept_engine_back)
+    check("engine: wired into boot", t_engine_wiring)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)

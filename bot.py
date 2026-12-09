@@ -6330,6 +6330,8 @@ import ydl
 
 ydl.WORK = WORK
 
+import engineauto  # noqa: E402  the daily engine update, with a rollback
+
 import probe_matrix  # noqa: E402  the one-pass probe behind /matrix
 
 probe_matrix.WORK = WORK
@@ -8859,6 +8861,14 @@ async def cmd_reader(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(app: Application):
+    # a phone killed in the middle of an engine update is repaired before polling:
+    # pip rewrites files in place, and a half-written package must not meet a link
+    try:
+        fixed = await asyncio.to_thread(engineauto.boot_check)
+        if fixed.get("repaired") or fixed.get("repinned"):
+            log.warning("engine settled at boot: %s is back", fixed.get("engine"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("engine boot repair: %s", str(e)[:150])
     rc, out, _ = await run_ydl(["--version"], 60)
     real = ((out or "").strip().splitlines() or [""])[-1].strip()
     # the engine that is actually installed, in the log on every boot: a pin that did
@@ -8872,6 +8882,12 @@ async def post_init(app: Application):
         app.bot_data["deal_task"] = asyncio.create_task(deals_loop(app))
     except Exception as e:  # noqa: BLE001
         log.warning("deals loop start failed: %s", e)
+    try:
+        # no cron on Termux: the loop reads the last attempt from a state file, so a
+        # sleeping phone or a restarted bot only delays the check
+        app.bot_data["engine_task"] = asyncio.create_task(engineauto.loop(app))
+    except Exception as e:  # noqa: BLE001
+        log.warning("engine loop start failed: %s", e)
     info = storage_info()
     if info["durable"]:
         log.info("storage: %s is on /data, so it survives redeploys", WORK)

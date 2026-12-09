@@ -40,10 +40,22 @@ def pinned():
 
 
 def newest():
-    r = sh([sys.executable, "-m", "pip", "index", "versions", "yt-dlp"])
-    out = r.stdout or ""
-    m = re.search(r"\(([0-9][^)]*)\)", out) or re.search(r"Available versions:\s*([^,\s]+)", out)
-    return m.group(1).strip() if m else ""
+    """The newest installable version, read from the PyPI JSON API.
+
+    The bot itself reads the index the same way (engineauto.fetch_newest): one source of
+    truth, and no `pip index versions`, which needs a newer pip than the phone has.
+    """
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    try:
+        import engineauto
+        ver, why = engineauto.fetch_newest()
+    except Exception as e:  # noqa: BLE001
+        print("could not read the index: %s" % str(e)[:150])
+        return ""
+    if not ver:
+        print("no version offered: %s" % why)
+    return ver
 
 
 def set_pin(ver):
