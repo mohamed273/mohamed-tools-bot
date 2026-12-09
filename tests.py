@@ -2675,6 +2675,67 @@ def t_page_shell_is_logged():
 
 
 
+def t_page_shell_tries_other_domains_and_the_phone_page():
+    """A shell is not the end: the site's other domains and its phone page get a turn."""
+    alts = B.SITES.alt_urls("https://xhamster.com/videos/x-xhWOtYe")
+    assert alts == ["https://xhvid.com/videos/x-xhWOtYe",
+                    "https://xhamster.desi/videos/x-xhWOtYe",
+                    "https://xhamster2.com/videos/x-xhWOtYe"], alts
+    assert B.SITES.alt_urls("https://vimeo.com/76979871") == [], "vimeo grew alternate domains"
+    mob = B.SITES.fallback_ua("https://xhamster.com/videos/x-xhWOtYe")
+    assert mob.startswith("Mozilla/5.0 (iPhone"), "xhamster has no phone agent: %r" % mob
+    assert B.SITES.fallback_ua("https://vimeo.com/76979871") == "", "a site without it got one"
+
+    calls = []
+    recs = []
+    saved = {"probe": B.ydl_probe, "page": B.page_routes, "gallery": B.gallery_resolve,
+             "generic": B._probe_generic, "ops": B.ops_log}
+
+    def page(u, deadline=None, headers=None):
+        ua = (headers or {}).get("User-Agent") or ""
+        calls.append((u, ua))
+        if ua.startswith("Mozilla/5.0 (iPhone"):
+            return {"title": "Clip", "dur": 492, "size": 255926, "head": "",
+                    "routes": [("hls", "https://cdn.example.invalid/x.m3u8")]}
+        return {"title": "xHamster", "dur": 0, "size": 34792, "head": "<html>shell",
+                "routes": []}
+
+    async def probe(target, *a, **k):
+        if "cdn.example.invalid" in target:
+            return ({"title": "Clip", "duration": 492, "url": target}, "ok", "")
+        raise RuntimeError("ERROR: [xhamster] x: An extractor error has occurred.")
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    B.ydl_probe = probe
+    B.page_routes = page
+    B.gallery_resolve = gallery
+    B._probe_generic = generic
+    B.ops_log = lambda kind, ok=True, secs=0.0, note="": recs.append((kind, note))
+    try:
+        diag = {}
+        info, how, tried, raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/zzz-xh" + os.urandom(3).hex(), "xhamster", None, diag), 40))
+        assert info, "the lane gave up on a shell"
+        assert how == "hls", "resolved by %r, not the page" % how
+        hosts = [u.split("/")[2] for u, _ua in calls]
+        assert hosts[0] == "xhamster.com" and hosts[1] == "xhvid.com", "order was %s" % hosts
+        assert calls[-1][1].startswith("Mozilla/5.0 (iPhone"), "the phone agent never got a turn"
+        assert "page:shell" in [k for k, _n in recs], "the shell was not logged"
+    finally:
+        B.ydl_probe = saved["probe"]
+        B.page_routes = saved["page"]
+        B.gallery_resolve = saved["gallery"]
+        B._probe_generic = saved["generic"]
+        B.ops_log = saved["ops"]
+    return "shell -> other domains -> phone page, resolved by the page lane"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2767,6 +2828,7 @@ def main():
     check("sites: xhamster leans on the page lane", t_xhamster_prefers_the_page_lane)
     check("sites: a site file can ask for a desktop page", t_site_can_ask_for_a_desktop_page)
     check("page: a shell goes to the log", t_page_shell_is_logged)
+    check("page: a shell tries other domains and the phone page", t_page_shell_tries_other_domains_and_the_phone_page)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)

@@ -161,6 +161,39 @@ def ua_for(url):
     return DESKTOP_UA if str(row.get("fetch_ua") or "").lower() == "desktop" else ""
 
 
+MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+             "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 "
+             "Mobile/15E148 Safari/604.1")
+
+
+def fallback_ua(url):
+    """A second agent to try when the first one gets an empty shell, or ""."""
+    row = find(url) or {}
+    return MOBILE_UA if str(row.get("fallback_ua") or "").lower() == "mobile" else ""
+
+
+def alt_urls(url):
+    """The same page on the site's own other domains, in the order its site file lists them."""
+    row = find(url) or {}
+    hosts = row.get("alt_hosts") or []
+    if not hosts:
+        return []
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:  # noqa: BLE001
+        return []
+    if not parts.path or parts.path == "/":
+        return []
+    out = []
+    for h in list(hosts)[:3]:
+        h = str(h or "").strip().strip(".")
+        if not h:
+            continue
+        out.append(urllib.parse.urlunsplit(
+            (parts.scheme or "https", h, parts.path, parts.query, "")))
+    return out
+
+
 def ydl_args_for(url):
     return list((find(url) or {}).get("ydl_args") or [])
 

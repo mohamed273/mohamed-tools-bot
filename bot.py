@@ -1528,6 +1528,42 @@ async def resolve_media(url, site, status=None, diag=None):
                 pass
             log.warning("page shell %s (%d bytes, title %r) :: %r", host,
                         int(got.get("size") or 0), (got.get("title") or "")[:40], head300)
+            # the same page often still comes whole from the site's own other domains
+            try:
+                alts = SITES.alt_urls(url)
+            except Exception:  # noqa: BLE001
+                alts = []
+            for alt in alts:
+                if time.time() > deadline - 2:
+                    break
+                try:
+                    again = await asyncio.to_thread(page_routes, alt,
+                                                   min(deadline, time.time() + 8), hdrs)
+                except Exception as e:  # noqa: BLE001
+                    log.info("page alt %s failed :: %s", _host_of(alt), str(e)[:90])
+                    continue
+                if again.get("routes"):
+                    log.info("page shell on %s, full page on %s", host, _host_of(alt))
+                    got = again
+                    break
+        if not got["routes"]:
+            # last resort on the same host: the phone version of the page is a smaller
+            # document that the site renders whole, instead of the desktop app shell
+            try:
+                mob = SITES.fallback_ua(url)
+            except Exception:  # noqa: BLE001
+                mob = ""
+            if mob and time.time() < deadline - 2:
+                try:
+                    again = await asyncio.to_thread(page_routes, url,
+                                                   min(deadline, time.time() + 8),
+                                                   {"User-Agent": mob})
+                    if again.get("routes"):
+                        log.info("page shell on %s with the desktop agent, full page with the phone one", host)
+                        got = again
+                except Exception as e:  # noqa: BLE001
+                    log.info("page phone agent failed %s :: %s", host, str(e)[:90])
+        if not got["routes"]:
             head = (got.get("title") or "").strip()[:60]
             say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"
                 % (_ar(max(1, int(got.get("size") or 0) // 1024)),

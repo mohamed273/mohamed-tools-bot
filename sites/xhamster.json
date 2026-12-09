@@ -4,12 +4,18 @@
   "hosts": [
     "xhamster.com"
   ],
+  "alt_hosts": [
+    "xhvid.com",
+    "xhamster.desi",
+    "xhamster2.com"
+  ],
   "lanes": [
     "page",
     "ytdlp"
   ],
   "cookies": "no",
-  "note": "الفيديو بيتقرا من الصفحة نفسها، وبنطلبها كصفحة كمبيوتر",
+  "note": "الفيديو بيتقرا من الصفحة نفسها؛ بنطلبها كصفحة كمبيوتر، ولو رجعت فاضية بنجرب دومينات الموقع التانية",
   "verified": "2026-12-09",
-  "fetch_ua": "desktop"
+  "fetch_ua": "desktop",
+  "fallback_ua": "mobile"
 }
