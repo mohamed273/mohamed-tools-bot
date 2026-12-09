@@ -5236,6 +5236,106 @@ print(json.dumps({{'format': {{'duration': str(d)}},
     return "the cut shrank %s and every part fits" % segs
 
 
+def t_the_download_lane_takes_the_link_and_the_parts():
+    """The lane he actually hit the limit on: a big download goes to a link with the
+    quality buttons still on it, parts when no host takes it, and a reason only when
+    both are gone."""
+    saved = {"hist": B.dl_history_add, "grab": B._grab, "probe": B.probe,
+             "upload": B.upbox.upload, "parts": B.send_parts}
+    rows = []
+    d = os.path.join(TMP, "lane_big")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    big = os.path.join(d, "big.mp4")
+    with open(big, "wb") as fh:
+        fh.truncate(B.MAX_OUT + 4096)
+
+    async def fake_probe(path):
+        return {"width": 1280, "height": 720, "duration": 600.0,
+                "size": os.path.getsize(path)}
+
+    async def fake_grab(*a, **k):
+        return big, None
+
+    class Msg:
+        def __init__(self):
+            self.said = []
+            self.markup = []
+
+        async def edit_text(self, text, *a, **k):
+            self.said.append(text)
+            self.markup.append(k.get("reply_markup"))
+            return self
+
+        async def reply_video(self, *a, **k):
+            self.said.append("VIDEO")
+            return self
+
+        async def reply_audio(self, *a, **k):
+            self.said.append("AUDIO")
+            return self
+
+    def upd():
+        return type("U", (), {"callback_query": None, "effective_message": Msg()})()
+
+    ctx = type("C", (), {"user_data": {}})()
+    job = {"uid": UID, "link": {"url": "https://vidara.to/v/x", "title": "t",
+                                "site": "vidara", "dur": 600.0}, "want": "v"}
+    try:
+        B.dl_history_add = lambda *a, **k: rows.append((a, k))
+        B._grab = fake_grab
+        B.probe = fake_probe
+
+        # a host takes it: the link, and the quality buttons are still there
+        B.upbox.upload = lambda p: {"ok": True, "url": "https://gofile.io/d/big",
+                                    "host": "gofile.io", "size": os.path.getsize(p),
+                                    "expires_at": time.time() + 10 * 86400}
+        status = Msg()
+        asyncio.run(B._download_and_send(upd(), ctx, job, status, d, 21))
+        line = status.said[-1]
+        assert line.split("\n")[1] == "https://gofile.io/d/big", line
+        assert "ينفع لحد" in line.split("\n")[0], line
+        assert status.markup[-1] is not None, "the quality buttons were dropped"
+        assert status.markup[-1].inline_keyboard, "the quality buttons were dropped"
+        assert "VIDEO" not in status.said and "AUDIO" not in status.said, status.said
+        assert rows[-1][1].get("note") == "link", rows[-1:]
+
+        # no host takes it: parts, and the buttons ride on the closing line
+        B.upbox.upload = lambda p: {"ok": False, "reason": "gofile: down · filebin: down"}
+        asked = {}
+
+        async def fake_parts(update, path, caption, as_voice=False, markup=None, take_lock=True):
+            asked.update({"path": path, "caption": caption, "as_voice": as_voice,
+                          "markup": markup, "take_lock": take_lock})
+            return True, ""
+
+        B.send_parts = fake_parts
+        status = Msg()
+        asyncio.run(B._download_and_send(upd(), ctx, job, status, d, 22))
+        assert asked.get("path") == big, asked
+        assert asked.get("take_lock") is False, "the lane already holds the slot: %r" % asked
+        assert asked.get("markup") is not None and asked["markup"].inline_keyboard, asked
+        assert "خلص" in status.said[-1], status.said
+        assert rows[-1][1].get("note") == "parts", rows[-1:]
+
+        # nothing at all: one line with both reasons and a next step
+        async def no_parts(*a, **k):
+            return False, "مش قادر أقسّم الملف"
+
+        B.send_parts = no_parts
+        status = Msg()
+        asyncio.run(B._download_and_send(upd(), ctx, job, status, d, 23))
+        said = status.said[-1]
+        assert "فشل" in said and "down" in said and "مش قادر" in said, said
+        assert "جرّب تاني" in said, said
+        assert rows[-1][1].get("note") == "big", rows[-1:]
+    finally:
+        B.dl_history_add, B._grab, B.probe = saved["hist"], saved["grab"], saved["probe"]
+        B.upbox.upload, B.send_parts = saved["upload"], saved["parts"]
+        shutil.rmtree(d, ignore_errors=True)
+    return "a link with the buttons, then parts, then one honest line"
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -5964,6 +6064,7 @@ def main():
     check("upload: a big result gets a link", t_a_big_result_sends_a_link_not_a_failure)
     check("upload: parts in order, disk clean", t_the_parts_go_out_in_order_and_are_cleaned_up)
     check("upload: a part over the cap is cut again", t_a_part_over_the_cap_is_cut_again)
+    check("upload: the download lane takes the link", t_the_download_lane_takes_the_link_and_the_parts)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)

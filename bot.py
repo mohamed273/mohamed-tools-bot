@@ -411,15 +411,19 @@ async def edit_status(msg, text, markup=None):
         pass
 
 
-async def send_parts(update, path, caption, as_voice=False):
+async def send_parts(update, path, caption, as_voice=False, markup=None, take_lock=True):
     """A file neither host would take: cut it into parts under the cap and send them
     in order, named, then say plainly that the last one has gone.
 
     Returns (sent_all, reason). A part that will not go is named, never dropped.
+    take_lock is False when the caller already holds a job slot (the download lane).
     """
     msg = update.effective_message
     workdir = os.path.join(WORK, "parts_%d" % int(time.time()))
-    async with JOB_LOCK:
+    if take_lock:
+        async with JOB_LOCK:
+            got = await asyncio.to_thread(upbox.split, path, FFMPEG, FFPROBE, MAX_OUT, workdir)
+    else:
         got = await asyncio.to_thread(upbox.split, path, FFMPEG, FFPROBE, MAX_OUT, workdir)
     if not got.get("ok"):
         return False, got.get("reason") or ""
@@ -447,7 +451,7 @@ async def send_parts(update, path, caption, as_voice=False):
         for i in failed:
             await msg.reply_text(upbox.failed_part_message(i, total, others_ok=len(failed) < total))
         return False, ""
-    await msg.reply_text(upbox.parts_message(total))
+    await msg.reply_text(upbox.parts_message(total), reply_markup=markup)
     return True, ""
 
 
@@ -2917,6 +2921,21 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
     if want != "a" and not (info.get("width") or info.get("height")):
         log.info("downloaded file has no video stream, sending it as audio")
         want = "a"
+    link_reason = ""
+    if size > MAX_OUT:
+        # the file itself is fine, so it still has to reach him: a link first, with the
+        # quality buttons kept on it, because a smaller download is one tap away
+        await edit_status(status, "حجمه %s وأكبر من حد تيليجرام — برفعه على لينك... 📤" % mb(size))
+        got = await asyncio.to_thread(upbox.upload, path)
+        if got.get("ok"):
+            await edit_status(status, upbox.link_message(path, got),
+                              markup=kb_audio() if want == "a" else kb_video())
+            dl_history_add(job.get("uid"), link, "done", path=path, size=size, note="link")
+            return
+        link_reason = got.get("reason") or ""
+        log.warning("no host took the file, the old rescues get their turn: %s",
+                    link_reason[:200])
+
     if want != "a" and size > MAX_OUT:
         if dur and dur > 240:
             await edit_status(
@@ -2951,10 +2970,19 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
                 size = os.path.getsize(path)
 
     if size > MAX_OUT:
+        # no host took it and the rescues did not fit it either: parts under the cap,
+        # in order, each named, with the quality buttons on the closing line
+        cap = ("🎵 " + (title or site)) if want == "a" else ("🎬 " + (title or site))
+        sent_parts, why_parts = await send_parts(
+            update, path, cap, as_voice=False, take_lock=False,
+            markup=kb_audio() if want == "a" else kb_video())
+        if sent_parts:
+            dl_history_add(job.get("uid"), link, "done", path=path, size=size, note="parts")
+            await edit_status(status, "خلص ✅")
+            return
         await edit_status(
             status,
-            "نزّلته بس حجمه %s وأكبر من حد تيليجرام (50 ميجا) حتى بعد الضغط.\n"
-            "اختار 🎵 صوت MP3 وأنا أبعتهالك." % mb(size),
+            upbox.too_big_message(path, " · ".join(x for x in (link_reason, why_parts) if x)),
         )
         dl_history_add(job.get("uid"), link, "failed", path=path, size=size, note="big")
         return
