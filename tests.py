@@ -2447,6 +2447,37 @@ def t_the_deploy_probe_answers_the_reader_question():
             else:
                 setattr(B, k, v)
 
+
+def t_the_reader_asks_for_a_fresh_render_after_an_empty_body():
+    """A cached body without the player config is followed by a fresh render."""
+    import pageproxy as PP
+    saved = (PP._fetch, PP.PROXIES)
+    bodies = {"jina": "<html>" + "x" * 40000 + "xhcdn",
+              "jina-fresh": "<html>" + "x" * 40000 + ' "sources" window.initials '}
+
+    def fake(tpl, hdr, url, timeout):
+        name = "jina-fresh" if hdr.get("x-no-cache") else "jina"
+        body = bodies[name]
+        return {"ok": True, "status": 200, "bytes": len(body), "error": "",
+                "body": body, "initials": "window.initials" in body,
+                "sources": body.count('"sources"'), "script": 1, "ms": 50}
+
+    def take(body):
+        return ({"routes": [("token", "https://cdn.example.test/m.m3u8")]}
+                if '"sources"' in body else None)
+
+    report = []
+    try:
+        PP._fetch = fake
+        name, got = PP.read("https://xhamster.com/videos/x-abc", take, 9.0, report)
+        assert name == "jina-fresh", name
+        assert got and got["routes"], got
+        assert len(report) == 2, report
+        assert report[0]["proxy"] == "jina" and report[0]["routes"] == 0, report[0]
+        assert report[1]["winner"] is True, report[1]
+    finally:
+        PP._fetch, PP.PROXIES = saved
+
 def t_extractor_crash_falls_through():
     """A yt-dlp extractor crash is not the end: the page lane still gets the file."""
     srv, port = _crash_page_server()
@@ -3337,6 +3368,7 @@ def main():
     check("reader: never handed an inside address", t_reader_never_gets_an_inside_address)
     check("reader: one readable line per attempt", t_reader_attempt_is_one_readable_line)
     check("reader: the deploy probe answers the question", t_the_deploy_probe_answers_the_reader_question)
+    check("reader: a fresh render follows an empty body", t_the_reader_asks_for_a_fresh_render_after_an_empty_body)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)

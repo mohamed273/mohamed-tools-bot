@@ -1249,7 +1249,10 @@ def _reader_line(a):
         return "وصل %s · %s كيلو · مش صفحة" % (st, _ar(kb))
     n = int(a.get("routes") or 0)
     if not n:
-        return "وصل %s · %s كيلو · صفحة بس مفيش مسارات" % (st, _ar(kb))
+        # which markers were in it, so a body that lost the player config says so
+        return "وصل %s · %s كيلو · مفيش مسارات (initials=%s · sources=%s · script=%s)" % (
+            st, _ar(kb), "أيوه" if a.get("initials") else "لا",
+            _ar(a.get("sources") or 0), _ar(a.get("script") or 0))
     return "وصل %s · %s كيلو · %s مسار" % (st, _ar(kb), _ar(n))
 
 

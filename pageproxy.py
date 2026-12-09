@@ -34,8 +34,12 @@ UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
 
 # name, url template ({url} = the page, unencoded), extra headers
+# The second entry asks the same reader for a fresh render: its cache sometimes holds
+# an older body of the page, and a fresh one is what carries the player config today.
 PROXIES = (
     ("jina", "https://r.jina.ai/{url}", {"x-respond-with": "html"}),
+    ("jina-fresh", "https://r.jina.ai/{url}",
+     {"x-respond-with": "html", "x-no-cache": "true"}),
 )
 
 MIN_BYTES = 20000
@@ -63,7 +67,7 @@ def _fetch(tpl, hdr, url, timeout):
                                                  "Accept": "*/*", **hdr})
     t0 = time.time()
     got = {"ok": False, "status": 0, "bytes": 0, "error": "", "body": "",
-           "initials": False}
+           "initials": False, "sources": 0, "script": 0}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(MAX_BYTES).decode("utf-8", "replace")
@@ -76,6 +80,8 @@ def _fetch(tpl, hdr, url, timeout):
     got["bytes"] = len(body)
     got["body"] = body
     got["initials"] = "window.initials" in body
+    got["sources"] = body.count('"sources"')
+    got["script"] = body.count("<script")
     got["ms"] = int((time.time() - t0) * 1000)
     return got
 
