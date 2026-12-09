@@ -1210,9 +1210,10 @@ async def _probe_generic(url):
     return None
 
 
-async def retry_pass(url, site):
+async def retry_pass(url, site, diag=None):
     """The one extra attempt before we tell him it did not work: other tools, other paths."""
     deadline = time.time() + RETRY_BUDGET
+    diag = diag if diag is not None else {}
 
     async def generic():
         info = await _probe_generic(url)
@@ -1384,14 +1385,14 @@ async def on_fail_details(update, ctx):
     await q.message.reply_text(block, parse_mode=None)
 
 
-async def link_failed(update, status, url, raw):
+async def link_failed(update, status, url, raw, lanes=None):
     """A failed download, in one message: the code, the reason, and a block to forward."""
     host = _host_of(url)
     code = failures.classify(raw if isinstance(raw, str) else "", "error")
     text = failures.sentence(code)
     try:
         _FAIL_BLOCKS[update.effective_user.id] = failures.detail_block(
-            code, raw, host, build_id(), "yt-dlp " + (ydl_version() or ""))
+            code, raw, host, build_id(), "yt-dlp " + (ydl_version() or ""), lanes=lanes)
     except Exception as e:  # noqa: BLE001
         log.warning("failure block failed: %s", str(e)[:120])
     line = "❌ %s · %s" % (code, text)
@@ -1423,14 +1424,23 @@ async def _progress(status, t0):
         raise
 
 
-async def resolve_media(url, site, status=None):
-    """The unattended cascade. Returns (link_dict, how, tried, raw_output)."""
+async def resolve_media(url, site, status=None, diag=None):
+    """The unattended cascade. Returns (link_dict, how, tried, raw_output).
+
+    diag, when given, is filled with one short line per lane saying what that lane
+    saw. It travels into the failure block so a report from his phone tells us
+    which lane was reached and what stopped it, instead of only the loudest tool.
+    """
     why = url_problem(url)
     if why:
         raise ValueError(why)
     host = _host_of(url)
     tried = []
     raw = ""
+    diag = diag if diag is not None else {}
+
+    def say(name, text):
+        diag[name] = str(text or "").strip()[:140]
     deadline = time.time() + CASCADE_BUDGET
     memo = _memo_read().get(_memo_key(url)) or {}
 
@@ -1442,8 +1452,12 @@ async def resolve_media(url, site, status=None):
             info, state, out = await asyncio.wait_for(ydl_probe(target), YDL_PROBE_TIMEOUT + 15)
         except Exception as e:  # noqa: BLE001
             log.info("probe gave up on %s :: %s", target[:80], str(e)[:120])
+            say("yt-dlp", "الأداة وقعت: " + str(e)[:100])
             return None
         raw = out or raw
+        if state != "ok":
+            tail = [ln.strip() for ln in str(out or "").splitlines() if ln.strip()]
+            say("yt-dlp", "الأداة رجعت: " + (tail[-1] if tail else "مفيش نتيجة")[:110])
         return info if state == "ok" else None
 
     def pack(info, media, direct=False, title="", dur=0):
@@ -1496,7 +1510,13 @@ async def resolve_media(url, site, status=None):
                                           min(deadline, time.time() + PAGE_BUDGET))
         except Exception as e:  # noqa: BLE001
             log.info("page routes failed %s :: %s", url[:80], str(e)[:150])
+            say("الصفحة", "ما قدرتش أفتح الصفحة: " + str(e)[:90])
             return None
+        if not got["routes"]:
+            say("الصفحة", "الصفحة نزلت %s كيلو ومفيش فيها لينك فيديو"
+                % _ar(max(1, int(got.get("size") or 0) // 1024)))
+            return None
+        refused = ""
         for route, media in got["routes"]:
             if time.time() > deadline:
                 return None
@@ -1510,12 +1530,15 @@ async def resolve_media(url, site, status=None):
                                   "title": got["title"], "dur": got["dur"]})
                 return (pack(None, media, True, title=got["title"], dur=got["dur"]),
                         route + "+direct")
+            refused = "لينك في الصفحة اترفض (%s)" % _host_of(media)
+        say("الصفحة", refused or "الصفحة نزلت ومالقيتش لينك شغال")
         return None
 
     async def lane_gallery():
         window = max(3.0, min(10.0, deadline - time.time()))
         gal, _secs = await gallery_resolve(url, timeout=window)
         if not gal:
+            say("gallery-dl", "مفيش صور ولا فيديو في الصفحة")
             return None
         images = [u for u in gal if _is_image(u)]
         videos = [u for u in gal if not _is_image(u)
@@ -1589,6 +1612,8 @@ async def resolve_media(url, site, status=None):
     finally:
         for t in lanes:
             t.cancel()
+    if not diag:
+        say("yt-dlp", "مفيش مسار رجّع حاجة")
     return None, "", tried, raw
 
 
@@ -1678,10 +1703,11 @@ async def handle_link(update, ctx, url):
                 "fmts": []}
     else:
         t0 = time.time()
+        diag = {}
         tick = asyncio.create_task(_progress(status, t0))
         try:
             info, how, tried, raw = await asyncio.wait_for(
-                resolve_media(url, site, status), RESOLVE_HARD)
+                resolve_media(url, site, status, diag), RESOLVE_HARD)
         except asyncio.TimeoutError:
             log.warning("link resolve hit the %ss ceiling on %s", RESOLVE_HARD, url)
             info, how, tried, raw = None, "", [], "timeout"
@@ -1691,7 +1717,8 @@ async def handle_link(update, ctx, url):
             log.warning("link cascade failed %s :: tried=%s :: %s", url,
                         ",".join(n for n, _ in tried), (raw or "")[-400:])
             try:
-                info, how = await asyncio.wait_for(retry_pass(url, site), RETRY_BUDGET + 5)
+                info, how = await asyncio.wait_for(retry_pass(url, site, diag),
+                                                   RETRY_BUDGET + 5)
             except asyncio.TimeoutError:
                 info, how = None, ""
             if info:
@@ -1703,7 +1730,7 @@ async def handle_link(update, ctx, url):
                     await asyncio.to_thread(_last_link_set, update.effective_user.id, key, url)
                 except Exception:  # noqa: BLE001
                     pass
-            await link_failed(update, status, url, raw)
+            await link_failed(update, status, url, raw, lanes=diag)
             return
 
     ctx.user_data["link"] = info

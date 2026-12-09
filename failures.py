@@ -123,8 +123,12 @@ def _error_line(raw):
     return (tail[-1] if tail else "")[:300]
 
 
-def detail_block(code, raw="", host="", build="", tool="", kind=""):
-    """A plain-text block he can forward. No secrets, no chat id, no formatting."""
+def detail_block(code, raw="", host="", build="", tool="", kind="", lanes=None):
+    """A plain-text block he can forward. No secrets, no chat id, no formatting.
+
+    lanes, when given, is {lane name: what it saw}. One short line per lane: it is
+    the only way to tell from his phone which lane was reached and what stopped it.
+    """
     lines = [
         "كود العطل: %s" % code,
         "النوع: %s" % (kind or KINDS.get(code) or "unknown"),
@@ -133,4 +137,8 @@ def detail_block(code, raw="", host="", build="", tool="", kind=""):
         "الإصدار: %s" % (build or "غير معروف"),
         "الخطأ: %s" % (redact(_error_line(raw)) or "مفيش نص خطأ"),
     ]
+    if lanes:
+        lines.append("المسارات:")
+        for name, verdict in lanes.items():
+            lines.append("• %s: %s" % (name, redact(verdict)[:130] or "مفيش نتيجة"))
     return "\n".join(lines)

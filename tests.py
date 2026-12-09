@@ -2358,6 +2358,56 @@ def t_xhamster_prefers_the_page_lane():
 
 
 
+def t_failure_block_names_every_lane():
+    """The block he forwards says which lanes ran and what each one saw."""
+    saved = {"probe": B.ydl_probe, "page": B.page_routes, "gallery": B.gallery_resolve,
+             "generic": B._probe_generic, "get": B._get_text}
+
+    async def probe(target, *a, **k):
+        raise RuntimeError("ERROR: [xhamster] 1: An extractor error has occurred. "
+                           "(caused by KeyError('videoModel'))")
+
+    def page(url, deadline=None):
+        return {"title": "Clip", "dur": 0, "routes": [], "size": 245120}
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    B.ydl_probe = probe
+    B.page_routes = page
+    B.gallery_resolve = gallery
+    B._probe_generic = generic
+    B._get_text = lambda *a, **k: ""
+    try:
+        diag = {}
+        out = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/x-xh1", "xhamster", None, diag), 60))
+        assert out[0] is None, "the cascade claimed a link with every lane broken"
+        for lane in ("yt-dlp", "الصفحة", "gallery-dl"):
+            assert lane in diag, "%s left no trace in the report: %s" % (lane, diag)
+        assert "كيلو" in diag["الصفحة"], diag["الصفحة"]
+
+        code = F.classify(diag["yt-dlp"])
+        block = F.detail_block(code, diag["yt-dlp"], "xhamster.com", "5aebcd4",
+                               "yt-dlp 2026.10.21", lanes=diag)
+        assert "المسارات:" in block, block
+        for lane in ("yt-dlp", "الصفحة", "gallery-dl"):
+            assert "• %s:" % lane in block, "the block does not name %s:\n%s" % (lane, block)
+        assert "token=" not in block and "cookie" not in block.lower(), block
+        assert code == "F-14", code
+    finally:
+        B.ydl_probe = saved["probe"]
+        B.page_routes = saved["page"]
+        B.gallery_resolve = saved["gallery"]
+        B._probe_generic = saved["generic"]
+        B._get_text = saved["get"]
+    return "every lane reports one line into the forwarded block"
+
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -2450,6 +2500,7 @@ def main():
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("cascade: a crash opens the held lanes", t_crashed_ytdlp_opens_the_held_lanes)
     check("failures: a crash is named F-14", t_extractor_crash_is_named)
+    check("failures: the block names every lane", t_failure_block_names_every_lane)
     check("sites: one real download", t_real_download_online)
     check("cache: one entry per link", t_cache_keyed_by_url)
     check("cache: ttl, cap, clear", t_cache_ttl_and_cap)

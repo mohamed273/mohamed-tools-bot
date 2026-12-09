@@ -249,4 +249,4 @@ def page_routes(url, deadline=None):
             name = obj.get("name")
             if not title and isinstance(name, str) and name.strip():
                 title = name.strip()[:120]
-    return {"title": title, "dur": dur, "routes": routes}
+    return {"title": title, "dur": dur, "routes": routes, "size": len(page)}
