@@ -4556,6 +4556,103 @@ def t_engine_wiring():
     return "loop started at boot, repair wired, one way out for the fetch"
 
 
+def t_gallery_reads_the_same_cookies_file():
+    """gallery-dl is handed the cookies file yt-dlp already uses: a site that answers
+    only with his session must not be a dead end just because it is a gallery."""
+    saved = {"exec": B.asyncio.create_subprocess_exec, "cookies": B._ydl_cookies}
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"https://cdn.example/a.jpg\n", b""
+
+    async def fake_exec(*args, **kwargs):
+        seen["args"] = list(args)
+        return _Proc()
+
+    B.asyncio.create_subprocess_exec = fake_exec
+    B._ydl_cookies = lambda: ["--cookies", "/data/botwork/cookies.txt"]
+    try:
+        urls, _secs = asyncio.run(B.gallery_resolve("https://www.instagram.com/reel/x/", timeout=20))
+    finally:
+        B.asyncio.create_subprocess_exec = saved["exec"]
+        B._ydl_cookies = saved["cookies"]
+    args = seen.get("args") or []
+    assert "--cookies" in args, "gallery-dl was not given the cookies file: %r" % (args,)
+    assert "/data/botwork/cookies.txt" in args, args
+    assert args.index("--cookies") < args.index("https://www.instagram.com/reel/x/"), args
+    assert urls == ["https://cdn.example/a.jpg"], urls
+    seen.clear()
+    B.asyncio.create_subprocess_exec = fake_exec
+    B._ydl_cookies = lambda: []
+    try:
+        asyncio.run(B.gallery_resolve("https://www.instagram.com/reel/x/", timeout=20))
+    finally:
+        B.asyncio.create_subprocess_exec = saved["exec"]
+        B._ydl_cookies = saved["cookies"]
+    assert "--cookies" not in (seen.get("args") or []), seen.get("args")
+    return "gallery-dl takes --cookies when a session exists, and only then"
+
+
+def t_the_cookie_steps_work_on_android():
+    """The steps he reads in the bot must name an extension that exists on Firefox for
+    Android: the desktop one he was told about cannot be installed on his phone."""
+    text = B.ck_text(UID)
+    assert "Lennon Hill" in text, text
+    assert "cookies.txt" in text, text
+    assert "LOCALLY" not in text.upper(), "the desktop-only extension is still named"
+    assert "Firefox" in text and "التليفون" in text, text
+    for n in ("١.", "٢.", "٣.", "٤."):
+        assert n in text, (n, text)
+    return "the steps name the Android extension, not the desktop one"
+
+
+def t_an_expired_session_is_its_own_line():
+    """On a site he has a session for, a sign-in failure is not "log in": it is the saved
+    session that went stale, and the next step is a fresh export, not a manual download."""
+    path = os.path.join(TMP, "ck_expired.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("# Netscape HTTP Cookie File\n")
+        fh.write(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n")
+    saved = {"path": B.ck_path, "env": os.environ.get("COOKIES_FILE")}
+    B.ck_path = lambda: path
+    os.environ.pop("COOKIES_FILE", None)
+    sent = {}
+    saved_edit = B.edit_status
+
+    async def fake_edit(msg, text, markup=None):
+        sent["text"] = text
+
+    class _U:
+        effective_user = type("u", (), {"id": UID})()
+
+    B.edit_status = fake_edit
+    try:
+        asyncio.run(B.link_failed(_U(), object(), "https://www.youtube.com/watch?v=x",
+                                  "ERROR: Sign in to confirm you're not a bot",
+                                  lanes={}))
+        with_session = sent.get("text") or ""
+        os.remove(path)
+        asyncio.run(B.link_failed(_U(), object(), "https://www.youtube.com/watch?v=x",
+                                  "ERROR: Sign in to confirm you're not a bot",
+                                  lanes={}))
+        without = sent.get("text") or ""
+    finally:
+        B.edit_status = saved_edit
+        B.ck_path = saved["path"]
+        if saved["env"] is not None:
+            os.environ["COOKIES_FILE"] = saved["env"]
+    assert with_session.startswith("❌ F-08 · "), with_session
+    assert "الجلسة المحفوظة انتهت" in with_session, with_session
+    assert "cookies.txt" in with_session and "\n" not in with_session, with_session
+    assert "الجلسة المحفوظة انتهت" not in without, without
+    assert without.startswith("❌ F-08 · "), without
+    assert F.sentence("F-08") != F.sentence("F-08", session_expired=True)
+    return "a stale session says so, and only when a session is saved"
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -5272,6 +5369,9 @@ def main():
     check("engine: boot repairs a half-install", t_engine_boot_repairs_an_interrupted_update)
     check("engine: a redeploy keeps the kept engine", t_engine_a_redeploy_puts_the_kept_engine_back)
     check("engine: wired into boot", t_engine_wiring)
+    check("cookies: gallery-dl reads the session file", t_gallery_reads_the_same_cookies_file)
+    check("cookies: the steps work on Android", t_the_cookie_steps_work_on_android)
+    check("cookies: a stale session says so", t_an_expired_session_is_its_own_line)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)

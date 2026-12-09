@@ -165,8 +165,16 @@ def classify(raw, state="error", lanes=None):
     return GENERIC
 
 
-def sentence(code):
+# A site that asks for a sign-in is a dead end only when he has no session saved. With a
+# session on disk the honest line is that the session went stale, and the next step is to
+# send a fresh one, not to download the file by hand.
+EXPIRED_SESSION = "الجلسة المحفوظة انتهت. صدّر cookies.txt جديد من الإضافة وابعتهولي."
+
+
+def sentence(code, session_expired=False):
     """The one short line he sees in the chat."""
+    if code == "F-08" and session_expired:
+        return EXPIRED_SESSION
     return SHORT.get(code) or SHORT[GENERIC]
 
 
@@ -175,10 +183,10 @@ def explained(code):
     return SENTENCES.get(code) or SENTENCES[GENERIC]
 
 
-def explain(raw, state="error", lanes=None):
+def explain(raw, state="error", lanes=None, session_expired=False):
     """(code, Arabic sentence) for this failure."""
     code = classify(raw, state, lanes)
-    return code, sentence(code)
+    return code, sentence(code, session_expired=session_expired)
 
 
 def _error_line(raw):

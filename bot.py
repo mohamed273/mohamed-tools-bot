@@ -1495,7 +1495,8 @@ async def gallery_resolve(url, timeout=45):
     t0 = time.time()
     try:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "gallery_dl", "-g", "--range", "1-%d" % GALLERY_MAX, url,
+            sys.executable, "-m", "gallery_dl", "-g", "--range", "1-%d" % GALLERY_MAX,
+            *_ydl_cookies(), url,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             env=_ydl_env(), limit=4 * 1024 * 1024)
     except Exception as e:  # noqa: BLE001
@@ -1723,7 +1724,13 @@ async def link_failed(update, status, url, raw, lanes=None):
     """A failed download: one short line with one next step, and the block behind the button."""
     host = _host_of(url)
     code = failures.classify(raw if isinstance(raw, str) else "", "error", lanes)
-    text = failures.sentence(code)
+    saved = False
+    if code == "F-08":
+        try:                            # he has a session saved: it went stale, that is the ask
+            saved = bool(ck_status().get("exists"))
+        except Exception:  # noqa: BLE001
+            saved = False
+    text = failures.sentence(code, session_expired=saved)
     uid = update.effective_user.id
     try:
         block = failures.detail_block(
@@ -6468,9 +6475,10 @@ def ck_text(uid):
         state,
         marks, "",
         "الخطوات (من التليفون):",
-        "١. نزّل Firefox وضيف إضافة Get cookies.txt LOCALLY.",
+        "١. نزّل Firefox على التليفون وضيف إضافة «cookies.txt» — اللي عاملة Lennon Hill. "
+        "(إضافة الكمبيوتر القديمة مش بتنفع على أندرويد.)",
         "٢. سجّل دخول على المواقع اللي محتاجها في نفس المتصفح.",
-        "٣. من الإضافة اعمل Export، وطلع ملف cookies.txt.",
+        "٣. من الإضافة اختار Export، هتلاقي ملف cookies.txt في التنزيلات.",
         "٤. دوس «🔗 لينك التحميل» تحت والصق المحتوى، أو ابعت الملف هنا كملف.",
         "بعدها دوس «✅ اختبر».",
     ])
