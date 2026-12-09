@@ -114,8 +114,33 @@ def decode_token(token):
 TOKEN_RE = r'"url"\s*:\s*"([A-Za-z0-9_-]{40,})"'
 
 
-def urls_in(page, limit=4):
-    """Every URL the page's tokens decode to, best kind first, deduplicated."""
+def unescape_page(text):
+    """Undo the escaping a proxy can add, on a copy kept for reading only.
+
+    A reader can hand the same page back with its JSON escaped: &quot; or &#34; for
+    quotes, a backslash before each quote inside a JS string, or a \u0022 escape.
+    Any of those hides every "url":"..." pair from the token pattern, which is why a
+    page can carry window.initials and still yield no token.
+    """
+    import html as _html
+    import re as _re
+
+    bs = chr(92)                       # a backslash, spelled out so this file reads
+    t = text or ""
+    if "&quot;" in t or "&#34;" in t or "&#x22;" in t or "&amp;" in t:
+        t = _html.unescape(t)
+    if bs + "u0022" in t or bs + "u0027" in t:
+        t = _re.sub(_re.escape(bs) + r"u([0-9a-fA-F]{4})",
+                    lambda m: chr(int(m.group(1), 16)), t)
+    if bs + '"' in t:
+        t = t.replace(bs + '"', '"')
+    if bs + "/" in t:
+        t = t.replace(bs + "/", "/")
+    return t
+
+
+def _urls_in(page, limit):
+    """The scan itself, on text as given."""
     import re
 
     out, seen = [], set()
@@ -126,4 +151,16 @@ def urls_in(page, limit=4):
             out.append(url)
         if len(out) >= limit:
             break
+    return out
+
+
+def urls_in(page, limit=4):
+    """Every URL the page's tokens decode to, best kind first, deduplicated."""
+    out = _urls_in(page, limit)
+    if out or not page:
+        return out
+    bs = chr(92)
+    if ("window.initials" in page or "&quot;" in page
+            or (bs + '"') in page or (bs + "u0022") in page):
+        return _urls_in(unescape_page(page), limit)     # an escaped copy of the page
     return out

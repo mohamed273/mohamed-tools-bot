@@ -2508,6 +2508,47 @@ def t_the_reader_tries_the_phone_page_last():
     finally:
         PP._fetch, PP.PROXIES = saved
 
+
+def t_an_escaped_page_still_gives_its_routes():
+    """A proxy can escape the page's JSON; the token is still in there."""
+    import json as J
+    TOKEN = ("SsYWoZGKkSYYxmkLE8z4F_shkaSvNGiJNfcf9XEuOhi3-l7NXflD7JnyzzvDAWcETeAXUqzzsiXqw2aoswvQKVxCl"
+             "-NLWmL80uZ-laf2La8N2FKnQ387_VU1NWFx6Dg3fa7MOyIgpcUmTEHTNZ-mgTKKC3B1fejo2rQqQD8psa76SYO"
+             "-GV3aqpFwaYQwm3ZN3BlSY1yMfhGXOm4cgtCH7fWgxr8_0reSVj-CEtYYWj8fyL5-URyjlRo2aSiYICeM")
+    data = {"xplayerSettings": {"sources": {"hls": [{"url": TOKEN, "label": "720p"}]}}}
+    js = J.dumps(data)
+    bs = chr(92)
+    plain = "<html><script>window.initials = %s;</script></html>" % js
+    variants = {
+        "plain": plain,
+        "entity": plain.replace("&", "&amp;").replace(chr(34), "&quot;"),
+        "backslash": plain.replace(chr(34), bs + chr(34)),
+        "unicode": plain.replace(chr(34), bs + "u0022"),
+    }
+    url = "https://xhamster.com/videos/x-abc"
+    for name, body in variants.items():
+        got = B.page_routes(url, time.time() + 3, None, body)
+        routes = [m for r, m in got["routes"] if r == "token"]
+        assert routes, "no token route out of the %s page" % name
+        assert routes[0].startswith("https://video-nss-h.xhcdn.com/"), routes[0]
+    bare = B.page_routes(url, time.time() + 3, None, plain.replace(TOKEN, ""))
+    assert not bare["routes"], "a page with no token still gave routes: %r" % (bare["routes"],)
+
+
+def t_the_probe_says_so_when_there_is_no_link():
+    """With no link on file the probe says it skipped, instead of testing a made-up page."""
+    saved = dict(B._READER_PROBE)
+    old = B._probe_url
+    try:
+        B._probe_url = lambda: ""
+        line = asyncio.run(asyncio.wait_for(B.reader_selfcheck(), 30))
+        assert "skipped" in line and "no-link-in-history" in line, line
+        assert B._READER_PROBE["line"] == line, "the skipped line was not kept"
+    finally:
+        B._probe_url = old
+        B._READER_PROBE.clear()
+        B._READER_PROBE.update(saved)
+
 def t_extractor_crash_falls_through():
     """A yt-dlp extractor crash is not the end: the page lane still gets the file."""
     srv, port = _crash_page_server()
@@ -3400,6 +3441,8 @@ def main():
     check("reader: the deploy probe answers the question", t_the_deploy_probe_answers_the_reader_question)
     check("reader: a fresh render follows an empty body", t_the_reader_asks_for_a_fresh_render_after_an_empty_body)
     check("reader: the phone page is the third try", t_the_reader_tries_the_phone_page_last)
+    check("reader: an escaped page still gives its routes", t_an_escaped_page_still_gives_its_routes)
+    check("reader: the probe skips without a link", t_the_probe_says_so_when_there_is_no_link)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)

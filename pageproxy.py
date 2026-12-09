@@ -80,11 +80,15 @@ def _fetch(tpl, hdr, url, timeout):
                                                  "Accept": "*/*", **hdr})
     t0 = time.time()
     got = {"ok": False, "status": 0, "bytes": 0, "error": "", "body": "",
-           "initials": False, "sources": 0, "script": 0, "head": ""}
+           "initials": False, "sources": 0, "script": 0, "head": "", "final": ""}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(MAX_BYTES).decode("utf-8", "replace")
             got["status"] = int(getattr(resp, "status", 0) or 0)
+            try:
+                got["final"] = str(resp.geturl() or "")
+            except Exception:  # noqa: BLE001
+                got["final"] = ""
     except Exception as e:  # noqa: BLE001
         got["error"] = "%s: %s" % (type(e).__name__, str(e)[:90])
         got["ms"] = int((time.time() - t0) * 1000)
@@ -128,6 +132,10 @@ def read(url, take, budget=9.0, report=None):
                      attempt["error"])
             continue
         attempt["validated"] = looks_real(body)
+        if attempt.get("final"):
+            log.info("reader %s asked for %s and landed on %s", name,
+                     urllib.parse.urlsplit(page).netloc,
+                     urllib.parse.urlsplit(attempt["final"]).netloc)
         if not attempt["validated"]:
             log.info("reader %s gave %d bytes for %s but not the page (challenge or stub)",
                      name, attempt["bytes"], urllib.parse.urlsplit(url).netloc)

@@ -214,7 +214,7 @@ def page_routes(url, deadline=None, headers=None, page=""):
     m = re.search(r'"versionId":"(p[0-9a-z]{6,})"', page)
     if m:
         add("bbc", _bbc_media(m.group(1)))
-    if "xhcdn" in page or '"sources"' in page:
+    if "xhcdn" in page or '"sources"' in page or "window.initials" in page:
         try:                            # some pages ship the stream url as a token, not a url
             import xhdecipher
             for u in xhdecipher.urls_in(page, limit=3):

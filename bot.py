@@ -8264,17 +8264,32 @@ _READER_PROBE = {"line": "", "at": 0.0}
 
 
 def _probe_url():
-    """The last link he really sent, so the probe answers the real question."""
-    try:
-        uid = _owner_uid()
-        links = [v for v in (_last_link(uid) or {}).values()
-                 if isinstance(v, str) and v.startswith("http")]
+    """A link he really sent: a probe against a page we invented proves nothing."""
+    links = []
+    try:                        # the last link he sent, for any id on file
+        with open(LASTLINK, encoding="utf-8") as fh:
+            data = json.load(fh) or {}
+        for per_user in (data.values() if isinstance(data, dict) else []):
+            if isinstance(per_user, dict):
+                links += [v for v in per_user.values()
+                          if isinstance(v, str) and v.startswith("http")]
+            elif isinstance(per_user, str) and per_user.startswith("http"):
+                links.append(per_user)
     except Exception:  # noqa: BLE001
-        links = []
+        pass
+    try:                        # then his own download history, newest last
+        uid = _owner_uid()
+        for row in dl_history_read(uid, limit=20) or []:
+            u = (row or {}).get("url") if isinstance(row, dict) else ""
+            if (isinstance(u, str) and u.startswith("http")
+                    and not u.lower().split("?")[0].endswith((".m3u8", ".mp4", ".mp3", ".m4a"))):
+                links.append(u)
+    except Exception:  # noqa: BLE001
+        pass
     for u in links:
         if "xhamster" in u:
             return u
-    return links[0] if links else "https://example.com/"
+    return links[-1] if links else ""
 
 
 async def reader_selfcheck():
@@ -8286,6 +8301,16 @@ async def reader_selfcheck():
     block, so it reaches a report without him running anything.
     """
     url = await asyncio.to_thread(_probe_url)
+    if not url:
+        line = "reader=skipped reason=no-link-in-history"
+        _READER_PROBE["line"] = line
+        _READER_PROBE["at"] = time.time()
+        log.warning("reader probe :: %s", line)
+        try:
+            ops_log("reader:probe", False, 0.0, line)
+        except Exception:  # noqa: BLE001
+            pass
+        return line
 
     def take(body):
         res = page_routes(url, time.time() + 4, None, body)
