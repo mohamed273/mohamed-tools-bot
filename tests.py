@@ -2930,7 +2930,7 @@ def t_plain_fallback_when_the_tool_fails():
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
 
-    async def run_ydl(args, timeout, on_line=None, url=""):
+    async def run_ydl(args, timeout, on_line=None, url="", should_stop=None):
         return (1, "ERROR: [generic] boom", False)
 
     async def dd(url, path, status, stop=None):
@@ -3958,12 +3958,130 @@ def t_a_master_gives_the_quality_card():
     return "3 heights with sizes, first button %s" % quals[0]["t"]
 
 
+def t_boot_does_not_load_what_only_one_feature_needs():
+    """A 256 MB plan: the modules a link job never touches must not load at boot."""
+    code = (
+        "import sys; sys.path.insert(0, %r)\n"
+        "def r():\n"
+        "    for l in open('/proc/self/status'):\n"
+        "        if l.startswith('VmRSS:'):\n"
+        "            return int(l.split()[1]) / 1024.0\n"
+        "    return 0.0\n"
+        "base = r()\n"
+        "import bot\n"
+        "heavy = [m for m in ('openpyxl', 'numpy', 'edge_tts', 'fitz', 'pymupdf',\n"
+        "                    'pytesseract', 'static_ffmpeg', 'qrcode') if m in sys.modules]\n"
+        "print('%%.1f|%%.1f|%%s' %% (base, r(), ','.join(heavy)))\n"
+    ) % HERE
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, (out.stderr or out.stdout)[-300:]
+    base, after, heavy = out.stdout.strip().splitlines()[-1].split("|")
+    assert not heavy, "these load at boot and a link job never uses them: %s" % heavy
+    grew = float(after) - float(base)
+    assert grew < 45, "import floor is %.1f MB, over the 45 MB budget" % grew
+    return "boot floor %.1f MB (+%.1f over bare python)" % (float(after), grew)
+
+
+def t_a_full_plan_is_one_line_not_a_dead_bot():
+    """Memory above the guard: one Arabic line with a next step, and no download starts."""
+    saved = {"rss": B._rss_mb, "grab": B._grab, "limit": B.RAM_LIMIT_MB,
+             "hist": B.dl_history_add}
+    started = {"grab": 0}
+
+    async def fake_grab(*a, **k):
+        started["grab"] += 1
+        return None, ""
+
+    class FakeMsg:
+        def __init__(self):
+            self.said = []
+
+        async def edit_text(self, text, *a, **k):
+            self.said.append(text)
+            return self
+
+    job = {"uid": UID, "link": {"url": "https://xhamster.com/videos/x", "title": "t",
+                                "site": "xhamster", "dur": 60.0}, "want": "v"}
+    status = FakeMsg()
+    try:
+        B.RAM_LIMIT_MB = 256
+        B._rss_mb = lambda: 240.0
+        B._grab = fake_grab
+        B.dl_history_add = lambda *a, **k: None      # no rows in his real history
+        assert B.ram_problem(), "240 MB of 256 should refuse a job"
+        asyncio.run(B._download_and_send(None, None, job, status, TMP, 1))
+        line = status.said[-1]
+        assert "ذاكرة" in line, line
+        assert any(ch in line for ch in "٠١٢٣٤٥٦٧٨٩"), "no Arabic-Indic digits: %r" % line
+        assert "جرّب تاني" in line or "جرب تاني" in line, "no next step: %r" % line
+        assert started["grab"] == 0, "the download started anyway"
+        B._rss_mb = lambda: 60.0
+        assert B.ram_problem() is None, "60 MB of 256 must not refuse a job"
+    finally:
+        B._rss_mb, B._grab, B.RAM_LIMIT_MB = saved["rss"], saved["grab"], saved["limit"]
+        B.dl_history_add = saved["hist"]
+    return "refused at 240/256 with one line, allowed at 60/256"
+
+
+def t_a_job_that_crosses_the_line_mid_download_stops():
+    """The guard reaches the yt-dlp child: it is killed, and he gets the line, not a crash."""
+    saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args", "_rss_mb")}
+    seen = {"asked": 0}
+
+    async def fake_run(args, timeout, on_line=None, url="", should_stop=None):
+        assert should_stop is not None, "the download path must pass the guard down"
+        while should_stop():
+            seen["asked"] += 1
+            return 1, "", True
+        return 0, "", False
+
+    link = {"url": "https://cdn.example/v/abc.m3u8", "title": "t", "site": "x",
+            "dur": 60.0, "hls": {"720": "https://cdn.example/v/abc_720.m3u8"}}
+    outdir = os.path.join(TMP, "ramstop")
+    shutil.rmtree(outdir, ignore_errors=True)
+    os.makedirs(outdir, exist_ok=True)
+    try:
+        B.run_ydl_smart = fake_run
+        B._ydl_site_args = lambda u: []
+        B._rss_mb = lambda: 250.0
+        path, err = asyncio.run(B._grab(link, "q720", outdir, 777, None))
+    finally:
+        B.run_ydl_smart = saved["run_ydl_smart"]
+        B._ydl_site_args = saved["_ydl_site_args"]
+        B._rss_mb = saved["_rss_mb"]
+    assert path is None, path
+    assert err and "ذاكرة" in err, err
+    assert seen["asked"] == 1, seen
+    return "child killed on the guard, line returned instead of a retry"
+
+
+def t_the_proxy_pool_is_capped():
+    """The pool is a list in memory: it keeps a bounded number of addresses."""
+    assert PL.POOL_MAX <= 2000, PL.POOL_MAX
+    saved = {"parse": PL.parse_pool, "write": PL._write_file}
+    wrote = {"n": 0}
+
+    def keep(name, text):
+        wrote["n"] += 1
+
+    try:
+        PL.parse_pool = lambda text: ["10.0.0.%d:80" % i for i in range(PL.POOL_MAX * 3)]
+        PL._write_file = keep                      # never touch the real pool on disk
+        rows = PL.pool(refresh=True)
+    finally:
+        PL.parse_pool, PL._write_file = saved["parse"], saved["write"]
+    assert wrote["n"] == 1, wrote
+    assert len(rows) == PL.POOL_MAX, len(rows)
+    return "pool capped at %d addresses" % PL.POOL_MAX
+
+
+
 def t_the_picked_height_is_the_file():
     """Choosing 720p downloads the 720p variant, not whatever happens to be biggest."""
     saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args")}
     seen = {}
 
-    async def fake_run(args, timeout, on_line=None, url=""):
+    async def fake_run(args, timeout, on_line=None, url="", should_stop=None):
         seen["args"], seen["url"] = list(args), url
         out = args[args.index("-o") + 1] % {"ext": "mp4"}
         with open(out, "wb") as f:
@@ -4159,6 +4277,10 @@ def main():
     check("proxy: a good exit is kept", t_the_good_exit_is_kept_for_next_time)
     check("proxy: a redirect is checked", t_a_proxy_redirect_is_checked)
     check("card: a master gives the qualities", t_a_master_gives_the_quality_card)
+    check("memory: boot loads no feature-only module", t_boot_does_not_load_what_only_one_feature_needs)
+    check("memory: a full plan is one line, not a dead bot", t_a_full_plan_is_one_line_not_a_dead_bot)
+    check("memory: a job that crosses the line stops", t_a_job_that_crosses_the_line_mid_download_stops)
+    check("memory: the proxy pool is capped", t_the_proxy_pool_is_capped)
     check("card: the picked height is the file", t_the_picked_height_is_the_file)
     check("card: av1 is labelled, h264 first", t_av1_is_labelled_and_never_the_default)
     check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)

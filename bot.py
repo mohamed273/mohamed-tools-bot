@@ -141,9 +141,14 @@ try:
     import telegram as _tg
 
     print("python-telegram-bot %s" % _tg.__version__, flush=True)
-    import edge_tts as _et
+    # Only the version line is wanted here. Importing edge-tts costs 23 MB of the
+    # plan's memory at boot and the voice feature imports it when it is used.
+    from importlib.metadata import version as _libver
 
-    print("edge-tts %s" % getattr(_et, "__version__", "?"), flush=True)
+    try:
+        print("edge-tts %s" % _libver("edge-tts"), flush=True)
+    except Exception:  # noqa: BLE001
+        print("edge-tts version unknown", flush=True)
 except Exception as _e:  # noqa: BLE001
     print("library import problem: %r" % (_e,), flush=True)
 
@@ -2097,6 +2102,12 @@ async def handle_link(update, ctx, url):
         log.warning("blocked link from %s: %s", getattr(update.effective_user, "id", "?"), url[:120])
         await msg.reply_text(why)
         return
+    why = ram_problem()
+    if why:
+        # A resolve holds the proxy sweep and a download on top of it. At this level
+        # of memory the job would die halfway, so he gets the line before it starts.
+        await msg.reply_text(why)
+        return
     site = site_name(url)
     status = await msg.reply_text("بفتح اللينك... 🔗")
     how = "tiktok"
@@ -2321,7 +2332,22 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
             return None, "التنزيل قطع. جرّب تاني."
     else:
         outtmpl = os.path.join(outdir, "lnk_%s.%%(ext)s" % stamp)
-        state = {"pct": -10.0, "at": 0.0}
+        state = {"pct": -10.0, "at": 0.0, "ram": False, "ram_at": 0.0}
+
+        def _out_of_memory():
+            """Stop the child before the host kills the bot for it.
+
+            Read at most once a second: this box has a quarter of a vCPU and yt-dlp
+            prints a line far more often than that.
+            """
+            now = time.time()
+            if now - state["ram_at"] < 1.0:
+                return False
+            state["ram_at"] = now
+            if _rss_mb() > RAM_LIMIT_MB * RAM_GUARD:
+                state["ram"] = True
+                return True
+            return False
 
         async def on_line(line):
             hit = re.search(r"\[download\]\s+([\d.]+)%", line)
@@ -2342,7 +2368,8 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
             fmt = "b" if target != link["url"] else _ydl_format(target, want, q)
             args = (["-f", fmt,
                      "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [target])
-        rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=target)
+        rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=target,
+                                              should_stop=_out_of_memory)
         made = []
         for name in sorted(os.listdir(outdir)):
             if name.startswith("lnk_%s." % stamp):
@@ -2353,6 +2380,10 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
                     made.append(p)
         if not made:
             log.warning("download failed rc=%s killed=%s :: %s", rc, killed, (out or "")[-500:])
+            if state["ram"]:
+                # It was killed for memory, not for the site: retrying would only
+                # fill the plan again, so he gets the line that has a next step in it.
+                return None, ram_line()
             path = await _plain_fallback(link["url"], outdir, stamp, status, stop)
             if not path:
                 return None, ydl_reason(out, "timeout" if killed else "error", site)
@@ -2510,6 +2541,25 @@ async def sweep_stale_downloads(app):
                     pass
 
 
+def ram_line():
+    """One short line when the plan's memory is full, with the next step in it."""
+    return ("ذاكرة السيرفر اتملت (%s من %s ميجا).\n"
+            "استنى دقيقة وجرّب تاني، أو ابعت فيديو أقصر وأنا أكمّله."
+            % (_ar(int(_rss_mb())), _ar(RAM_LIMIT_MB)))
+
+
+def ram_problem():
+    """None when there is room to start a job, or the line he should read instead."""
+    try:
+        now_mb = _rss_mb()
+    except Exception:  # noqa: BLE001
+        return None
+    if now_mb > RAM_LIMIT_MB * RAM_GUARD:
+        log.warning("job refused: memory at %.0f MB of %d", now_mb, RAM_LIMIT_MB)
+        return ram_line()
+    return None
+
+
 def free_space_problem():
     """None when there is room for a job, or the line he should read instead."""
     try:
@@ -2616,8 +2666,13 @@ async def do_link_download(update, ctx, want, jid=None):
 
 async def _download_and_send(update, ctx, job, status, outdir, stamp):
     """Grab, fit under 50 MB, upload. Holds a job slot for its whole run."""
-    msg = update.callback_query.message if update.callback_query else update.effective_message
     link = job["link"]
+    why = ram_problem()
+    if why:
+        dl_history_add(job.get("uid"), link, "failed", note="ram")
+        await edit_status(status, why)
+        return
+    msg = update.callback_query.message if update.callback_query else update.effective_message
     want = job["want"]
     dur = float(link.get("dur") or 0)
     title = (link.get("title") or "").strip()
@@ -5437,6 +5492,7 @@ RES_STATE = os.path.join(WORK, "res_state.json")
 RAM_LIMIT_MB = int(os.environ.get("RAM_LIMIT_MB", "256"))
 DISK_LIMIT_MB = int(os.environ.get("DISK_LIMIT_MB", "3000"))
 RAM_WARN = 0.80                     # warn at 80% of the plan's memory
+RAM_GUARD = float(os.environ.get("RAM_GUARD_PCT", "0.85"))  # refuse a job above this
 DISK_WARN = 0.85                    # warn at 85% of the /data budget
 RES_EVERY = int(os.environ.get("RES_CHECK_SECONDS", "300"))
 _work_mb_cache = {"t": 0.0, "mb": 0.0}
@@ -5800,7 +5856,7 @@ def fm_home_text(uid):
             what = row.get("title") or row.get("site") or row.get("url") or "لينك"
             lines.append("%s %s · %s" % (
                 mark, _cut(what, 42),
-                time.strftime("%d/%m %H:%M", time.localtime(row.get("t") or 0))))
+                _ar(time.strftime("%d/%m %H:%M", time.localtime(row.get("t") or 0)))))
     info = storage_info()
     if info.get("free"):
         lines.append("")

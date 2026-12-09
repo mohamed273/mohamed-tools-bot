@@ -149,8 +149,13 @@ async def _drain(proc, deadline):
         total += len(chunk)
 
 
-async def run_ydl(args, timeout, on_line=None):
-    """Run yt-dlp, stream its output, and never leave a stray process behind."""
+async def run_ydl(args, timeout, on_line=None, should_stop=None):
+    """Run yt-dlp, stream its output, and never leave a stray process behind.
+
+    should_stop, when given, is polled between output lines: True kills the child
+    and comes back as killed, which is how a job that runs the plan out of memory
+    stops before the host kills the whole bot.
+    """
     log.info("yt-dlp %s", " ".join(str(a) for a in args)[:300])
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -172,6 +177,14 @@ async def run_ydl(args, timeout, on_line=None):
                 killed = True
                 proc.kill()
                 break
+            if should_stop is not None:
+                try:
+                    if should_stop():
+                        killed = True
+                        proc.kill()
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 raw = await asyncio.wait_for(proc.stdout.readline(), timeout=min(left, 30))
             except asyncio.TimeoutError:
@@ -211,15 +224,16 @@ async def run_ydl(args, timeout, on_line=None):
     return proc.returncode, "\n".join(lines), killed
 
 
-async def run_ydl_smart(args, timeout, on_line=None, url=""):
+async def run_ydl_smart(args, timeout, on_line=None, url="", should_stop=None):
     """Run yt-dlp; if the site refused the plain client, try once more as Chrome."""
-    rc, out, killed = await run_ydl(args, timeout, on_line)
+    rc, out, killed = await run_ydl(args, timeout, on_line, should_stop)
     low = (out or "").lower()
     refused = any(hint in low for hint in IMPERSONATE_HINTS)
     if killed or not refused or "--impersonate" in args or not _impersonate_ok():
         return rc, out, killed
     log.info("site refused the plain client, retrying as a browser: %s", (url or "")[:90])
-    return await run_ydl(["--impersonate", "chrome"] + list(args), timeout, on_line)
+    return await run_ydl(["--impersonate", "chrome"] + list(args), timeout, on_line,
+                         should_stop)
 
 
 async def ydl_probe(url):

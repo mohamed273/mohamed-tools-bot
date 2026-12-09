@@ -2,12 +2,14 @@
 
 Moved out of bot.py without changes. Pure functions over openpyxl sheets; the
 editing engine and the Arabic screens stay in bot.py.
+
+openpyxl is imported inside the functions that need it, never at module level:
+the bot imports this module at boot, and openpyxl with numpy behind it is 43 MB
+of the plan's memory that a link job never touches.
 """
 import logging
 import re
 import time
-
-from openpyxl.utils import column_index_from_string
 
 from fmt import num as _num, fmt_num as _fmt_num
 from oplog import ops_log

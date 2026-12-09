@@ -47,6 +47,7 @@ POOL_SOURCES = (
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
 )
 CHECKED = 300                # the part of the pool that comes from checked lists
+POOL_MAX = 1200              # addresses kept: a sweep only ever dials CHECKED of them
 POOL_FILE = "proxy_pool.txt"
 WINNERS_FILE = "proxy_winners.json"
 GOOD_FILE = "proxy_good.json"
@@ -129,7 +130,7 @@ def pool(refresh=False):
         except Exception as e:  # noqa: BLE001
             log.info("proxy list %s failed :: %s",
                      urllib.parse.urlsplit(src).netloc, str(e)[:90])
-    found = list(dict.fromkeys(found))
+    found = list(dict.fromkeys(found))[:POOL_MAX]
     if found:
         _write_file(POOL_FILE, "\n".join(found) + "\n")
     return found
