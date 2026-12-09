@@ -2864,10 +2864,11 @@ class _FakeStatus:
 def t_gallery_takes_a_slot_and_stops_at_the_cap():
     """A gallery is a download: it waits for a slot, and the size cap stops it mid-way."""
     saved = {"lock": B.JOB_LOCK, "dd": B.download_direct, "cap": B.GALLERY_TOTAL_BYTES}
-    calls = []
+    calls, labels = [], []
 
-    async def dd(url, path, status, stop=None):
+    async def dd(url, path, status, stop=None, label="بنزّل"):
         calls.append(url)
+        labels.append(label)
         with open(path, "wb") as fh:
             fh.write(b"\0" * (40 * 1024 * 1024))
 
@@ -2887,6 +2888,8 @@ def t_gallery_takes_a_slot_and_stops_at_the_cap():
     try:
         asyncio.run(go())
         assert len(calls) == 2, "the size cap did not stop the gallery: %d files" % len(calls)
+        assert all("من" in lb for lb in labels), \
+            "a gallery item did not say which one it is: %r" % labels
     finally:
         B.JOB_LOCK = saved["lock"]
         B.download_direct = saved["dd"]
@@ -4213,6 +4216,121 @@ def t_an_upload_failure_names_its_cause():
 
 
 
+def t_progress_is_read_not_invented():
+    """Every number comes off the downloader; no total means no percentage."""
+    line = "[download]  45.3% of ~  121.55MiB at    2.34MiB/s ETA 00:38"
+    hit = B._DL_LINE.search(line)
+    assert hit, "yt-dlp's own progress line did not parse: %r" % line
+    pct = float(hit.group(1))
+    total = float(hit.group(2)) * B._DL_UNITS.get(hit.group(3), 1)
+    speed = float(hit.group(4)) * B._DL_UNITS.get(hit.group(5), 1)
+    assert abs(pct - 45.3) < 0.01, pct
+    assert abs(total / 1048576.0 - 121.55) < 0.01, total
+    assert abs(speed / 1048576.0 - 2.34) < 0.01, speed
+    assert B._eta_secs(hit.group(6)) == 38, hit.group(6)
+    assert B._eta_secs("01:00:38") == 3638, "an hour-long ETA"
+    shown = B._prog_line(pct, total * pct / 100.0, total, speed, 38)
+    assert "٤٥٪" in shown and "من" in shown and "/ث" in shown, shown
+    assert "فاضل" in shown, shown
+    # the site does not say how big it is: bytes and speed, never a made-up bar
+    unknown = B._prog_line(None, 12.5 * 1048576.0, 0, 1.1 * 1048576.0)
+    assert "٪" not in unknown and "١٢.٥" in unknown and "/ث" in unknown, unknown
+    first = B._prog_line(None, 3 * 1048576.0, 0, 0)
+    assert "٪" not in first and "ميجا" in first, first
+    return "real fields off yt-dlp's line, no percentage without a total"
+
+
+def t_progress_falls_back_to_the_bytes_on_disk():
+    """No total from the site: bytes on disk, and the disk goes quiet once a percent shows."""
+    d = os.path.join(TMP, "diskprog")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    part = os.path.join(d, "lnk_1.mp4.part")
+
+    class Live:
+        def __init__(self):
+            self.last, self.said = "", []
+
+        async def say(self, text, force=False):
+            self.last = text
+            self.said.append(text)
+
+    async def go():
+        saved = B.PROGRESS_EVERY
+        B.PROGRESS_EVERY = 0.05
+        live = Live()
+        task = asyncio.create_task(B._disk_progress(d, "lnk_1.", live))
+        try:
+            for step in range(3):
+                with open(part, "ab") as fh:
+                    fh.write(b"\0" * (2 * 1024 * 1024))
+                await asyncio.sleep(0.65)          # the watcher's own floor is one second
+            said_while_unknown = list(live.said)
+            live.last = "بنزّل... ٤٥٪ ⏳"          # a real percentage took over the message
+            before = len(live.said)
+            with open(part, "ab") as fh:
+                fh.write(b"\0" * (2 * 1024 * 1024))
+            await asyncio.sleep(1.3)
+            return said_while_unknown, len(live.said) - before
+        finally:
+            task.cancel()
+            B.PROGRESS_EVERY = saved
+
+    said, after = asyncio.run(go())
+    assert said, "the disk watcher never spoke while the size was unknown"
+    assert not any("٪" in t for t in said), "it invented a percentage: %r" % said
+    assert any("ميجا" in t for t in said), said
+    assert after == 0, "the disk watcher kept overwriting a real percentage (%d edits)" % after
+    return "bytes on disk when the site hides the size, silent once a percent arrives"
+
+
+def t_progress_edits_are_throttled_and_never_break_the_job():
+    """One edit per window, a refused edit mutes the ticker, and the text stays honest."""
+    class Status:
+        def __init__(self, fail=False):
+            self.said, self.fail = [], fail
+
+        async def edit_text(self, text, *a, **k):
+            if self.fail:
+                raise RuntimeError("Too Many Requests: retry after 7")
+            self.said.append(text)
+            return self
+
+    async def run():
+        st = Status()
+        live = B._Live(st, every=0.0)
+        for _ in range(3):
+            await live.say("بنزّل... ١٠٪ ⏳")
+        assert len(st.said) == 1, "the same text was edited %d times" % len(st.said)
+        tight = B._Live(st, every=30.0)
+        await tight.say("بنزّل... ٢٠٪ ⏳")
+        await tight.say("بنزّل... ٢١٪ ⏳")
+        await tight.say("بنزّل... ٢٢٪ ⏳", force=True)
+        assert len(st.said) == 3, st.said
+        bad = Status(fail=True)
+        muted = B._Live(bad, every=0.0)
+        for _ in range(3):
+            await muted.say("بنزّل... ٣٠٪ ⏳")      # must not raise
+        assert muted.muted, "a refused edit did not mute the ticker"
+        tick = Status()
+        task = asyncio.create_task(B._upload_ticker(tick))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert tick.said and "بنرفع" in tick.said[0], tick.said
+        assert "٪" not in tick.said[0], "the upload drew a bar it cannot know: %r" % tick.said[0]
+        return True
+
+    assert asyncio.run(run())
+    src = open(B.__file__, encoding="utf-8").read()
+    assert "_watch_progress(state, status, label)" in src, "the label is not passed through"
+    assert 'label="بنزّل %s من %s"' in src, "a gallery item does not say which one it is"
+    return "one edit per window, mute instead of raise, upload shows elapsed only"
+
+
 def t_the_picked_height_is_the_file():
     """Choosing 720p downloads the 720p variant, not whatever happens to be biggest."""
     saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args")}
@@ -4421,6 +4539,9 @@ def main():
     check("memory: the ceiling is read, not guessed", t_the_memory_ceiling_is_read_not_guessed)
     check("boot: a loop exists before polling", t_a_loop_exists_before_polling)
     check("upload: a failure retries and names its cause", t_an_upload_failure_names_its_cause)
+    check("progress: read, not invented", t_progress_is_read_not_invented)
+    check("progress: bytes on disk when the size is hidden", t_progress_falls_back_to_the_bytes_on_disk)
+    check("progress: throttled, muted, honest", t_progress_edits_are_throttled_and_never_break_the_job)
     check("card: the picked height is the file", t_the_picked_height_is_the_file)
     check("card: av1 is labelled, h264 first", t_av1_is_labelled_and_never_the_default)
     check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)

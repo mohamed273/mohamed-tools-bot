@@ -847,17 +847,129 @@ def _download_to(url, path, state, stop=None):
     return state["got"]
 
 
-async def _watch_progress(state, status):
-    while True:
-        await asyncio.sleep(4)
+PROGRESS_EVERY = float(os.environ.get("PROGRESS_SECONDS", "4"))
+
+
+class _Live:
+    """One status message, edited at most once every PROGRESS_EVERY seconds.
+
+    A progress line must never cost the job: the first failed or rate-limited edit
+    mutes the object for the rest of the job and the last text stays on screen.
+    """
+
+    def __init__(self, status, every=None):
+        self.status = status
+        self.every = PROGRESS_EVERY if every is None else every
+        self.at = 0.0
+        self.muted = False
+        self.last = ""
+
+    async def say(self, text, force=False):
+        if self.muted or not text or text == self.last:
+            return
+        now = time.time()
+        if not force and now - self.at < self.every:
+            return
+        self.at = now
+        self.last = text
         try:
-            if state.get("total"):
-                pct = int(100 * state["got"] / state["total"])
-                await edit_status(status, "بنزّل... %d%% ⏳" % pct)
-            elif state.get("got"):
-                await edit_status(status, "بنزّل... %s 📥" % mb(state["got"]))
-        except Exception:  # noqa: BLE001
-            pass
+            await self.status.edit_text(text)
+        except Exception as e:  # noqa: BLE001
+            name = type(e).__name__
+            if name == "BadRequest" and "not modified" in str(e).lower():
+                return
+            self.muted = True
+            log.info("progress edits muted (%s): %s", name, str(e)[:120])
+
+
+_DL_UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4,
+             "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4}
+_DL_LINE = re.compile(
+    r"\[download\]\s+([\d.]+)%\s+of\s+~?\s*([\d.]+)\s*([KMGT]?i?B)"
+    r"(?:\s+at\s+([\d.]+)\s*([KMGT]?i?B)/s)?(?:\s+ETA\s+([\d:]+))?")
+_PROCESS_MARKS = ("[Merger]", "[FixupM3u8]", "[ExtractAudio]", "[VideoRemuxer]",
+                  "[VideoConvertor]", "[Metadata]")
+
+
+def _eta_secs(text):
+    if not text:
+        return 0
+    parts = [int(p) for p in str(text).split(":") if p.isdigit()]
+    if not parts:
+        return 0
+    secs = 0
+    for part in parts:
+        secs = secs * 60 + part
+    return secs
+
+
+def _prog_line(pct, got, total, speed=0.0, eta=0, label="بنزّل"):
+    """The download line. A percentage only when there is a real total to divide by."""
+    bits = []
+    if total and pct is not None:
+        bits.append("%s٪" % _ar(int(pct)))
+        bits.append("%s من %s" % (_ar(mb(got)), _ar(mb(total))))
+    elif got:
+        bits.append(_ar(mb(got)))
+    if speed:
+        bits.append("%s/ث" % _ar(mb(speed)))
+    if eta:
+        bits.append("فاضل %s" % _ar(hms(eta)))
+    return ("%s... " % label) + " · ".join(bits) + " ⏳"
+
+
+async def _watch_progress(state, status, label="بنزّل"):
+    """Bytes on disk, when the downloader cannot say how far along it is."""
+    live = _Live(status)
+    last_got, last_at = 0, time.time()
+    while True:
+        await asyncio.sleep(max(1.0, PROGRESS_EVERY))
+        got, total = int(state.get("got") or 0), int(state.get("total") or 0)
+        now = time.time()
+        speed = (got - last_got) / max(0.5, now - last_at)
+        last_got, last_at = got, now
+        pct = (100.0 * got / total) if total else None
+        eta = int((total - got) / speed) if (total and speed > 1) else 0
+        await live.say(_prog_line(pct, got, total, speed, eta, label))
+
+
+async def _disk_progress(outdir, prefix, live):
+    """When the downloader will not say how far along it is, read the bytes on disk.
+
+    Silent whenever a real percentage has already reached the message, so the two
+    never fight over it; speed is floored at zero because a merge restarts the count.
+    """
+    last_got, last_at = 0, time.time()
+    while True:
+        await asyncio.sleep(max(1.0, PROGRESS_EVERY))
+        got = 0
+        try:
+            names = os.listdir(outdir)
+        except OSError:
+            return
+        for name in names:
+            if name.startswith(prefix):
+                try:
+                    got += os.path.getsize(os.path.join(outdir, name))
+                except OSError:
+                    pass
+        now = time.time()
+        speed = max(0.0, (got - last_got) / max(0.5, now - last_at))
+        last_got, last_at = got, now
+        if "٪" in (live.last or ""):
+            continue
+        if got:
+            await live.say(_prog_line(None, got, 0, speed))
+
+
+async def _upload_ticker(status, label="بنرفع على تيليجرام"):
+    """Telegram reports no bytes on the wire, so show elapsed time: honest, not a bar."""
+    live = _Live(status)
+    started = time.time()
+    await live.say("%s... ⏱ %s" % (label, _ar(hms(0))), force=True)
+    while True:
+        await asyncio.sleep(max(2.0, PROGRESS_EVERY))
+        await live.say("%s... ⏱ %s" % (label, _ar(hms(time.time() - started))))
 
 
 # --------------------------------------------------------------------------
@@ -932,7 +1044,7 @@ def _drop_partial(path):
         pass
 
 
-async def download_direct(url, path, status, stop=None):
+async def download_direct(url, path, status, stop=None, label="بنزّل"):
     """Stream a resolved media URL to disk, updating the message as it goes.
 
     With SEG_CONNS above 1 and a server that advertises byte ranges, the file is
@@ -944,7 +1056,7 @@ async def download_direct(url, path, status, stop=None):
     if why:
         raise ValueError(why)
     state = {"got": 0, "total": 0}
-    watcher = asyncio.create_task(_watch_progress(state, status))
+    watcher = asyncio.create_task(_watch_progress(state, status, label))
     try:
         target = await asyncio.to_thread(dlseg.probe, url)
         plan = dlseg.plan(target)
@@ -2074,7 +2186,6 @@ async def send_gallery(update, ctx, link, status):
     outdir = os.path.join(WORK, str(update.effective_user.id),
                           "gal_%d_%s" % (stamp, os.urandom(2).hex()))
     os.makedirs(outdir, exist_ok=True)
-    quiet = _Quiet()
     paths, total = [], 0
     async with JOB_LOCK:                  # a gallery is a download too: it takes a slot
         for i, u in enumerate(urls):
@@ -2084,7 +2195,8 @@ async def send_gallery(update, ctx, link, status):
             ext = os.path.splitext(u.split("?")[0])[1].lower() or ".jpg"
             path = os.path.join(outdir, "g_%s_%d%s" % (stamp, i, ext))
             try:
-                await download_direct(u, path, status if i == 0 else quiet)
+                await download_direct(u, path, status,
+                                      label="بنزّل %s من %s" % (_ar(i + 1), _ar(len(urls))))
                 size = os.path.getsize(path)
                 if size > 0:
                     paths.append(path)
@@ -2094,7 +2206,6 @@ async def send_gallery(update, ctx, link, status):
     if not paths:
         await edit_status(status, "لقيت اللينكات بس التنزيل فشل. جرّب تاني.")
         return
-    await edit_status(status, "بنرفع على تيليجرام... 📤")
     handles = []
     try:
         if len(paths) == 1:
@@ -2374,18 +2485,23 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
                 return True
             return False
 
+        live = _Live(status)
+
         async def on_line(line):
-            hit = re.search(r"\[download\]\s+([\d.]+)%", line)
-            if not hit:
+            hit = _DL_LINE.search(line)
+            if hit:
+                pct = float(hit.group(1))
+                total = float(hit.group(2)) * _DL_UNITS.get(hit.group(3), 1)
+                speed = float(hit.group(4) or 0) * _DL_UNITS.get(hit.group(5) or "B", 1)
+                await live.say(_prog_line(pct, total * pct / 100.0, total, speed,
+                                          _eta_secs(hit.group(6))))
                 return
-            pct = float(hit.group(1))
-            now = time.time()
-            if pct - state["pct"] >= 10 and now - state["at"] > 3:
-                state["pct"], state["at"] = pct, now
-                await edit_status(status, "بنزّل... %d%% ⏳" % int(pct))
+            if line.strip().startswith(_PROCESS_MARKS):
+                # merging, remuxing, pulling the audio out: no total to divide by
+                await live.say("بجهّز الملف... ⏳", force=True)
 
         common = (_ydl_site_args(target)
-                  + ["--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl])
+                  + ["--newline", "--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl])
         if want == "a":
             args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [target]
         else:
@@ -2393,8 +2509,12 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
             fmt = "b" if target != link["url"] else _ydl_format(target, want, q)
             args = (["-f", fmt,
                      "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [target])
-        rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=target,
-                                              should_stop=_out_of_memory)
+        disk = asyncio.create_task(_disk_progress(outdir, "lnk_%s." % stamp, live))
+        try:
+            rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=target,
+                                                  should_stop=_out_of_memory)
+        finally:
+            disk.cancel()
         made = []
         for name in sorted(os.listdir(outdir)):
             if name.startswith("lnk_%s." % stamp):
@@ -2678,7 +2798,7 @@ async def do_link_download(update, ctx, want, jid=None):
     job_mark(update.effective_user.id, jid, link)
     stamp = int(time.time())
     note = (link or {}).get("note") or ""
-    status = await msg.reply_text("بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)"
+    status = await msg.reply_text("بجيب اللينك... ⏳ (ممكن ياخد دقيقة أو اتنين)"
                                   + (("\n" + note) if note else ""),
                                   reply_markup=kb_job(jid))
     job["status"] = status
@@ -2690,7 +2810,7 @@ async def do_link_download(update, ctx, want, jid=None):
             await _job_card_done(status, jid, "اتلغى ✖️ — ابعت اللينك تاني وقت ما تحب.")
             return
         job["state"] = "running"
-        await edit_status(status, "بنزّل... ⏳ (ممكن ياخد دقيقة أو اتنين)", markup=kb_job(jid))
+        await edit_status(status, "بنزّل... ⏳", markup=kb_job(jid))
         await _download_and_send(update, ctx, job, status, outdir, stamp)
     except asyncio.CancelledError:
         job["state"] = "cancelled"
@@ -2785,7 +2905,6 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
         dl_history_add(job.get("uid"), link, "failed", path=path, size=size, note="big")
         return
 
-    await edit_status(status, "بنرفع على تيليجرام... 📤")
     real_dur = int(info.get("duration") or dur or 0)
     ctx.user_data["media"] = {
         "path": path, "kind": "audio" if want == "a" else "video",
@@ -2805,6 +2924,7 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
                                       supports_streaming=True, reply_markup=kb_video())
 
     err = None
+    ticker = asyncio.create_task(_upload_ticker(status))
     try:
         await _retry_net(send_it, tries=3, pause=3.0)
     except Exception as e:  # noqa: BLE001
@@ -2812,6 +2932,8 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
         # Name the class and Telegram's own words: "upload failed" alone tells
         # nobody whether it was the link, the file or the API.
         log.exception("upload failed (%s): %s", type(e).__name__, str(e)[:300])
+    finally:
+        ticker.cancel()
     if err is not None:
         await edit_status(status, "نزّلته بس الرفع على تيليجرام فشل.\n" + _upload_note(err))
         dl_history_add(job.get("uid"), link, "failed", path=path, size=size,
