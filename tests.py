@@ -5480,6 +5480,71 @@ print("VERDICT " + json.dumps({"max_out_mb": B.MAX_OUT // 1048576,
     return "80 MB goes out as a video at a 1900 MB ceiling, no host, no split"
 
 
+def t_a_button_is_acked_before_any_work():
+    """The ack is the first thing on every button, and a late or refused ack must not
+    stop the button from doing its job - that was a real failure on his phone."""
+    from telegram.error import BadRequest
+    events = []
+
+    class Msg:
+        async def reply_text(self, text, *a, **k):
+            events.append("reply")
+            return self
+
+    class Q:
+        data = "help:cmds"
+        message = Msg()
+
+        async def answer(self, *a, **k):
+            events.append("answer")
+
+    class QLate(Q):
+        async def answer(self, *a, **k):
+            events.append("answer")
+            raise BadRequest("Query is too old and response timeout expired or "
+                             "query ID is invalid")
+
+    def run(q):
+        events.clear()
+        upd = type("U", (), {"callback_query": q})()
+        ctx = type("C", (), {"user_data": {}})()
+        asyncio.run(B.on_callback(upd, ctx))
+        return list(events)
+
+    got = run(Q())
+    assert got[:2] == ["answer", "reply"], got
+    # the answer came first, before a single line of work
+    assert got[0] == "answer", got
+
+    # the same press, answered too late: the work still happens, nothing raises
+    late = run(QLate())
+    assert late[0] == "answer" and "reply" in late, late
+
+    # a second answer on the same press is swallowed by the shared helper
+    class QTwice(Q):
+        def __init__(self):
+            self.calls = 0
+
+        async def answer(self, *a, **k):
+            self.calls += 1
+            events.append("answer")
+            if self.calls > 1:
+                raise BadRequest("query is too old")
+
+    twice = QTwice()
+    asyncio.run(B.ack(twice))
+    asyncio.run(B.ack(twice))
+    assert twice.calls == 2 and events[-2:] == ["answer", "answer"], events
+
+    # and the error handler keeps it to one log line: it never raises, so a rejected
+    # answer cannot reach the polling loop
+    class Ctx:
+        error = BadRequest("Query is too old and response timeout expired")
+
+    asyncio.run(B.on_error(type("U", (), {"effective_message": None})(), Ctx()))
+    return "acked first, and a refused or repeated ack never stops the button"
+
+
 def t_the_local_api_is_off_until_asked():
     """A local Bot API server only when the variable is set: the cloud default keeps the
     same base url, the same file url and local_mode off."""
@@ -6299,6 +6364,7 @@ def main():
     check("upload: the download lane takes the link", t_the_download_lane_takes_the_link_and_the_parts)
     check("ceiling: 80 MB takes the link when cloud", t_the_same_file_takes_the_link_without_the_local_server)
     check("ceiling: 80 MB goes native when local", t_a_big_file_goes_native_when_the_local_server_is_on)
+    check("buttons: acked before the work", t_a_button_is_acked_before_any_work)
     check("local api: off until asked", t_the_local_api_is_off_until_asked)
     check("local api: a termux path is mapped", t_a_termux_path_is_mapped_for_the_bot)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)

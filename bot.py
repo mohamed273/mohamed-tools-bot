@@ -423,6 +423,21 @@ async def _retry_net(make, tries=3, pause=2.0):
     raise last
 
 
+async def ack(q, *args, **kwargs):
+    """Answer a button press, and never let a late or repeated answer stop the work.
+
+    Telegram rejects an answer that arrives more than about 15 seconds after the
+    tap ("query is too old"), and it rejects a second answer on the same press.
+    Neither is the user's fault and neither may stop the button from doing its job,
+    so both are logged and swallowed.
+    """
+    try:
+        return await q.answer(*args, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        log.info("callback answer skipped (%s): %s", type(e).__name__, str(e)[:120])
+        return None
+
+
 async def edit_status(msg, text, markup=None):
     async def go():
         if markup is None:
@@ -1787,10 +1802,7 @@ def kb_fail():
 async def on_fail_details(update, ctx):
     """Hand back the last failure's block as plain text, never as an image."""
     q = update.callback_query
-    try:
-        await q.answer()
-    except Exception:  # noqa: BLE001
-        pass
+    await ack(q)
     uid = update.effective_user.id if update.effective_user else 0
     block = _FAIL_BLOCKS.get(uid) or ""
     if not block:
@@ -8016,7 +8028,9 @@ async def do_info(update, ctx):
 
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    # ack first, before a single line of work: Telegram wants it within seconds of
+    # the tap, and a late or duplicate answer must not stop the button working
+    await ack(q)
     data = q.data or ""
     m = ctx.user_data.get("media")
     msg = q.message
