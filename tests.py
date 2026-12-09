@@ -1733,6 +1733,86 @@ def t_boot_registers():
     return "%d handler(s) registered, every callback resolves" % len(handlers)
 
 
+def t_a_conflict_keeps_the_bot_alive():
+    """A Conflict is counted and survived, never raised, and he hears about it once."""
+    from telegram.error import Conflict
+    sent = []
+
+    class Bot:
+        async def send_message(self, chat, text, **k):
+            sent.append((chat, text))
+            return None
+
+    class App:
+        bot = Bot()
+
+    async def go():
+        B._NET.update({"conflicts": 0, "fails": 0, "noticed_at": 0.0})
+        saved = B._owner_uid
+        B._owner_uid = lambda: 770001
+        try:
+            exc = Conflict("terminated by other getUpdates request")
+            B._poll_error(exc, App())                  # must not raise
+            assert B._NET["conflicts"] == 1, B._NET
+            assert not sent, "he was told before it had lasted a moment"
+            B._poll_error(exc, App())
+            B._poll_error(exc, App())                  # third: the line goes out
+            await asyncio.sleep(0.05)
+            assert len(sent) == 1, sent
+            assert "نسخة تانية" in sent[0][1], sent
+            B._poll_error(exc, App())                  # inside the quiet window
+            await asyncio.sleep(0.05)
+            assert len(sent) == 1, "the notice repeated inside its own window"
+            await B._net_ok(None, None)                # a real update arrived
+            assert B._NET["conflicts"] == 0, B._NET
+        finally:
+            B._owner_uid = saved
+
+    asyncio.run(go())
+    B._NET["fails"] = 0
+    B._poll_error(RuntimeError("boom"))                # any other failure: counted, no raise
+    assert B._NET["fails"] == 1, B._NET
+    return "Conflict survived, one Arabic line once it persists, the count resets"
+
+
+def t_polling_restarts_instead_of_leaving_him_deaf():
+    """A crash out of run_polling restarts polling at 5 s then 15 s; a clean stop is respected."""
+    calls, sleeps = [], []
+
+    class App:
+        def __init__(self, n):
+            self.n = n
+
+        def run_polling(self, **k):
+            calls.append(k.get("error_callback") is not None)
+            if self.n < 2:
+                raise RuntimeError("polling died %d" % self.n)
+            return None
+
+    seq = iter([0, 1, 2])
+    saved = (B.build_app, B.time.sleep)
+    B.build_app = lambda *a, **k: App(next(seq))
+    B.time.sleep = lambda secs: sleeps.append(secs)
+    try:
+        B._poll_until_stopped()
+    finally:
+        B.build_app, B.time.sleep = saved
+    assert len(calls) == 3, calls
+    assert sleeps == [5, 15], sleeps
+    assert all(calls), "run_polling was started without our error callback"
+    return "restarted at 5 s then 15 s, and stopped on a clean return"
+
+
+def t_the_app_has_an_error_handler():
+    """PTB's 'No error handlers are registered' line is gone, and recovery is watched."""
+    app = B.build_app("123456:TESTTOKEN")
+    assert app.error_handlers, "no error handler registered"
+    names = [getattr(cb, "__name__", "?") for cb in app.error_handlers]
+    assert "on_error" in names, names
+    assert -1 in app.handlers, "no group -1 hook to notice polling recovering"
+    return "on_error registered, recovery hook on every update"
+
+
 def t_failure_codes():
     """Every kind of failure gets its own fixed code, and nothing else invents one."""
     F = B.failures
@@ -4414,6 +4494,9 @@ def main():
 
     check("boot: cold start builds and registers", t_boot_registers)
     check("backup: makes and restores", t_backup_roundtrip)
+    check("polling: a Conflict keeps the bot alive", t_a_conflict_keeps_the_bot_alive)
+    check("polling: restarts instead of leaving him deaf", t_polling_restarts_instead_of_leaving_him_deaf)
+    check("polling: an error handler is registered", t_the_app_has_an_error_handler)
     check("link: each failure has its own code", t_failure_codes)
     check("link: the details block keeps no secret", t_failure_redaction)
     check("download: probe and plan", t_dlseg_decisions)

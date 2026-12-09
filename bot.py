@@ -134,6 +134,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -8931,6 +8932,84 @@ def _run_matrix(url):
     return res
 
 
+# --------------------------------------------------------------------------
+# polling health: a second poller on the same token must never leave him deaf
+# --------------------------------------------------------------------------
+CONFLICT_NOTICE_SECS = float(os.environ.get("CONFLICT_NOTICE_MINUTES", "30")) * 60
+CONFLICT_QUIET_TRIES = int(os.environ.get("CONFLICT_QUIET_TRIES", "3"))
+POLL_RESTART_DELAYS = (5, 15, 30, 60)
+_NET = {"conflicts": 0, "fails": 0, "noticed_at": 0.0}
+
+
+def _is_conflict(exc):
+    """Telegram answers a second getUpdates with Conflict, and says so in words too."""
+    return type(exc).__name__ == "Conflict" or "terminated by other getUpdates" in str(exc)
+
+
+async def _conflict_notice(app):
+    """One line, in his chat, only when the overlap outlives a couple of minutes."""
+    owner = await asyncio.to_thread(_owner_uid)
+    if not owner:
+        return
+    try:
+        await app.bot.send_message(
+            owner,
+            "التيليجرام واقف شوية: فيه نسخة تانية من البوت شغالة في مكان تاني وبتاخد الرسايل "
+            "قبلي.\nمش محتاج تعمل حاجة — بجرّب لوحدي كل شوية، وأول ما التانية تقف هرجع أرد عادي.")
+        log.info("told him about the Conflict")
+    except Exception as e:  # noqa: BLE001
+        log.info("conflict notice not sent: %s", str(e)[:120])
+
+
+def _poll_error(exc, app=None):
+    """Every getUpdates failure lands here. It must never raise: raising stops the loop.
+
+    python-telegram-bot retries on its own and backs off (1 s, then 1.5x up to 30 s), so
+    a brief overlap with another poller heals itself with no action from him. What it
+    cannot do is say anything, so a Conflict that lasts a couple of minutes gets one
+    Arabic line, at most once per CONFLICT_NOTICE_SECS.
+    """
+    name = type(exc).__name__
+    if not _is_conflict(exc):
+        _NET["fails"] += 1
+        log.warning("getUpdates failed (%s): %s; retrying with backoff", name, str(exc)[:200])
+        return
+    _NET["conflicts"] += 1
+    log.warning("getUpdates Conflict #%d: another process is polling this token (%s); "
+                "backing off and staying up", _NET["conflicts"], str(exc)[:160])
+    if _NET["conflicts"] < CONFLICT_QUIET_TRIES:
+        return
+    if time.time() - _NET["noticed_at"] < CONFLICT_NOTICE_SECS:
+        return
+    _NET["noticed_at"] = time.time()
+    if app is None:
+        return
+    try:
+        asyncio.create_task(_conflict_notice(app))
+    except RuntimeError:
+        log.info("no loop to send the conflict notice on")
+
+
+async def _net_ok(update, ctx):
+    """A real update means polling works again, so the count starts over."""
+    if _NET["conflicts"] or _NET["fails"]:
+        log.info("polling recovered after %d conflict(s), %d other failure(s)",
+                 _NET["conflicts"], _NET["fails"])
+    _NET["conflicts"], _NET["fails"] = 0, 0
+
+
+async def on_error(update, ctx):
+    """A handler blew up. Name it in the log instead of PTB's "no handlers" line."""
+    err = getattr(ctx, "error", None)
+    if err is None:
+        return
+    name = type(err).__name__
+    if _is_conflict(err):
+        log.warning("handler hit a Conflict (%s); polling carries on", str(err)[:160])
+        return
+    log.error("handler failed (%s): %s", name, str(err)[:300], exc_info=err)
+
+
 def build_app(token=None):
     """Build the Application and register every handler. No network, no polling.
 
@@ -8972,6 +9051,8 @@ def build_app(token=None):
                 return
         await on_media(update, ctx)
 
+    app.add_error_handler(on_error)
+    app.add_handler(TypeHandler(Update, _net_ok), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("voice", cmd_voice))
@@ -9001,8 +9082,8 @@ def build_app(token=None):
 def main():
     mode = os.environ.get("MODE", "polling").strip().lower()
     public_url = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
-    app = build_app()
     if mode == "webhook" and public_url.startswith("https://"):
+        app = build_app()
         path = "/tg/" + str(abs(hash(TOKEN)) % 10 ** 12)
         log.info("ffmpeg=%s ffprobe=%s", FFMPEG, FFPROBE)
         log.info("starting webhook mode on %s%s", public_url, path)
@@ -9019,7 +9100,37 @@ def main():
     log.info("ffmpeg=%s ffprobe=%s", FFMPEG, FFPROBE)
     start_health()
     log.info("starting polling")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+    _poll_until_stopped()
+
+
+def _poll_until_stopped():
+    """Poll, and if polling dies, poll again: nothing on his phone restarts this process.
+
+    A fresh Application each attempt, because run_polling closes its own loop. A run that
+    lasted more than two minutes resets the ladder, so a one-off crash does not make the
+    next restart slow. A clean return means a stop signal, and that is respected.
+    """
+    attempt = 0
+    while True:
+        app = build_app()
+        started = time.time()
+        try:
+            app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False,
+                            error_callback=lambda exc, a=app: _poll_error(exc, a))
+        except KeyboardInterrupt:
+            log.info("stopped by hand, not restarting")
+            return
+        except Exception as e:  # noqa: BLE001
+            log.exception("polling crashed (%s): %s", type(e).__name__, str(e)[:300])
+        else:
+            log.info("polling returned after %.0f s, not restarting", time.time() - started)
+            return
+        if time.time() - started > 120:
+            attempt = 0
+        delay = POLL_RESTART_DELAYS[min(attempt, len(POLL_RESTART_DELAYS) - 1)]
+        attempt += 1
+        log.warning("polling is down; starting it again in %d s", delay)
+        time.sleep(delay)
 
 
 # --- backup actions (restored: the storage move had swallowed these two handlers) ---
