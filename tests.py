@@ -5336,6 +5336,150 @@ def t_the_download_lane_takes_the_link_and_the_parts():
     return "a link with the buttons, then parts, then one honest line"
 
 
+def t_the_same_file_takes_the_link_without_the_local_server():
+    """No local server: 80 MB is still over the chat limit, so it takes the link path
+    exactly as it does today."""
+    saved = {"upload": B.upbox.upload, "parts": B.send_parts, "grab": B._grab,
+             "probe": B.probe, "hist": B.dl_history_add}
+    d = os.path.join(TMP, "ceiling_off")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    big = os.path.join(d, "eighty.mp4")
+    with open(big, "wb") as fh:
+        fh.truncate(80 * 1024 * 1024)
+    said = []
+
+    class Msg:
+        async def edit_text(self, text, *a, **k):
+            said.append(("status", text))
+            return self
+
+        async def reply_text(self, text, *a, **k):
+            said.append(("text", text))
+            return self
+
+        async def reply_video(self, *a, **k):
+            said.append(("video",))
+            return self
+
+        async def reply_audio(self, *a, **k):
+            said.append(("audio",))
+            return self
+
+        async def reply_document(self, **k):
+            said.append(("doc",))
+            return self
+
+    async def fake_grab(*a, **k):
+        return big, None
+
+    async def fake_probe(path):
+        return {"width": 1280, "height": 720, "duration": 600.0,
+                "size": os.path.getsize(path)}
+
+    async def no_parts(*a, **k):
+        raise AssertionError("split a file the link should have taken")
+
+    job = {"uid": UID, "link": {"url": "https://x/y", "title": "t", "site": "x",
+                                "dur": 600.0}, "want": "v"}
+    try:
+        assert os.environ.get(B.LOCAL_API_ENV) in (None, ""), "the suite must run without it"
+        assert B.MAX_OUT == 49 * 1024 * 1024, B.MAX_OUT
+        assert B.upbox.LINK_AT == 45 * 1024 * 1024, B.upbox.LINK_AT
+        B._grab, B.probe = fake_grab, fake_probe
+        B.dl_history_add = lambda *a, **k: None
+        B.send_parts = no_parts
+        B.upbox.upload = lambda p: {"ok": True, "url": "https://gofile.io/d/eighty",
+                                    "host": "gofile.io", "size": os.path.getsize(p),
+                                    "expires_at": time.time() + 10 * 86400}
+        upd = type("U", (), {"callback_query": None, "effective_message": Msg()})()
+        asyncio.run(B._download_and_send(upd, type("C", (), {"user_data": {}})(), job,
+                                         Msg(), d, 31))
+        assert "video" not in [row[0] for row in said], said
+        assert any("gofile.io/d/eighty" in str(row) for row in said), said
+    finally:
+        B.upbox.upload, B.send_parts = saved["upload"], saved["parts"]
+        B._grab, B.probe = saved["grab"], saved["probe"]
+        B.dl_history_add = saved["hist"]
+        shutil.rmtree(d, ignore_errors=True)
+    return "80 MB takes the link while the ceiling is 49 MB"
+
+
+def t_a_big_file_goes_native_when_the_local_server_is_on():
+    """With a local Bot API server the ceiling is 1900 MB, so the same 80 MB file is
+    sent as a normal video and never touches a host or the splitter. Runs in a child
+    process, because the ceiling is read once at import."""
+    d = os.path.join(TMP, "ceiling_on")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    big = os.path.join(d, "eighty.mp4")
+    with open(big, "wb") as fh:
+        fh.truncate(80 * 1024 * 1024)
+    code = """
+import asyncio, json, os, sys
+sys.path.insert(0, %r)
+import bot as B
+said = []
+
+
+class Msg:
+    async def edit_text(self, text, *a, **k):
+        said.append(("status", text)); return self
+    async def reply_text(self, text, *a, **k):
+        said.append(("text", text)); return self
+    async def reply_video(self, *a, **k):
+        said.append(("video",)); return self
+    async def reply_audio(self, *a, **k):
+        said.append(("audio",)); return self
+    async def reply_document(self, **k):
+        said.append(("doc",)); return self
+
+
+async def fake_grab(*a, **k):
+    return %r, None
+
+
+async def fake_probe(path):
+    return {"width": 1280, "height": 720, "duration": 600.0, "size": os.path.getsize(path)}
+
+
+def boom(*a, **k):
+    raise AssertionError("uploaded to a file host")
+
+
+async def boom_parts(*a, **k):
+    raise AssertionError("split the file")
+
+
+B._grab, B.probe = fake_grab, fake_probe
+B.upbox.upload = boom
+B.send_parts = boom_parts
+B.dl_history_add = lambda *a, **k: None
+job = {"uid": 0, "link": {"url": "https://x/y", "title": "t", "site": "x",
+                          "dur": 600.0}, "want": "v"}
+upd = type("U", (), {"callback_query": None, "effective_message": Msg()})()
+asyncio.run(B._download_and_send(upd, type("C", (), {"user_data": {}})(), job, Msg(), %r, 32))
+print("VERDICT " + json.dumps({"max_out_mb": B.MAX_OUT // 1048576,
+                               "link_at_mb": B.upbox.LINK_AT // 1048576,
+                               "said": [row[0] for row in said]}))
+""" % (HERE, big, d)
+    env = dict(os.environ)
+    env[B.LOCAL_API_ENV] = "http://127.0.0.1:8081/bot"
+    try:
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             timeout=180, env=env)
+        assert out.returncode == 0, (out.stderr or out.stdout)[-400:]
+        line = [x for x in out.stdout.splitlines() if x.startswith("VERDICT ")][-1]
+        got = json.loads(line[len("VERDICT "):])
+        assert got["max_out_mb"] == 1900, got
+        assert got["link_at_mb"] == 1850, got
+        assert "video" in got["said"], got
+        assert "text" not in got["said"] and "doc" not in got["said"], got
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return "80 MB goes out as a video at a 1900 MB ceiling, no host, no split"
+
+
 def t_the_local_api_is_off_until_asked():
     """A local Bot API server only when the variable is set: the cloud default keeps the
     same base url, the same file url and local_mode off."""
@@ -6153,6 +6297,8 @@ def main():
     check("upload: parts in order, disk clean", t_the_parts_go_out_in_order_and_are_cleaned_up)
     check("upload: a part over the cap is cut again", t_a_part_over_the_cap_is_cut_again)
     check("upload: the download lane takes the link", t_the_download_lane_takes_the_link_and_the_parts)
+    check("ceiling: 80 MB takes the link when cloud", t_the_same_file_takes_the_link_without_the_local_server)
+    check("ceiling: 80 MB goes native when local", t_a_big_file_goes_native_when_the_local_server_is_on)
     check("local api: off until asked", t_the_local_api_is_off_until_asked)
     check("local api: a termux path is mapped", t_a_termux_path_is_mapped_for_the_bot)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)

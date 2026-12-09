@@ -185,7 +185,32 @@ def _pick_work_dir():
 WORK = _pick_work_dir()
 pdfkit.WORK = WORK
 MAX_IN = 20 * 1024 * 1024          # Bot API getFile limit
-MAX_OUT = 49 * 1024 * 1024         # Bot API send limit is 50 MB
+
+# A local Bot API server in --local mode takes files up to 2000 MB, so the link and
+# the splitter are only for what is still too big for it. Unset, this is Telegram's
+# own 50 MB send limit, exactly as before.
+LOCAL_API_ENV = "LOCAL_BOT_API"
+LOCAL_API_PATH_ENV = "LOCAL_BOT_API_PATH_MAP"
+LOCAL_API_MODE_ENV = "LOCAL_BOT_API_LOCAL_MODE"
+LOCAL_MAX_ENV = "LOCAL_MAX_UPLOAD_MB"
+
+
+def upload_ceiling():
+    """The largest file the bot hands to Telegram itself, in bytes."""
+    raw = (os.environ.get(LOCAL_MAX_ENV) or "").strip()
+    if raw:
+        try:
+            mb = int(float(raw))
+        except ValueError:
+            mb = 0
+        if mb > 0:
+            return mb * 1024 * 1024
+    if (os.environ.get(LOCAL_API_ENV) or "").strip():
+        return 1900 * 1024 * 1024
+    return 49 * 1024 * 1024
+
+
+MAX_OUT = upload_ceiling()
 
 # A playlist or a channel is read only as far as the cap, so a channel with a
 # thousand videos costs the same as one with ten. PL_PROBE_MAX bounds what the
@@ -6419,6 +6444,11 @@ import engineauto  # noqa: E402  the daily engine update, with a rollback
 
 import upbox  # noqa: E402  a link instead of a failure when the file is too big
 
+if MAX_OUT > 49 * 1024 * 1024:
+    # the ceiling moved, so the link threshold moves with it: a file the chat can
+    # take is sent natively, and only what is above the new ceiling gets a link
+    upbox.LINK_AT = max(45 * 1024 * 1024, MAX_OUT - 50 * 1024 * 1024)
+
 import probe_matrix  # noqa: E402  the one-pass probe behind /matrix
 
 probe_matrix.WORK = WORK
@@ -9128,11 +9158,6 @@ async def on_error(update, ctx):
 # --------------------------------------------------------------------------
 # a local Bot API server: the phone can then take files up to 2000 MB
 # --------------------------------------------------------------------------
-LOCAL_API_ENV = "LOCAL_BOT_API"
-LOCAL_API_PATH_ENV = "LOCAL_BOT_API_PATH_MAP"
-LOCAL_API_MODE_ENV = "LOCAL_BOT_API_LOCAL_MODE"
-
-
 def local_api_urls():
     """(base_url, base_file_url) for a local Bot API server, or ("", "") when unset."""
     raw = (os.environ.get(LOCAL_API_ENV) or "").strip()
