@@ -4025,7 +4025,8 @@ def t_a_full_plan_is_one_line_not_a_dead_bot():
 
 def t_a_job_that_crosses_the_line_mid_download_stops():
     """The guard reaches the yt-dlp child: it is killed, and he gets the line, not a crash."""
-    saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args", "_rss_mb")}
+    saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args", "_rss_mb",
+                                       "RAM_LIMIT_MB")}
     seen = {"asked": 0}
 
     async def fake_run(args, timeout, on_line=None, url="", should_stop=None):
@@ -4043,12 +4044,14 @@ def t_a_job_that_crosses_the_line_mid_download_stops():
     try:
         B.run_ydl_smart = fake_run
         B._ydl_site_args = lambda u: []
+        B.RAM_LIMIT_MB = 256                  # 250 MB of 256 is over the guard
         B._rss_mb = lambda: 250.0
         path, err = asyncio.run(B._grab(link, "q720", outdir, 777, None))
     finally:
         B.run_ydl_smart = saved["run_ydl_smart"]
         B._ydl_site_args = saved["_ydl_site_args"]
         B._rss_mb = saved["_rss_mb"]
+        B.RAM_LIMIT_MB = saved["RAM_LIMIT_MB"]
     assert path is None, path
     assert err and "ذاكرة" in err, err
     assert seen["asked"] == 1, seen
@@ -4073,6 +4076,48 @@ def t_the_proxy_pool_is_capped():
     assert wrote["n"] == 1, wrote
     assert len(rows) == PL.POOL_MAX, len(rows)
     return "pool capped at %d addresses" % PL.POOL_MAX
+
+
+
+def t_the_memory_ceiling_is_read_not_guessed():
+    """The ceiling comes from the box (cgroup, then meminfo), never from a constant."""
+    saved = {k: getattr(B, k) for k in ("CGROUP_V2_MAX", "CGROUP_V1_MAX", "MEMINFO")}
+    d = os.path.join(TMP, "ceiling")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    v2, v1, mi = (os.path.join(d, n) for n in ("memory.max", "memory.limit_in_bytes", "meminfo"))
+    try:
+        with open(v2, "w", encoding="utf-8") as fh:
+            fh.write("1073741824\n")
+        B.CGROUP_V2_MAX, B.CGROUP_V1_MAX, B.MEMINFO = v2, v1, mi
+        mb, src = B._mem_ceiling_mb()
+        assert (mb, src) == (1024, "memory.max"), (mb, src)
+
+        with open(v2, "w", encoding="utf-8") as fh:
+            fh.write("max\n")                       # v2 spells "no limit" as max
+        with open(mi, "w", encoding="utf-8") as fh:
+            fh.write("MemTotal:       2097152 kB\nMemFree: 1000 kB\n")
+        mb, src = B._mem_ceiling_mb()
+        assert (mb, src) == (2048, "MemTotal"), (mb, src)
+
+        with open(v1, "w", encoding="utf-8") as fh:
+            fh.write("9223372036854771712\n")       # the v1 "no limit" sentinel
+        mb, src = B._mem_ceiling_mb()
+        assert src == "MemTotal", (mb, src)
+
+        B.CGROUP_V2_MAX = os.path.join(d, "missing")
+        B.CGROUP_V1_MAX = os.path.join(d, "missing2")
+        B.MEMINFO = os.path.join(d, "missing3")
+        mb, src = B._mem_ceiling_mb()
+        assert (mb, src) == (B.RAM_FALLBACK_MB, "fallback"), (mb, src)
+    finally:
+        for k, v in saved.items():
+            setattr(B, k, v)
+    assert B.RAM_LIMIT_FROM in ("memory.max", "memory.limit_in_bytes", "MemTotal",
+                               "fallback", "RAM_LIMIT_MB"), B.RAM_LIMIT_FROM
+    assert B.RAM_LIMIT_MB > 0, B.RAM_LIMIT_MB
+    return "cgroup v2, meminfo and the sentinel all read; limit %d MB from %s" % (
+        B.RAM_LIMIT_MB, B.RAM_LIMIT_FROM)
 
 
 
@@ -4281,6 +4326,7 @@ def main():
     check("memory: a full plan is one line, not a dead bot", t_a_full_plan_is_one_line_not_a_dead_bot)
     check("memory: a job that crosses the line stops", t_a_job_that_crosses_the_line_mid_download_stops)
     check("memory: the proxy pool is capped", t_the_proxy_pool_is_capped)
+    check("memory: the ceiling is read, not guessed", t_the_memory_ceiling_is_read_not_guessed)
     check("card: the picked height is the file", t_the_picked_height_is_the_file)
     check("card: av1 is labelled, h264 first", t_av1_is_labelled_and_never_the_default)
     check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)

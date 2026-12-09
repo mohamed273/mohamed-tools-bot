@@ -5489,7 +5489,58 @@ def storage_line():
 # resources: memory and the /data budget, so a free host never dies on him quietly
 # --------------------------------------------------------------------------
 RES_STATE = os.path.join(WORK, "res_state.json")
-RAM_LIMIT_MB = int(os.environ.get("RAM_LIMIT_MB", "256"))
+CGROUP_V2_MAX = "/sys/fs/cgroup/memory.max"
+CGROUP_V1_MAX = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+MEMINFO = "/proc/meminfo"
+RAM_FALLBACK_MB = 512               # only when nothing at all can be read
+
+
+def _read_head(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read(4096)
+    except OSError:
+        return ""
+
+
+def _mem_ceiling_mb():
+    """The real ceiling this process lives under, in MB, and where the number came from.
+
+    A hosted container reports the plan's limit in cgroup; /proc/meminfo reports the
+    machine, which on a shared host can be much bigger than the plan. Guessing a
+    constant is what made the bot warn "260 of 256" on a plan that has 1 GB, and a
+    guessed ceiling that is too low makes the guard refuse jobs that would fit.
+    """
+    for path in (CGROUP_V2_MAX, CGROUP_V1_MAX):
+        raw = _read_head(path).strip().splitlines()[0:1]
+        if not raw or raw[0] == "max":
+            continue
+        try:
+            mb = int(raw[0]) / (1024.0 * 1024.0)
+        except ValueError:
+            continue
+        if mb >= 1024 * 1024:      # cgroup v1 spells "no limit" as a huge number
+            continue
+        if mb >= 16:               # anything smaller is a broken or unrelated limit
+            return int(mb), os.path.basename(path)
+    for line in _read_head(MEMINFO).splitlines():
+        if line.startswith("MemTotal:"):
+            try:
+                return int(int(line.split()[1]) / 1024.0), "MemTotal"
+            except (IndexError, ValueError):
+                break
+    return RAM_FALLBACK_MB, "fallback"
+
+
+_ceiling_mb, _ceiling_from = _mem_ceiling_mb()
+_env_ram = os.environ.get("RAM_LIMIT_MB", "").strip()
+RAM_LIMIT_MB = int(_env_ram) if _env_ram else _ceiling_mb
+RAM_LIMIT_FROM = "RAM_LIMIT_MB" if _env_ram else _ceiling_from
+print("memory ceiling: %d MB (%s)" % (RAM_LIMIT_MB, RAM_LIMIT_FROM), flush=True)
+if _env_ram and int(_env_ram) * 2 < _ceiling_mb:
+    print("WARNING: RAM_LIMIT_MB=%s is far below the %d MB ceiling this box reports; "
+          "the memory guard will refuse jobs that would fit" % (_env_ram, _ceiling_mb),
+          flush=True)
 DISK_LIMIT_MB = int(os.environ.get("DISK_LIMIT_MB", "3000"))
 RAM_WARN = 0.80                     # warn at 80% of the plan's memory
 RAM_GUARD = float(os.environ.get("RAM_GUARD_PCT", "0.85"))  # refuse a job above this
