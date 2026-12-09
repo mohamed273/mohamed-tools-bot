@@ -17,7 +17,7 @@ def ops_log(kind, ok=True, secs=0.0, note=""):
     """One line per finished job. Never raises: the bot must not fail over its own diary."""
     try:
         rec = {"t": int(time.time()), "k": str(kind)[:40], "ok": bool(ok),
-               "s": round(float(secs or 0), 2), "n": str(note or "")[:120]}
+               "s": round(float(secs or 0), 2), "n": str(note or "")[:200]}
         with open(OPS_FILE, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         if os.path.getsize(OPS_FILE) > 400 * 1024:
