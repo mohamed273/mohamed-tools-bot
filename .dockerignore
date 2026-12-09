@@ -1,0 +1,27 @@
+# Never in the image: history, caches, local virtualenvs, secrets, runtime data.
+# The bot reads its own tree at import time (every module here, the site files in
+# sites/), so nothing source-like may be excluded.
+
+.git
+.gitignore
+.venv
+venv
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# secrets and session files: these live in /data/botwork on the host, never in a layer
+.env
+.env.*
+**/.env
+**/.env.*
+cookies.txt
+**/cookies.txt
+
+# runtime data: /data is the host's volume, and the bot creates its work dir at boot
+/data
+botwork
+**/botwork

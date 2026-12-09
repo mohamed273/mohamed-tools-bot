@@ -70,13 +70,15 @@ def _path(name):
 
 
 def _valid(addr):
+    """A usable exit: a public IPv4 and a real port. A list entry pointing at this
+    machine or at a private range would turn a poisoned pool into a local request."""
     host, _, port = str(addr or "").partition(":")
     parts = host.split(".")
     if len(parts) != 4 or not all(p.isdigit() for p in parts):
         return False
     if not port.isdigit() or not 0 < int(port) < 65536:
         return False
-    return True
+    return not net._ip_blocked(host)
 
 
 def parse_pool(text):

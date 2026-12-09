@@ -30,6 +30,8 @@ PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in (
 ))
 BAD_HOSTS = ("metadata.google.internal", "metadata.goog", "instance-data", "metadata",
              "kubernetes.default", "kubernetes.default.svc")
+UNVERIFIED_MSG = ("مش قادر أتأكد إن اللينك ده بيوصّل لفين، ومش هفتح حاجة مش متأكد منها. "
+                  "جرّب تاني بعد شوية.")
 BLOCK_MSG = ("اللينك ده بيوصّل لعنوان جوّه السيرفر نفسه، ومش هينفع أفتحه من هنا. "
              "ابعت لينك من موقع عادي وأنا أنزّله، أو نزّل الملف على تليفونك وابعتهولي.")
 
@@ -71,10 +73,10 @@ def url_problem(url):
     try:
         infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80),
                                    proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
-        return ""        # nothing resolves here, so the fetch fails on its own terms
-    except Exception:  # noqa: BLE001
-        return ""
+    except Exception:  # noqa: BLE001  (socket.gaierror included)
+        # Cannot verify the address, so do not open it: a name that resolves only
+        # inside this machine is exactly what the check above exists to stop.
+        return UNVERIFIED_MSG
     for info in infos:
         if _ip_blocked(info[4][0]):
             return BLOCK_MSG
@@ -96,7 +98,7 @@ def _peer_problem(resp):
     try:
         peer = resp.fp.raw._sock.getpeername()[0]
     except Exception:  # noqa: BLE001
-        return ""
+        return UNVERIFIED_MSG
     return BLOCK_MSG if _ip_blocked(peer) else ""
 
 

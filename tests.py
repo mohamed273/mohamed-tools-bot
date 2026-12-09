@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bot as B  # noqa: E402
 import net as N  # noqa: E402
+import zipfile  # noqa: E402
 import oplog as OL  # noqa: E402
 import settings_store as SS  # noqa: E402
 import ffargs as FF  # noqa: E402
@@ -1865,6 +1866,235 @@ def t_run_polling_starts_and_survives_a_conflict():
     assert seen["notices"] == 1, seen
     assert B._NET["conflicts"] >= 3, B._NET
     return "%d Conflicts survived in a real run_polling, one line sent, clean shutdown" % seen["conflicts"]
+
+
+def t_the_reader_never_gets_the_query():
+    """A third-party reader gets the page, not the trackers and tokens after it."""
+    got = []
+    saved = B.pageproxy._fetch
+    saved_on = B.pageproxy.READER_ON
+
+    def fake_fetch(tpl, hdr, url, timeout):
+        got.append(url)
+        return {"ok": True, "status": 200, "bytes": 1, "error": "", "body": "",
+                "initials": False, "sources": 0, "script": 0, "head": "", "final": "", "ms": 1}
+
+    try:
+        B.pageproxy._fetch = fake_fetch
+        B.pageproxy.READER_ON = True
+        assert B.pageproxy.reader_url("https://s.test/v/abc?token=1&utm=x#t") == \
+            "https://s.test/v/abc", B.pageproxy.reader_url("https://s.test/v/abc?token=1")
+        B.pageproxy.read("https://s.test/v/abc?token=secret", lambda body: None, budget=2.0)
+        assert got, "the reader was never called"
+        assert all("secret" not in u and "token" not in u for u in got), got
+        assert all(u.endswith("/v/abc") for u in got), got
+    finally:
+        B.pageproxy._fetch = saved
+        B.pageproxy.READER_ON = saved_on
+    return "the reader is asked for the page only, never the query"
+
+
+def t_the_reader_can_be_switched_off():
+    """PAGE_READER=off: nothing leaves the phone, and the lane reports why."""
+    saved = (B.pageproxy._fetch, B.pageproxy.READER_ON)
+    called = []
+
+    def fake_fetch(*a, **k):
+        called.append(a)
+        return {"ok": False}
+
+    try:
+        B.pageproxy._fetch = fake_fetch
+        B.pageproxy.READER_ON = False
+        report = []
+        name, value = B.pageproxy.read("https://s.test/v/1", lambda b: {"routes": [1]},
+                                       budget=2.0, report=report)
+        assert (name, value) == ("", None), (name, value)
+        assert not called, "a reader was dialled with the lane switched off"
+        assert report and report[0].get("error") == "lane off", report
+    finally:
+        B.pageproxy._fetch, B.pageproxy.READER_ON = saved
+    import importlib
+    mod = importlib.reload(B.pageproxy)
+    assert mod.READER_ON is True, "the reader lane must default to on"
+    return "off means no request at all; the default stays on"
+
+
+def t_a_proxy_must_be_a_public_address():
+    """A poisoned list cannot point the bot at this machine or a private range."""
+    text = "\n".join([
+        "8.8.8.8:8080", "127.0.0.1:80", "10.1.2.3:3128", "192.168.1.1:8080",
+        "169.254.169.254:80", "0.0.0.0:80", "172.16.0.1:8000", "1.1.1.1:443",
+    ])
+    kept = B.proxylane.parse_pool(text)
+    assert "8.8.8.8:8080" in kept and "1.1.1.1:443" in kept, kept
+    for bad in ("127.0.0.1:80", "10.1.2.3:3128", "192.168.1.1:8080",
+                "169.254.169.254:80", "0.0.0.0:80", "172.16.0.1:8000"):
+        assert bad not in kept, "a private address was kept as a proxy: %s" % bad
+    return "public exits only, %d kept" % len(kept)
+
+
+def t_a_restore_that_would_not_fit_is_refused():
+    """A small zip that expands past the disk is refused before anything is written."""
+    d = os.path.join(TMP, "restorecap")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    zpath = os.path.join(d, "b.zip")
+    with zipfile.ZipFile(zpath, "w") as z:
+        for i in range(4):
+            z.writestr("settings/s%d.json" % i, "{}")
+    saved = (B.storage.RESTORE_MAX_FILES, B.storage.RESTORE_MAX_BYTES, B.storage.WORK)
+    work = os.path.join(d, "work")
+    os.makedirs(work, exist_ok=True)
+    try:
+        B.storage.WORK = work
+        B.storage.RESTORE_MAX_FILES = 2
+        try:
+            B.storage.backup_restore(zpath)
+        except B.storage.RestoreTooBig:
+            pass
+        else:
+            raise AssertionError("a 4-file archive passed a 2-file cap")
+        B.storage.RESTORE_MAX_FILES = 5000
+        B.storage.RESTORE_MAX_BYTES = 3
+        try:
+            B.storage.backup_restore(zpath)
+        except B.storage.RestoreTooBig:
+            pass
+        else:
+            raise AssertionError("the total size cap did not fire")
+        B.storage.RESTORE_MAX_BYTES = 400 * 1024 * 1024
+        assert B.storage.backup_restore(zpath) == 4, "a normal restore stopped working"
+    finally:
+        B.storage.RESTORE_MAX_FILES, B.storage.RESTORE_MAX_BYTES, B.storage.WORK = saved
+    return "file count and total size are capped, a normal restore still lands"
+
+
+def t_a_declined_restore_leaves_nothing_behind():
+    """The archive is his data: it leaves the disk when he says no."""
+    d = os.path.join(TMP, "restore_declined")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "restore_9.zip")
+    with open(path, "wb") as fh:
+        fh.write(b"PK\x03\x04")
+
+    class Msg:
+        async def reply_text(self, *a, **k):
+            return self
+
+        async def edit_text(self, *a, **k):
+            return self
+
+    class Q:
+        data = "set:restore_no"
+
+        def __init__(self):
+            self.message = Msg()
+
+        async def answer(self, *a, **k):
+            return None
+
+    class U:
+        def __init__(self):
+            self.callback_query = Q()
+            self.effective_user = type("U", (), {"id": UID})()
+
+    ctx = type("C", (), {"user_data": {"restore_zip": path}})()
+    saved = B._show_settings
+
+    async def fake_show(update, ctx, note=None):
+        return None
+
+    try:
+        B._show_settings = fake_show
+        asyncio.run(B.on_callback(U(), ctx))
+    finally:
+        B._show_settings = saved
+    assert not os.path.exists(path), "the declined archive is still on disk"
+    return "declined restore removes the archive"
+
+
+def t_a_broken_zip_is_not_kept():
+    """A zip that will not open does not stay in the work folder."""
+    tmpdir = os.path.join(B.WORK, "tmp")
+    before = set(glob.glob(os.path.join(tmpdir, "restore_*.zip"))) if os.path.isdir(tmpdir) else set()
+
+    class F:
+        async def download_to_drive(self, path):
+            with open(path, "wb") as fh:
+                fh.write(b"this is not a zip")
+
+    class Doc:
+        file_size = 16
+
+        async def get_file(self):
+            return F()
+
+    class Msg:
+        document = Doc()
+
+        async def reply_text(self, *a, **k):
+            return self
+
+        async def edit_text(self, *a, **k):
+            return self
+
+    upd = type("U", (), {"message": Msg()})()
+    asyncio.run(B.on_backup_zip(upd, type("C", (), {"user_data": {}})()))
+    after = set(glob.glob(os.path.join(tmpdir, "restore_*.zip"))) if os.path.isdir(tmpdir) else set()
+    assert not (after - before), "a broken archive was left behind: %s" % (after - before)
+    return "a zip that will not open is deleted"
+
+
+def t_a_leftover_partial_is_never_the_download():
+    """A file already at the target path is cleared first, so it cannot pass as done."""
+    d = os.path.join(TMP, "partial")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "lnk_1.mp4")
+    with open(path, "wb") as fh:
+        fh.write(b"x" * 500)                       # a stale half file
+    saved = (B.dlseg.probe, B.url_problem)
+
+    def fake_probe(url):
+        raise RuntimeError("probe failed")
+
+    B.dlseg.probe = fake_probe
+    B.url_problem = lambda url: ""
+    try:
+        try:
+            asyncio.run(B.download_direct("https://cdn.test/v.mp4", path, B._Quiet()))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the failed download reported success")
+    finally:
+        B.dlseg.probe, B.url_problem = saved
+    assert not os.path.exists(path), "the stale file survived and could be sent as the video"
+    body = open(B.__file__, encoding="utf-8").read()
+    lane = body.split("async def download_direct")[1].split("def _offer_text")[0]
+    assert "resume_usable" not in lane, "the dead resume branch is still there"
+    return "stale partial cleared, no resume claim left in the lane"
+
+
+def t_an_address_that_cannot_be_verified_is_refused():
+    """A name that will not resolve, or a peer we cannot read, is not opened."""
+    why = N.url_problem("http://no-such-host-4f9a1.invalid/x")
+    assert why, "an unresolvable name was allowed through"
+    assert why != N.BLOCK_MSG, "it should say it could not verify, not that it is blocked"
+
+    class Sock:
+        def getpeername(self):
+            raise OSError("no peer")
+
+    class Resp:
+        class fp:
+            class raw:
+                _sock = Sock()
+
+    assert N._peer_problem(Resp()) == N.UNVERIFIED_MSG, "an unreadable peer was allowed"
+    return "unverifiable address refused, with its own line"
 
 
 def t_the_app_has_an_error_handler():
@@ -3812,6 +4042,40 @@ def t_a_gated_page_fails_as_F_15_end_to_end():
     return "gated page -> F-15 with the page line, no link"
 
 
+def t_the_image_carries_every_module():
+    """A Docker build from this repo must contain everything bot.py imports.
+
+    The image copied bot.py alone, which dies at the first import, before a single
+    line is logged: an image built from it could not run any feature at all.
+    """
+    src = open(os.path.join(HERE, "Dockerfile"), encoding="utf-8").read()
+    assert "COPY bot.py ." not in src, "the image still copies bot.py alone"
+    assert "COPY . ." in src, "the image does not copy the source tree"
+    ignore = os.path.join(HERE, ".dockerignore")
+    assert os.path.isfile(ignore), "no .dockerignore: .git, caches and secrets would ship"
+    rules = [ln.strip() for ln in open(ignore, encoding="utf-8")
+             if ln.strip() and not ln.strip().startswith("#")]
+    for needed in ("sites", "bot.py", "pageproxy.py", "xhdecipher.py", "sites/"):
+        assert needed not in rules, "%s is excluded from the image" % needed
+    for secret in ("cookies.txt", ".env"):
+        assert secret in rules, "%s would be baked into the image" % secret
+
+    import ast as _ast
+    tree = _ast.parse(open(os.path.join(HERE, "bot.py"), encoding="utf-8").read())
+    local = {f[:-3] for f in os.listdir(HERE) if f.endswith(".py")}
+    need = set()
+    for n in _ast.walk(tree):
+        if isinstance(n, _ast.Import):
+            need |= {a.name.split(".")[0] for a in n.names} & local
+        elif isinstance(n, _ast.ImportFrom) and n.module and n.level == 0:
+            need |= {n.module.split(".")[0]} & local
+    need.discard("bot")
+    missing = [m for m in sorted(need) if not os.path.isfile(os.path.join(HERE, m + ".py"))]
+    assert not missing, missing
+    assert os.path.isdir(os.path.join(HERE, "sites")), "no sites/ folder to copy"
+    return "%d modules + sites/ in the image, secrets and data out" % len(need)
+
+
 GOOD_PAGE = '<html><script>window.initials = {"sources": {"hls": "a"}}</script></html>'
 GATE_PAGE = ('<html><script>{"avPlaceholderComponent": {"title": "verify your age"}, '
              '"xplayerSettings":null}</script></html>')
@@ -3960,12 +4224,12 @@ def t_the_good_exit_is_kept_for_next_time():
     saved = _pl_setup()
     try:
         for i in range(20):
-            PL.remember("xhamster.com", "10.0.0.%d:80" % i)
+            PL.remember("xhamster.com", "93.184.216.%d:80" % i)
         rows = PL.good()
-        assert rows[0] == "10.0.0.19:80", rows[:3]
+        assert rows[0] == "93.184.216.19:80", rows[:3]
         assert len(rows) == PL.GOOD_KEEP, len(rows)
-        PL.remember("xhamster.com", "10.0.0.19:80")     # same one again: still one row
-        assert PL.good().count("10.0.0.19:80") == 1, PL.good()
+        PL.remember("xhamster.com", "93.184.216.19:80")  # same one again: still one row
+        assert PL.good().count("93.184.216.19:80") == 1, PL.good()
     finally:
         _pl_restore(saved)
     return "newest first, %d kept, no duplicates" % PL.GOOD_KEEP
@@ -4557,10 +4821,19 @@ def main():
            "mp4": fixture_mp4(os.path.join(TMP, "clip.mp4"))}
 
     check("boot: cold start builds and registers", t_boot_registers)
+    check("image: carries every module", t_the_image_carries_every_module)
     check("backup: makes and restores", t_backup_roundtrip)
     check("polling: a Conflict keeps the bot alive", t_a_conflict_keeps_the_bot_alive)
     check("polling: restarts instead of leaving him deaf", t_polling_restarts_instead_of_leaving_him_deaf)
     check("polling: an error handler is registered", t_the_app_has_an_error_handler)
+    check("privacy: the reader never gets the query", t_the_reader_never_gets_the_query)
+    check("privacy: the reader lane can be switched off", t_the_reader_can_be_switched_off)
+    check("proxy: only public exits are kept", t_a_proxy_must_be_a_public_address)
+    check("restore: a backup that would not fit is refused", t_a_restore_that_would_not_fit_is_refused)
+    check("restore: declining leaves no archive", t_a_declined_restore_leaves_nothing_behind)
+    check("restore: a broken zip is deleted", t_a_broken_zip_is_not_kept)
+    check("download: a leftover partial is never the file", t_a_leftover_partial_is_never_the_download)
+    check("net: an unverifiable address is refused", t_an_address_that_cannot_be_verified_is_refused)
     check("polling: a real run_polling survives a Conflict", t_run_polling_starts_and_survives_a_conflict)
     check("link: each failure has its own code", t_failure_codes)
     check("link: the details block keeps no secret", t_failure_redaction)

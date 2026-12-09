@@ -1056,6 +1056,13 @@ async def download_direct(url, path, status, stop=None, label="بنزّل"):
     why = url_problem(url)
     if why:
         raise ValueError(why)
+    if os.path.exists(path):
+        # A fresh attempt starts from an empty file. A leftover partial must never be
+        # handed back as if it were the finished download.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
     state = {"got": 0, "total": 0}
     watcher = asyncio.create_task(_watch_progress(state, status, label))
     try:
@@ -1080,33 +1087,15 @@ async def download_direct(url, path, status, stop=None, label="بنزّل"):
                 state["got"] = 0
                 state["total"] = 0
         if not os.path.exists(path) or os.path.getsize(path) == 0:
-            have = os.path.getsize(path) if os.path.exists(path) else 0
-            if have and dlseg.resume_usable(dlseg.read_journal(path), target, have):
-                log.info("resuming a partial download at %d bytes: %s", have, url[:90])
-                done = await asyncio.wait_for(
-                    asyncio.to_thread(dlseg.download_resume, url, path, target, state,
-                                      stop=stop),
+            dlseg.write_journal(path, url, target)
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(_download_to, url, path, state, stop),
                     timeout=DL_TIMEOUT)
-                if stop is not None and stop():
-                    _drop_partial(path)
-                    raise dlseg.Stopped("cancelled")
-                if not done:
-                    log.warning("resume failed, starting the file again: %s", url[:90])
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-                    state["got"] = 0
-            if not os.path.exists(path) or os.path.getsize(path) == 0:
-                dlseg.write_journal(path, url, target)
-                try:
-                    await asyncio.wait_for(
-                        asyncio.to_thread(_download_to, url, path, state, stop),
-                        timeout=DL_TIMEOUT)
-                except dlseg.Stopped:
-                    _drop_partial(path)
-                    raise
-                dlseg.clear_journal(path)
+            except dlseg.Stopped:
+                _drop_partial(path)
+                raise
+            dlseg.clear_journal(path)
     except asyncio.TimeoutError:
         raise TimeoutError("download took too long")
     finally:
@@ -6718,22 +6707,31 @@ async def on_setting(update, ctx, data):
     if act in ("restore_yes", "restore_no"):
         path = ctx.user_data.get("restore_zip") or ""
         ctx.user_data["restore_zip"] = None
-        if act == "restore_no" or not path:
-            await _show_settings(update, ctx, "مش هرجّع حاجة، وبياناتك زي ما هي.")
-            return
         try:
-            n = await asyncio.to_thread(backup_restore, path)
-        except Exception as e:  # noqa: BLE001
-            log.warning("restore failed: %s", str(e)[:200])
-            await msg.reply_text("الملف ده مش نسخة سليمة، أو فيه مسار غريب. مش هلمس بياناتك.")
-            return
-        finally:
+            if act == "restore_no" or not path:
+                await _show_settings(update, ctx, "مش هرجّع حاجة، وبياناتك زي ما هي.")
+                return
             try:
-                os.remove(path)
-            except OSError:
-                pass
-        ops_log("restore", True, 0, "%d files" % n)
-        await _show_settings(update, ctx, "📥 رجّعت %s ملف من النسخة." % _ar(n))
+                n = await asyncio.to_thread(backup_restore, path)
+            except storage.RestoreTooBig as e:
+                log.warning("restore refused, too big: %s", str(e)[:200])
+                await msg.reply_text(
+                    "النسخة دي أكبر من اللي ينفع أرجّعه على المساحة المتاحة، "
+                    "فمش هلمس بياناتك. جرّب نسخة أصغر.")
+                return
+            except Exception as e:  # noqa: BLE001
+                log.warning("restore failed: %s", str(e)[:200])
+                await msg.reply_text("الملف ده مش نسخة سليمة، أو فيه مسار غريب. مش هلمس بياناتك.")
+                return
+            ops_log("restore", True, 0, "%d files" % n)
+            await _show_settings(update, ctx, "📥 رجّعت %s ملف من النسخة." % _ar(n))
+        finally:
+            # his data on disk: it goes on every path, including the one where he says no
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
         return
     if act == "ck":
         sub = parts[2] if len(parts) > 2 else ""
@@ -9199,12 +9197,20 @@ async def on_backup_zip(update, ctx):
         await f.download_to_drive(path)
     except Exception as e:  # noqa: BLE001
         log.warning("restore download failed: %s", e)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
         await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
         return
     try:
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if not n.endswith("/")]
     except Exception:  # noqa: BLE001
+        try:
+            os.remove(path)
+        except OSError:
+            pass
         await edit_status(status, "الملف ده مش zip سليم.")
         return
     ctx.user_data["restore_zip"] = path

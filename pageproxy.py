@@ -25,6 +25,7 @@ was reached, what came back and whether it was the page.
 """
 
 import logging
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -60,6 +61,24 @@ PROXIES = (
     ("jina-script", "https://r.jina.ai/{url}",
      {"x-respond-with": "html", "x-target-selector": "script"}, None),
 )
+
+# The reader is a third party: it fetches the page from its own IP, so the URL he
+# sent leaves the phone. PAGE_READER=off turns the lane off and a gated site fails
+# with its own line instead. On by default: that is what runs today.
+READER_ON = (os.environ.get("PAGE_READER", "on") or "on").strip().lower() not in (
+    "off", "0", "no", "false")
+
+
+def reader_url(url):
+    """The page without its query or fragment: trackers and tokens are not the page."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:  # noqa: BLE001
+        return url
+    if not parts.netloc:
+        return url
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
 
 MIN_BYTES = 20000
 MAX_BYTES = 3000000
@@ -121,13 +140,17 @@ def read(url, take, budget=9.0, report=None, keep=None):
     Returns (name, value), or ("", None) when no reader gave a usable page.
     """
     report = report if report is not None else []
+    if not READER_ON:
+        log.info("reader lane is off (PAGE_READER=off); nothing leaves the phone")
+        report.append({"proxy": "reader", "ok": False, "error": "lane off", "ms": 0})
+        return "", None
     best = {"proxy": "", "body": ""}
     stop = time.time() + max(1.5, float(budget))
     for name, tpl, hdr, url_fn in PROXIES:
         left = stop - time.time()
         if left < 1.5:
             break
-        page = url_fn(url) if url_fn else url
+        page = reader_url(url_fn(url) if url_fn else url)
         if not page:
             continue                    # this shape does not apply to this link
         got = _fetch(tpl, hdr, page, min(20.0, left))

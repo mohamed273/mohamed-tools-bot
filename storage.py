@@ -16,6 +16,12 @@ BACKUP_SKIP_NAMES = {"cookies.txt"}
 BACKUP_SKIP_EXT = (".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".ogg", ".part",
                    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".traineddata")
 BACKUP_ONE_MAX = 20 * 1024 * 1024
+RESTORE_MAX_BYTES = 400 * 1024 * 1024      # a 20 MB zip can expand far past the disk
+RESTORE_MAX_FILES = 5000
+
+
+class RestoreTooBig(Exception):
+    """A backup that would not fit: refused whole, before anything is written."""
 
 
 def _dir_size(path):
@@ -80,8 +86,14 @@ def backup_make(path=None):
 
 
 def backup_restore(zip_path):
-    """Put a backup back, refusing anything that would land outside WORK."""
+    """Put a backup back, refusing anything that would land outside WORK.
+
+    Every file is capped on its own, and the archive as a whole is capped on total
+    size and file count: a small zip that expands into a full disk is refused before
+    the first byte is written.
+    """
     put = 0
+    total = 0
     with zipfile.ZipFile(zip_path) as z:
         for info in z.infolist():
             if info.is_dir():
@@ -93,6 +105,9 @@ def backup_restore(zip_path):
                 continue
             if info.file_size > BACKUP_ONE_MAX:
                 continue
+            total += info.file_size
+            if put + 1 > RESTORE_MAX_FILES or total > RESTORE_MAX_BYTES:
+                raise RestoreTooBig("restore too big: %d files, %d bytes" % (put + 1, total))
             dest = os.path.join(WORK, *rel.split("/"))
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with z.open(info) as src, open(dest, "wb") as out:
