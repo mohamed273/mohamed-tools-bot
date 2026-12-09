@@ -112,6 +112,51 @@ def _get_text(url, referer="", timeout=20, limit=2000000, headers=None):
         return ""
 
 
+def master_variants(url, headers=None, timeout=8):
+    """The qualities a master playlist offers, biggest first.
+
+    yt-dlp hands back one format for a master, not one per variant, so a page lane
+    that resolves a master has no quality list to show and the picker never appears.
+    This reads the master itself: one row per #EXT-X-STREAM-INF, with the height, the
+    bandwidth, the codec family and the variant's own URL.
+    """
+    try:
+        text = _get_text(url, timeout=timeout, headers=headers)
+    except Exception:  # noqa: BLE001
+        return []
+    if "#EXT-X-STREAM-INF" not in (text or ""):
+        return []
+    lines = text.splitlines()
+    out, seen = [], set()
+    for i, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        attrs = dict(re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', line))
+        nxt = ""
+        for follow in lines[i + 1:]:
+            if follow.strip() and not follow.strip().startswith("#"):
+                nxt = follow.strip()
+                break
+        if not nxt:
+            continue
+        res = re.search(r"x(\d+)", attrs.get("RESOLUTION", ""))
+        codecs = attrs.get("CODECS", "").strip('"').lower()
+        try:                            # average is what the file really costs
+            tbr = int(float(attrs.get("AVERAGE-BANDWIDTH")
+                            or attrs.get("BANDWIDTH") or 0))
+        except ValueError:
+            tbr = 0
+        row = {"h": int(res.group(1)) if res else 0,
+               "url": urllib.parse.urljoin(url, nxt), "tbr": tbr,
+               "codec": "av1" if "av01" in codecs else ("h264" if "avc1" in codecs else "")}
+        if row["url"] in seen:
+            continue
+        seen.add(row["url"])
+        out.append(row)
+    out.sort(key=lambda r: (-r["h"], -r["tbr"]))
+    return out
+
+
 def _media_candidates(page, base):
     """Every media-looking URL in the html, best kind first (mp4 before webm before playlist)."""
     text = page.replace("\\/", "/").replace("\\u0026", "&")
@@ -218,7 +263,11 @@ def page_routes(url, deadline=None, headers=None, page=""):
     if "xhcdn" in page or '"sources"' in page or "window.initials" in page:
         try:                            # some pages ship the stream url as a token, not a url
             import xhdecipher
-            for u in xhdecipher.urls_in(page, limit=3):
+            found = list(xhdecipher.urls_in(page, limit=4))
+            # h264 before av1: the first route is the default, and a phone that cannot
+            # decode av1 should not get it by accident
+            found.sort(key=lambda u: 1 if "av1" in u.lower() else 0)
+            for u in found:
                 add("token", u)
         except Exception as e:  # noqa: BLE001
             log.info("token decode skipped :: %s", str(e)[:120])

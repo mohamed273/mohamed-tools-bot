@@ -3919,6 +3919,104 @@ def t_the_page_lane_takes_the_proxy_exit():
     return "the page lane took the exit and named it in the block"
 
 
+MASTER_TEXT = ("#EXTM3U\n"
+               "#EXT-X-STREAM-INF:PROGRAM-ID=1,AVERAGE-BANDWIDTH=1315675,BANDWIDTH=1586280,"
+               "RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\n720p.h264.mp4.m3u8\n"
+               "#EXT-X-STREAM-INF:PROGRAM-ID=1,AVERAGE-BANDWIDTH=573128,BANDWIDTH=700000,"
+               "RESOLUTION=854x480,CODECS=\"avc1.4d401e,mp4a.40.2\"\n480p.h264.mp4.m3u8\n"
+               "#EXT-X-STREAM-INF:PROGRAM-ID=1,AVERAGE-BANDWIDTH=3607706,BANDWIDTH=4200000,"
+               "RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\n1080p.h264.mp4.m3u8\n")
+
+
+def t_a_master_gives_the_quality_card():
+    """A page-lane master hands the tool one format, so the picker is read off the
+    master itself: heights, rough sizes, and the variant each choice downloads."""
+    saved = P._get_text
+    base = "https://cdn.example/v/abc/_TPL_.h264.mp4.m3u8"
+    try:
+        P._get_text = lambda url, **k: MASTER_TEXT
+        variants = P.master_variants(base)
+        assert [v["h"] for v in variants] == [1080, 720, 480], variants
+        assert variants[0]["url"].endswith("1080p.h264.mp4.m3u8"), variants[0]["url"]
+        assert variants[0]["codec"] == "h264", variants[0]
+        assert variants[0]["tbr"] == 3607706, variants[0]
+        rec = {"url": base, "dur": 790.0, "fmts": []}
+        B._add_master_qualities(rec, base)
+        assert len(rec["fmts"]) == 3, rec["fmts"]
+        assert rec["codec"] == "h264", rec.get("codec")
+        assert set(rec["hls"]) == {"1080", "720", "480"}, rec["hls"]
+        quals = B._quality_menu(rec)
+        assert [q["k"] for q in quals][:3] == ["q1080", "q720", "q480"], quals
+        assert quals[0]["t"] == "1080p", quals[0]
+        assert quals[0]["size"] > quals[1]["size"] > 0, quals
+        kb = B.kb_quals(quals, "j1")
+        labels = [b.text for row in kb.inline_keyboard for b in row]
+        assert labels[0].startswith("1080p · "), labels
+        assert any(t.startswith("صوت MP3") for t in labels), labels
+    finally:
+        P._get_text = saved
+    return "3 heights with sizes, first button %s" % quals[0]["t"]
+
+
+def t_the_picked_height_is_the_file():
+    """Choosing 720p downloads the 720p variant, not whatever happens to be biggest."""
+    saved = {k: getattr(B, k) for k in ("run_ydl_smart", "_ydl_site_args")}
+    seen = {}
+
+    async def fake_run(args, timeout, on_line=None, url=""):
+        seen["args"], seen["url"] = list(args), url
+        out = args[args.index("-o") + 1] % {"ext": "mp4"}
+        with open(out, "wb") as f:
+            f.write(b"\0" * 1000)
+        return 0, "", False
+
+    base = "https://cdn.example/v/abc/_TPL_.h264.mp4.m3u8"
+    link = {"url": base, "title": "t", "site": "xhamster", "dur": 790.0,
+            "hls": {"1080": base.replace("_TPL_", "1080p"),
+                    "720": base.replace("_TPL_", "720p")},
+            "fmts": [{"h": 1080, "v": True, "a": True, "tbr": 3607.0, "size": 0}]}
+    outdir = os.path.join(TMP, "pick720")
+    shutil.rmtree(outdir, ignore_errors=True)
+    os.makedirs(outdir, exist_ok=True)
+    try:
+        B.run_ydl_smart = fake_run
+        B._ydl_site_args = lambda u: []
+        path, err = asyncio.run(B._grab(link, "q720", outdir, 4242, None))
+    finally:
+        B.run_ydl_smart = saved["run_ydl_smart"]
+        B._ydl_site_args = saved["_ydl_site_args"]
+    assert path, err
+    assert seen["url"] == link["hls"]["720"], seen["url"]
+    assert "720p" in seen["args"][-1], seen["args"][-1]
+    assert seen["args"][seen["args"].index("-f") + 1] == "b", seen["args"]
+    return "the 720p variant is the one downloaded"
+
+
+def t_av1_is_labelled_and_never_the_default():
+    """An av1 master says so on every button, and h264 is the route taken first."""
+    import xhdecipher as X
+    saved = (P._get_text, X.urls_in)
+    base = "https://cdn.example/v/abc/_TPL_.av1.mp4.m3u8"
+    try:
+        P._get_text = lambda url, **k: MASTER_TEXT.replace("avc1", "av01")
+        rec = {"url": base, "dur": 100.0, "fmts": []}
+        B._add_master_qualities(rec, base)
+        assert rec["codec"] == "av1", rec.get("codec")
+        quals = B._quality_menu(rec)
+        assert quals[0]["t"] == "1080p (AV1)", quals[0]
+        # both codecs on the page: h264 is the route the default comes from
+        av1 = "https://c.example/x/_TPL_.av1.mp4"
+        h264 = "https://c.example/x/_TPL_.h264.mp4"
+        X.urls_in = lambda page, limit=0: [av1, h264]
+        got = B.page_routes("https://example.test/v/1", time.time() + 3, None,
+                            '<script>window.initials={"x": 1}</script>')
+        tokens = [u for r, u in got["routes"] if r == "token"]
+        assert tokens and tokens[0] == h264, tokens
+    finally:
+        P._get_text, X.urls_in = saved
+    return "av1 labelled, h264 first"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -4060,6 +4158,9 @@ def main():
     check("proxy: a dead winner is dropped", t_a_dead_winner_is_dropped)
     check("proxy: a good exit is kept", t_the_good_exit_is_kept_for_next_time)
     check("proxy: a redirect is checked", t_a_proxy_redirect_is_checked)
+    check("card: a master gives the qualities", t_a_master_gives_the_quality_card)
+    check("card: the picked height is the file", t_the_picked_height_is_the_file)
+    check("card: av1 is labelled, h264 first", t_av1_is_labelled_and_never_the_default)
     check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)

@@ -1004,6 +1004,49 @@ def _slim_formats(info):
     return out[:60]
 
 
+def _add_master_qualities(rec, media):
+    """A master playlist hands yt-dlp one format, so the picker is read off the master.
+
+    Without this a page-lane resolve has no quality list at all: the card sees one
+    "quality" and downloads without asking, which is what he hit. The variant URLs
+    are kept in the link so the height he picks is the file he gets.
+    """
+    if ".m3u8" not in str(media or ""):
+        return rec
+    heights = {f.get("h") for f in ((rec or {}).get("fmts") or []) if f.get("h")}
+    if len(heights) >= 2:
+        return rec          # the tool already gave a real choice: keep it
+    try:
+        variants = pagelane.master_variants(media)
+    except Exception as e:  # noqa: BLE001
+        log.info("master variants failed for %s :: %s", str(media)[:70], str(e)[:110])
+        return rec
+    dur = float((rec or {}).get("dur") or 0)
+    # the master's own address says the codec even when the playlist does not
+    low = str(media).lower()
+    guess = "av1" if "av1" in low else ("h264" if "h264" in low else "")
+    fmts, hls, codecs = [], {}, set()
+    for v in variants:
+        if not v.get("h") or not v.get("url"):
+            continue
+        kbps = float(v.get("tbr") or 0) / 1000.0        # bits/s to what yt-dlp calls tbr
+        size = int(kbps * dur * 125) if (dur and kbps) else 0
+        codec = v.get("codec") or guess
+        fmts.append({"h": int(v["h"]), "v": True, "a": True, "tbr": kbps,
+                     "size": size, "codec": codec})
+        hls.setdefault(str(int(v["h"])), v["url"])
+        if codec:
+            codecs.add(codec)
+    if len(fmts) < 2:
+        return rec
+    rec["fmts"] = fmts
+    rec["hls"] = hls
+    rec["codec"] = guess or (sorted(codecs)[0] if len(codecs) == 1 else "")
+    log.info("master qualities for %s: %d variants, %s", str(media)[:70], len(fmts),
+             rec["codec"] or "mixed")
+    return rec
+
+
 def _quality_menu(link):
     """The real qualities we can offer, biggest first, with a rough size each."""
     dur = float(link.get("dur") or 0)
@@ -1018,12 +1061,13 @@ def _quality_menu(link):
                 best[h] = (size, f["a"])
         elif size > audio:
             audio = size
+    codec = " (AV1)" if (link.get("codec") or "") == "av1" else ""
     quals = []
     for h in sorted(best, reverse=True)[:5]:
         size, has_audio = best[h]
         if not has_audio and audio:
             size += audio
-        quals.append({"k": "q%d" % h, "t": "%dp" % h, "size": size})
+        quals.append({"k": "q%d" % h, "t": "%dp%s" % (h, codec), "size": size})
     if len(best) > 1:
         low = min(best)
         size, has_audio = best[low]
@@ -1877,10 +1921,16 @@ async def resolve_media(url, site, status=None, diag=None):
             if time.time() > deadline:
                 return None
             info = await probe(media)
-            if info:
+            rec = pack(info, media, title=got["title"], dur=got["dur"]) if info else None
+            if ".m3u8" in str(media):
+                # A master is not a file. Even with the tool dead, the master says what
+                # qualities it carries, so he gets the picker instead of one silent pick.
+                rec = rec or pack(None, media, title=got["title"], dur=got["dur"])
+                _add_master_qualities(rec, media)
+            if rec:
                 _memo_write(url, {"how": route, "media": media, "title": got["title"],
                                   "dur": got["dur"]})
-                return pack(info, media, title=got["title"], dur=got["dur"]), route
+                return rec, route
             if _plain_ok(media) and _media_ok(media, min_bytes=50000):
                 _memo_write(url, {"how": route + "+direct", "media": media,
                                   "title": got["title"], "dur": got["dur"]})
@@ -2252,6 +2302,13 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
     site = link.get("site") or ""
     direct = link.get("direct")
     q = want[1:] if want.startswith("q") else ""
+    target = link["url"]
+    hls = link.get("hls") or {}
+    if hls:
+        if q.isdigit() and hls.get(q):
+            target = hls[q]                 # the height he chose, not whatever is biggest
+        elif q == "w":
+            target = hls[sorted(hls, key=lambda k: int(k))[0]]
     path = None
     if direct:
         path = os.path.join(outdir, "lnk_%s.mp4" % stamp)
@@ -2276,14 +2333,16 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
                 state["pct"], state["at"] = pct, now
                 await edit_status(status, "بنزّل... %d%% ⏳" % int(pct))
 
-        common = (_ydl_site_args(link["url"])
+        common = (_ydl_site_args(target)
                   + ["--max-filesize", str(YDL_MAX_BYTES), "-o", outtmpl])
         if want == "a":
-            args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [link["url"]]
+            args = ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "5"] + common + [target]
         else:
-            args = (["-f", _ydl_format(link["url"], want, q),
-                     "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [link["url"]])
-        rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=link["url"])
+            # a variant playlist carries one stream, so no height filter is needed
+            fmt = "b" if target != link["url"] else _ydl_format(target, want, q)
+            args = (["-f", fmt,
+                     "--merge-output-format", "mp4", "--remux-video", "mp4"] + common + [target])
+        rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=target)
         made = []
         for name in sorted(os.listdir(outdir)):
             if name.startswith("lnk_%s." % stamp):
