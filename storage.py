@@ -11,7 +11,8 @@ import zipfile
 WORK = ""                          # bot sets this at import: the durable data dir
 
 BACKUP_PREFIX = "backup-"
-BACKUP_SKIP_DIRS = {".cache", "tests", "deno", "pyli", "node_modules", "__pycache__", "tmp"}
+BACKUP_SKIP_DIRS = {".cache", "tests", "deno", "pyli", "node_modules", "__pycache__",
+                    "tmp", "backups"}
 BACKUP_SKIP_NAMES = {"cookies.txt"}
 BACKUP_SKIP_EXT = (".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".ogg", ".part",
                    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".traineddata")

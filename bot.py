@@ -5978,38 +5978,87 @@ async def res_loop(app):
 
 
 BACKUP_EVERY = 24 * 3600
+BACKUP_KEEP = 2                     # the newest two zips in WORK, older ones go
+BACKUP_DIR = "backups"
+
+
+def _backup_folder():
+    """Where a backup is kept. In WORK, so a durable host keeps it across restarts."""
+    path = os.path.join(WORK, BACKUP_DIR)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return ""
+    return path
+
+
+def _backup_prune(folder, keep=BACKUP_KEEP):
+    """Keep the newest `keep` zips and delete the rest. Touches nothing else."""
+    try:
+        names = sorted(n for n in os.listdir(folder)
+                       if n.startswith(BACKUP_PREFIX) and n.endswith(".zip"))
+    except OSError:
+        return 0
+    gone = 0
+    for name in (names[:-keep] if keep > 0 else names):
+        try:
+            os.remove(os.path.join(folder, name))
+            gone += 1
+        except OSError:
+            pass
+    return gone
+
+
+async def backup_once(app):
+    """One backup, kept on disk. He is told only when it fails.
+
+    The daily document that used to land in his chat is gone: every restart sent
+    another one, and he asked not to hear about a backup that worked.
+    """
+    owner = _owner_uid()
+    path = ""
+    try:
+        folder = _backup_folder()
+        if not folder:
+            raise OSError("no folder for the backup")
+        path = os.path.join(folder, "%s%s.zip" % (BACKUP_PREFIX, time.strftime("%Y%m%d-%H%M")))
+        path, n = await asyncio.to_thread(backup_make, path)
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        if size <= 0:
+            raise OSError("the backup came out empty")
+        _backup_prune(folder)
+        ops_log("backup", True, 0, "%d files, %s" % (n, mb(size)))
+        log.info("daily backup kept: %d files, %s", n, mb(size))
+        return path
+    except Exception as e:  # noqa: BLE001
+        log.warning("daily backup failed: %s", str(e)[:200])
+        try:
+            if path and os.path.exists(path) and os.path.getsize(path) == 0:
+                os.remove(path)
+        except OSError:
+            pass
+        if owner:
+            try:
+                await app.bot.send_message(
+                    chat_id=owner,
+                    text=("⚠️ النسخة الاحتياطية اليومية ما اتعملتش.\n"
+                          "بياناتك زي ما هي ومحصلش أي مسح — بس مفيش نسخة جديدة النهاردة.\n"
+                          "لو عايز نسخة حالًا: ⚙️ الإعدادات ← «📦 نسخة احتياطية»."),
+                    reply_markup=kb_fm_home(owner))
+                ops_log("backup", False, 0, "told him")
+            except Exception as e2:  # noqa: BLE001
+                log.warning("backup notice failed: %s", str(e2)[:120])
+        return ""
 
 
 async def backup_loop(app):
-    """No durable disk here: keep one backup document a day in his own chat."""
+    """One backup a day on a temporary disk. Silence on success, one line on failure."""
     await asyncio.sleep(90)          # let the bot settle after a redeploy
     while True:
-        owner = _owner_uid()
-        if owner:
-            path = ""
-            try:
-                path, n = await asyncio.to_thread(backup_make)
-                size = os.path.getsize(path) if os.path.exists(path) else 0
-                if 0 < size <= MAX_OUT:
-                    with open(path, "rb") as fh:
-                        await app.bot.send_document(
-                            chat_id=owner, document=fh,
-                            filename=os.path.basename(path),
-                            caption=("📦 نسخة احتياطية يومية — %s ملف (%s).\n"
-                                     "التخزين على السيرفر مؤقت، فالنسخة دي هي اللي بترجّع "
-                                     "بياناتك لو ضاعت. عايز ترجّعها؟ ابعتهالي تاني."
-                                     % (_ar(n), mb(size))))
-                    log.info("daily backup sent: %d files, %s", n, mb(size))
-                else:
-                    log.warning("daily backup skipped: %s bytes", size)
-            except Exception as e:  # noqa: BLE001
-                log.warning("daily backup failed: %s", str(e)[:200])
-            finally:
-                if path:
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
+        try:
+            await backup_once(app)
+        except Exception as e:  # noqa: BLE001
+            log.warning("backup cycle: %s", str(e)[:200])
         await asyncio.sleep(BACKUP_EVERY)
 
 

@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import glob
 import json
+import io
 import os
 import shutil
 import subprocess
@@ -1457,6 +1458,54 @@ def t_backup_roundtrip():
     assert B.wb_find(UID, "مخزن تجربة"), "the workbook did not come back"
     assert B.st_load(UID).get("page") == 20, "settings did not come back: %r" % B.st_load(UID)
     return "%d files zipped, %d restored, cookies excluded" % (n, put)
+
+
+def t_backup_silent():
+    """A backup that works says nothing; only a failed one reaches him."""
+    import asyncio
+    import storage as ST
+
+    sent = []
+
+    class FakeBot:
+        async def send_document(self, *a, **kw):
+            sent.append("doc")
+
+        async def send_message(self, *a, **kw):
+            sent.append("msg")
+
+    app = type("A", (), {"bot": FakeBot()})()
+    work = os.path.join(TMP, "work-backup-silent")
+    os.makedirs(work, exist_ok=True)
+    with open(os.path.join(work, "notes.txt"), "w", encoding="utf-8") as fh:
+        fh.write("x")
+    saved = (B.WORK, ST.WORK, B._owner_uid, B.backup_make)
+    B.WORK = ST.WORK = work
+    B._owner_uid = lambda: 42
+    try:
+        path = asyncio.run(B.backup_once(app))
+        assert path and os.path.exists(path), "the backup did not land"
+        assert os.path.abspath(path).startswith(os.path.abspath(work)), "kept outside WORK"
+        assert sent == [], "he was told about a backup that worked: %r" % sent
+        # three cycles in a row: the old zips go, and still nothing is said
+        for _ in range(2):
+            asyncio.run(B.backup_once(app))
+        zips = [n for n in os.listdir(os.path.join(work, B.BACKUP_DIR)) if n.endswith(".zip")]
+        assert len(zips) <= B.BACKUP_KEEP, "old backups pile up: %r" % zips
+        assert sent == [], "a working backup spoke: %r" % sent
+        # the one thing he does hear about
+        def boom(*_a, **_kw):
+            raise OSError("disk full")
+
+        B.backup_make = boom
+        asyncio.run(B.backup_once(app))
+        assert sent == ["msg"], "a failed backup did not reach him: %r" % sent
+        # and no path in the bot ever sends the daily document again
+        src = io.open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+        assert "نسخة احتياطية يومية —" not in src, "the daily backup caption is still there"
+        assert B.BACKUP_EVERY >= 24 * 3600, "the backup runs more than once a day"
+    finally:
+        (B.WORK, ST.WORK, B._owner_uid, B.backup_make) = saved
 
 
 def t_backup_refuses_traversal():
@@ -6209,6 +6258,7 @@ def main():
     check("polling: a real run_polling survives a Conflict", t_run_polling_starts_and_survives_a_conflict)
     check("link: each failure has its own code", t_failure_codes)
     check("link: the details block keeps no secret", t_failure_redaction)
+    check("backup: silent unless it fails", t_backup_silent)
     check("download: probe and plan", t_dlseg_decisions)
     check("download: parts land byte for byte", t_dlseg_parts)
     check("download: resume only its own partial", t_dlseg_resume)
