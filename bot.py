@@ -72,6 +72,8 @@ from net import (UA, URL_MAX_BYTES, URL_MAX_REDIRECTS, DL_MAX_BYTES, PRIVATE_NET
                 http_json as _http_json)
 import pagelane  # noqa: E402
 import pageproxy  # noqa: E402
+import apiprobe  # noqa: E402
+import paste  # noqa: E402
 from pagelane import (page_routes, _get_text, _media_candidates, _media_ok,  # noqa: E402
                       _find_media, _bbc_media, MEDIA_PATS, MEDIA_SKIP, IFRAME_RE,
                       PLAYER_HINT, MEDIA_ANY, MEDIA_SCORE, MEDIA_EXT, PAGE_BUDGET, BBC_API)
@@ -1049,6 +1051,10 @@ MEMO_TTL = int(os.environ.get("LINK_MEMO_TTL", str(6 * 3600)))   # seconds a res
 MEMO_MAX = 200                                                   # entries kept
 MEMO_MAX_BYTES = 256 * 1024                                      # hard cap on the file
 CASCADE_BUDGET = 28
+# The deep diagnosis that only runs once every route has failed: the site's own api
+# paths, and the body itself on a short-lived paste. Behind one switch so the suite
+# can prove the block without touching the network.
+DEEP_DIAG = {"on": True}
 RESOLVE_HARD = 30          # the whole resolve can never run longer than this
 RETRY_BUDGET = 12          # the one extra attempt before we answer
 TRIED_AR = {"ytdlp": "الأداة", "bbc": "واجهة بي بي سي", "pattern": "وسوم الصفحة",
@@ -1254,6 +1260,28 @@ def _reader_line(a):
             st, _ar(kb), "أيوه" if a.get("initials") else "لا",
             _ar(a.get("sources") or 0), _ar(a.get("script") or 0))
     return "وصل %s · %s كيلو · %s مسار" % (st, _ar(kb), _ar(n))
+
+
+def _page_line(got):
+    """What the direct fetch of the page looked like: the three markers that matter."""
+    got = got or {}
+    kb = max(1, int(got.get("size") or 0) // 1024)
+    return "وصل %s كيلو · initials=%s · sources=%s · script=%s" % (
+        _ar(kb), "أيوه" if got.get("initials") else "لا",
+        _ar(got.get("sources") or 0), _ar(got.get("script") or 0))
+
+
+def _api_line(f):
+    """One api probe's answer, in one short line for the failure block."""
+    f = f or {}
+    if f.get("error"):
+        return ("مش موصل: " + str(f["error"]))[:110]
+    kind = {"json": "JSON", "html": "صفحة", "text": "نص"}.get(f.get("kind") or "", "فاضي")
+    line = "%s · %s كيلو · %s" % (_ar(f.get("status") or 0),
+                                  _ar(int(int(f.get("bytes") or 0) // 1024)), kind)
+    if f.get("hint"):
+        line += " · فيه لينك"
+    return line
 
 
 def _is_image(u):
@@ -1632,6 +1660,7 @@ async def resolve_media(url, site, status=None, diag=None):
         except Exception:  # noqa: BLE001
             ua = ""
         hdrs = {"User-Agent": ua} if ua else None
+        kept = {}                       # the largest reader body, for the paste fallback
         try:
             got = await asyncio.to_thread(page_routes, url,
                                           min(deadline, time.time() + PAGE_BUDGET), hdrs)
@@ -1640,6 +1669,7 @@ async def resolve_media(url, site, status=None, diag=None):
             say("الصفحة", "ما قدرتش أفتح الصفحة: " + str(e)[:90])
             return None
         if not got["routes"]:
+            say("مباشر", _page_line(got))   # what the site itself handed this host
             head300 = (got.get("head") or "")[:300]
             try:                            # what a shell looks like: the log, never his message
                 ops_log("page:shell", False, 0.0, "%s :: %r" % (host, head300[:90]))
@@ -1662,7 +1692,7 @@ async def resolve_media(url, site, status=None, diag=None):
                 try:
                     pname, again = await asyncio.to_thread(
                         pageproxy.read, url, _take,
-                        min(9.0, max(2.0, deadline - time.time())), report)
+                        min(9.0, max(2.0, deadline - time.time())), report, kept)
                 except Exception as e:  # noqa: BLE001
                     pname, again = "", None
                     log.info("reader read failed %s :: %s", host, str(e)[:120])
@@ -1731,6 +1761,48 @@ async def resolve_media(url, site, status=None, diag=None):
                 except Exception as e:  # noqa: BLE001
                     log.info("page phone agent failed %s :: %s", host, str(e)[:90])
         if not got["routes"]:
+            # Every route failed. Before the sentence he sees, two things go in the block:
+            # the api paths the site's own player could call, and, when the page carried a
+            # player config that lost its sources, the body itself on a one-hour paste.
+            # Either a file comes out of this, or the real bytes do.
+            if DEEP_DIAG["on"]:
+                found = []
+                try:
+                    for tpl, facts in await asyncio.to_thread(apiprobe.run, url, 2.5, 3.0):
+                        say("api:" + str(facts.get("path") or tpl), _api_line(facts))
+                        if facts.get("media"):
+                            found.append(facts["media"])
+                except Exception as e:  # noqa: BLE001
+                    log.info("api probe failed %s :: %s", host, str(e)[:110])
+                for media in found[:2]:
+                    # an api that hands back a stream is a download, not a note
+                    if time.time() > deadline - 1:
+                        break
+                    info = await probe(media)
+                    if info:
+                        _memo_write(url, {"how": "api", "media": media,
+                                          "title": info.get("title") or "",
+                                          "dur": float(info.get("duration") or 0)})
+                        log.info("api lane won for %s: %s", host, media[:80])
+                        return pack(info, media), "api"
+                    if _plain_ok(media) and _media_ok(media, min_bytes=50000):
+                        _memo_write(url, {"how": "api+direct", "media": media,
+                                          "title": "", "dur": 0})
+                        log.info("api lane gave a plain stream for %s: %s", host, media[:80])
+                        return pack(None, media, True), "api+direct"
+                body = str((kept or {}).get("body") or "")
+                if not any(m in body for m in ("window.initials", '"sources"')):
+                    body = str((got or {}).get("page") or "")
+                left = deadline - time.time()
+                if body and left > 3 and any(m in body for m in ("window.initials",
+                                                                 '"sources"')):
+                    try:
+                        link = await asyncio.to_thread(paste.upload, body, min(9.0, left - 1))
+                    except Exception as e:  # noqa: BLE001
+                        link = ""
+                        log.info("paste failed %s :: %s", host, str(e)[:110])
+                    if link:
+                        say("نسخة الصفحة", link)
             head = (got.get("title") or "").strip()[:60]
             say("الصفحة", "الصفحة نزلت %s كيلو%s ومفيش فيها لينك فيديو"
                 % (_ar(max(1, int(got.get("size") or 0) // 1024)),
@@ -8376,7 +8448,14 @@ async def cmd_reader(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(app: Application):
     rc, out, _ = await run_ydl(["--version"], 60)
-    log.info("yt-dlp version rc=%s :: %s", rc, (out or "").strip().splitlines()[-1:] or "")
+    real = ((out or "").strip().splitlines() or [""])[-1].strip()
+    # the engine that is actually installed, in the log on every boot: a pin that did
+    # not take, or a host that shipped something else, is visible without a download
+    log.warning("engine yt-dlp %s (rc=%s)", real or "unknown", rc)
+    try:
+        ops_log("engine:version", rc == 0, 0.0, "yt-dlp " + (real or "unknown"))
+    except Exception:  # noqa: BLE001
+        pass
     try:
         app.bot_data["deal_task"] = asyncio.create_task(deals_loop(app))
     except Exception as e:  # noqa: BLE001

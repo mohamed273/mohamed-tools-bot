@@ -187,7 +187,8 @@ def page_routes(url, deadline=None, headers=None, page=""):
     if not page:
         page = _get_text(url, timeout=20, headers=headers)
     if not page:
-        return {"title": "", "dur": 0, "routes": [], "size": 0, "head": ""}
+        return {"title": "", "dur": 0, "routes": [], "size": 0, "head": "",
+                "initials": False, "sources": 0, "script": 0, "page": ""}
     title = ""
     m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
     if m:
@@ -284,4 +285,11 @@ def page_routes(url, deadline=None, headers=None, page=""):
             if not title and isinstance(name, str) and name.strip():
                 title = name.strip()[:120]
     return {"title": title, "dur": dur, "routes": routes, "size": len(page),
-            "head": page[:300]}
+            "head": page[:300],
+            # what the body itself looks like: a page can arrive with its player
+            # config missing, and these three numbers are how that is told apart
+            # from a page that never had one.
+            "initials": "window.initials" in page,
+            "sources": page.count('"sources"'),
+            "script": page.count("<script"),
+            "page": page}

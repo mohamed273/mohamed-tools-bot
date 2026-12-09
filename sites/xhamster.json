@@ -14,6 +14,13 @@
     "ytdlp"
   ],
   "cookies": "no",
+  "id_pattern": "-([A-Za-z0-9]+)$",
+  "probe": [
+    "/api/v1/videos/{id}",
+    "/api/front/video/{id}",
+    "/api/v1/video/{id}/sources",
+    "/api/front/videos/{id}/sources"
+  ],
   "note": "الفيديو بيتقرا من الصفحة نفسها؛ بنطلبها كصفحة كمبيوتر، ولو رجعت فاضية بنجرب دومينات الموقع التانية",
   "verified": "2026-12-09",
   "fetch_ua": "desktop",

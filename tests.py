@@ -693,6 +693,11 @@ def t_engine_pinned():
     assert "pylibs" not in (env.get("PYTHONPATH") or ""), env.get("PYTHONPATH")
     pin = _pin_ytdlp()
     assert pin, "yt-dlp is not pinned exactly in requirements.txt"
+    if sys.version_info < (3, 11):
+        # The pinned engine needs 3.11 (the host image is python:3.11-slim). On an older
+        # interpreter the pin cannot be installed at all, so this check is only honest
+        # on the image that runs it; say so instead of reporting a false red.
+        raise SkipTest("the pinned engine needs python 3.11; run the suite under 3.11")
     running = B.ydl_version()
     assert _same_engine(running, pin), \
         "running yt-dlp %r but requirements pins %r" % (running, pin)
@@ -2233,7 +2238,7 @@ def t_a_blocked_page_is_read_through_the_reader():
         return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000,
                 "head": "<html>shell"}
 
-    def read(url, take, budget=9.0, report=None):
+    def read(url, take, budget=9.0, report=None, keep=None):
         seen["reader"] += 1
         body = "<html>" + "x" * 40000 + ' "sources" window.initials '
         got = take(body)
@@ -2288,7 +2293,7 @@ def t_a_reader_that_gives_no_page_is_not_trusted():
     def page(url, deadline=None, headers=None, page=""):
         return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000, "head": "<html>"}
 
-    def read(url, take, budget=9.0, report=None):
+    def read(url, take, budget=9.0, report=None, keep=None):
         seen["reader"] += 1
         if report is not None:
             report.append({"proxy": "jina", "ok": False, "status": 0, "bytes": 0,
@@ -2698,9 +2703,12 @@ def t_xhamster_prefers_the_page_lane():
 
 
 def t_failure_block_names_every_lane():
-    """The block he forwards says which lanes ran and what each one saw."""
+    """The block he forwards says which lanes ran, what each one saw, and what the
+    site's own api paths answered — and it carries the body's paste link when the
+    page arrived with a player config and no sources in it."""
     saved = {"probe": B.ydl_probe, "page": B.page_routes, "gallery": B.gallery_resolve,
-             "generic": B._probe_generic, "get": B._get_text}
+             "generic": B._probe_generic, "get": B._get_text, "read": B.pageproxy.read,
+             "api": B.apiprobe.run, "paste": B.paste.upload, "deep": dict(B.DEEP_DIAG)}
 
     async def probe(target, *a, **k):
         raise RuntimeError("ERROR: [xhamster] 1: An extractor error has occurred. "
@@ -2708,7 +2716,9 @@ def t_failure_block_names_every_lane():
 
     def page(url, deadline=None, headers=None):
         return {"title": "Clip", "dur": 0, "routes": [], "size": 245120,
-                "head": "<html><head><title>Clip</title></head><body>loading</body></html>"}
+                "head": "<html><head><title>Clip</title></head><body>loading</body></html>",
+                "initials": True, "sources": 0, "script": 20,
+                "page": "<html>window.initials = {};</html>"}
 
     async def gallery(u, timeout=0, **k):
         return ([], 0.0)
@@ -2716,26 +2726,43 @@ def t_failure_block_names_every_lane():
     async def generic(u):
         return None
 
+    def reader(url, take, budget=9.0, report=None, keep=None):
+        return "", None
+
+    def api(url, timeout=2.5, budget=3.0):
+        return [("/api/v1/videos/{id}",
+                 {"path": "/api/v1/videos/xh1", "tpl": "/api/v1/videos/{id}",
+                  "status": 404, "bytes": 0, "kind": "", "hint": False,
+                  "error": "", "ms": 4})]
+
     B.ydl_probe = probe
     B.page_routes = page
     B.gallery_resolve = gallery
     B._probe_generic = generic
     B._get_text = lambda *a, **k: ""
+    B.pageproxy.read = reader
+    B.apiprobe.run = api
+    B.paste.upload = lambda body, timeout=8.0: "https://dpaste.org/test1"
+    B.DEEP_DIAG["on"] = True
     try:
         diag = {}
         out = asyncio.run(asyncio.wait_for(
             B.resolve_media("https://xhamster.com/videos/x-xh1", "xhamster", None, diag), 60))
         assert out[0] is None, "the cascade claimed a link with every lane broken"
-        for lane in ("yt-dlp", "الصفحة", "gallery-dl"):
+        for lane in ("yt-dlp", "الصفحة", "gallery-dl", "مباشر",
+                     "api:/api/v1/videos/xh1", "نسخة الصفحة"):
             assert lane in diag, "%s left no trace in the report: %s" % (lane, diag)
         assert "كيلو" in diag["الصفحة"], diag["الصفحة"]
+        assert "initials=أيوه" in diag["مباشر"], diag["مباشر"]
 
         code = F.classify(diag["yt-dlp"])
         block = F.detail_block(code, diag["yt-dlp"], "xhamster.com", "5aebcd4",
-                               "yt-dlp 2026.10.21", lanes=diag)
+                               "yt-dlp 2026.12.6", lanes=diag)
         assert "المسارات:" in block, block
-        for lane in ("yt-dlp", "الصفحة", "gallery-dl"):
+        for lane in ("yt-dlp", "الصفحة", "gallery-dl", "مباشر",
+                     "api:/api/v1/videos/xh1", "نسخة الصفحة"):
             assert "• %s:" % lane in block, "the block does not name %s:\n%s" % (lane, block)
+        assert "https://dpaste.org/test1" in block, block
         assert "token=" not in block and "cookie" not in block.lower(), block
         assert code == "F-14", code
     finally:
@@ -2743,6 +2770,12 @@ def t_failure_block_names_every_lane():
         B.page_routes = saved["page"]
         B.gallery_resolve = saved["gallery"]
         B._probe_generic = saved["generic"]
+        B._get_text = saved["get"]
+        B.pageproxy.read = saved["read"]
+        B.apiprobe.run = saved["api"]
+        B.paste.upload = saved["paste"]
+        B.DEEP_DIAG.clear()
+        B.DEEP_DIAG.update(saved["deep"])
         B._get_text = saved["get"]
     return "every lane reports one line into the forwarded block"
 
@@ -3330,6 +3363,222 @@ def t_a_link_that_only_looks_like_a_playlist_falls_through():
 
 
 
+def t_the_script_selector_is_the_fourth_reader():
+    """A fourth shape asks the reader for the page's own <script> contents, and the
+    largest body it saw is kept, because that is the one a paste would carry."""
+    import pageproxy as PP
+    names = [p[0] for p in PP.PROXIES]
+    assert names[:3] == ["jina", "jina-fresh", "jina-mobile"], names
+    assert names[-1] == "jina-script", names
+    hdr = [p[2] for p in PP.PROXIES if p[0] == "jina-script"][0]
+    assert hdr.get("x-target-selector") == "script", hdr
+    assert hdr.get("x-respond-with") == "html", hdr
+
+    saved = PP._fetch
+    real = "<html>" + "x" * 40000 + ' "sources" window.initials '
+
+    def fake(tpl, hdr, page, timeout):
+        body = real if hdr.get("x-target-selector") else "<html>" + "y" * 30000 + "xhcdn"
+        return {"ok": True, "status": 200, "bytes": len(body), "error": "", "body": body,
+                "initials": "window.initials" in body, "sources": body.count('"sources"'),
+                "script": 1, "ms": 40}
+
+    keep, report = {}, []
+    try:
+        PP._fetch = fake
+        name, got = PP.read("https://xhamster.com/videos/x-abc", lambda b: None, 9.0,
+                            report, keep)
+        assert name == "" and got is None, (name, got)
+        assert len(report) == 4, report
+        assert keep.get("proxy") == "jina-script", keep.get("proxy")
+        assert '"sources"' in (keep.get("body") or ""), "the largest body was not kept"
+    finally:
+        PP._fetch = saved
+    return "four shapes, script selector last, largest body kept"
+
+
+def t_the_page_line_says_what_the_body_had():
+    """A page that arrives with initials and no sources must be visible in one line."""
+    body = ('<html><script>window.initials = {"xplayerSettings": {}};</script>'
+            '<script>a</script><script>b</script></html>')
+    got = B.page_routes("https://xhamster.com/videos/x-abc", time.time() + 3, None, body)
+    assert got["initials"] is True, got.get("initials")
+    assert got["sources"] == 0, got.get("sources")
+    assert got["script"] == 3, got.get("script")
+    assert got["page"] == body, "the body itself was not kept for the paste"
+    line = B._page_line(got)
+    assert "initials=أيوه" in line and "sources=٠" in line, line
+    empty = B._page_line(B.page_routes("https://xhamster.com/videos/x-abc",
+                                       time.time() + 3, None, ""))
+    assert "initials=لا" in empty, empty
+    return "initials, sources and scripts in one line"
+
+
+def t_the_api_probes_are_listed_per_site():
+    """Each api path the site's player could call is asked once, and says what came back."""
+    url = "https://xhamster.com/videos/step-sis-and-step-mom-crash-xhoKPRJ"
+    assert B.apiprobe.video_id(url) == "xhoKPRJ", B.apiprobe.video_id(url)
+    cands = B.apiprobe.candidates(url)
+    assert len(cands) == 4, cands
+    assert cands[0][1] == "https://xhamster.com/api/v1/videos/xhoKPRJ", cands[0]
+    assert not B.apiprobe.candidates("https://example.test/watch/abc"), \
+        "a site with no probe list must cost nothing"
+
+    import urllib.error
+
+    class R:
+        status = 404
+        headers = {"Content-Type": "text/html"}
+
+        def __init__(self, body):
+            self._b = body
+
+        def read(self, n=None):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    asked = []
+    saved = N.http_fetch
+
+    def fake(target, timeout=20, headers=None, method=None, limit=None):
+        asked.append(target)
+        if "sources" in target:
+            return R(b'{"sources": [{"url": "https://cdn.example.test/m.m3u8"}]}')
+        raise urllib.error.HTTPError(target, 404, "Not Found", {}, None)
+
+    try:
+        N.http_fetch = fake
+        rows = B.apiprobe.run(url, 1.0, 2.0)
+    finally:
+        N.http_fetch = saved
+    assert len(rows) == 4 and len(asked) == 4, (rows, asked)
+    first = rows[0][1]
+    assert first["status"] == 404 and first["path"].endswith("/api/v1/videos/xhoKPRJ"), first
+    js = [f for t, f in rows if "sources" in t][0]
+    assert js["kind"] == "json" and js["hint"] is True, js
+    assert js["media"].endswith(".m3u8"), js
+    line = B._api_line(first)
+    assert "٤٠٤" in line, line
+    assert "فيه لينك" in B._api_line(js), B._api_line(js)
+    return "4 api paths asked, status and body kept"
+
+
+def t_an_api_that_hands_back_a_stream_is_a_download():
+    """When one of the site's own api paths answers with a stream, the lane uses it
+    instead of only writing it in the block."""
+    MASTER = "https://cdn.example.test/v/api/master.m3u8"
+    saved = {k: getattr(B, k) for k in ("ydl_probe", "page_routes", "gallery_resolve",
+                                        "_probe_generic", "_memo_read", "_memo_write")}
+    saved["api"] = B.apiprobe.run
+    saved["read"] = B.pageproxy.read
+    saved["deep"] = dict(B.DEEP_DIAG)
+
+    async def probe(target, *a, **k):
+        if target == MASTER:
+            return ({"title": "Clip", "duration": 60, "url": target}, "ok", "")
+        raise RuntimeError("nope")
+
+    def page(url, deadline=None, headers=None, page=""):
+        return {"title": "xHamster", "dur": 0, "routes": [], "size": 33000,
+                "head": "<html>", "initials": True, "sources": 0, "script": 20,
+                "page": "<html>window.initials</html>"}
+
+    async def gallery(u, timeout=0, **k):
+        return ([], 0.0)
+
+    async def generic(u):
+        return None
+
+    try:
+        B.ydl_probe = probe
+        B.page_routes = page
+        B.gallery_resolve = gallery
+        B._probe_generic = generic
+        B._memo_read = lambda: {}
+        B._memo_write = lambda *a, **k: None
+        B.pageproxy.read = lambda *a, **k: ("", None)
+        B.apiprobe.run = lambda url, t=2.5, b=3.0: [("/api/v1/videos/{id}", {
+            "path": "/api/v1/videos/xh1", "status": 200, "bytes": 900, "kind": "json",
+            "hint": True, "media": MASTER, "error": "", "ms": 5})]
+        B.DEEP_DIAG["on"] = True
+        link, how, _tried, _raw = asyncio.run(asyncio.wait_for(
+            B.resolve_media("https://xhamster.com/videos/x-xh1", "xhamster", None), 60))
+        assert link and link.get("url") == MASTER, (link, how)
+        assert how == "api", how
+    finally:
+        B.ydl_probe = saved["ydl_probe"]
+        B.page_routes = saved["page_routes"]
+        B.gallery_resolve = saved["gallery_resolve"]
+        B._probe_generic = saved["_probe_generic"]
+        B._memo_read = saved["_memo_read"]
+        B._memo_write = saved["_memo_write"]
+        B.pageproxy.read = saved["read"]
+        B.apiprobe.run = saved["api"]
+        B.DEEP_DIAG.clear()
+        B.DEEP_DIAG.update(saved["deep"])
+    return "an api answer became the file"
+
+
+def t_the_body_paste_is_bounded_and_gives_a_url():
+    """The paste carries the page whole, asks for a one-hour link, and invents nothing."""
+    from urllib.parse import parse_qs
+    saved = N.http_fetch
+    seen = {}
+
+    class R:
+        status = 200
+        headers = {}
+
+        def __init__(self, body):
+            self._b = body
+
+        def read(self, n=None):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake(req, timeout=20, headers=None, method=None, limit=None):
+        seen.update({"data": req.data, "url": req.full_url, "timeout": timeout,
+                     "method": req.get_method()})
+        return R(b"https://dpaste.org/abc123\n")
+
+    body = "<html>" + "x" * 30000 + "window.initials</html>"
+    try:
+        N.http_fetch = fake
+        link = B.paste.upload(body, 7.0)
+        assert link == "https://dpaste.org/abc123", link
+        assert seen["url"] == "https://dpaste.org/api/" and seen["method"] == "POST", seen
+        assert seen["timeout"] == 7.0, seen
+        form = parse_qs(seen["data"].decode())
+        assert form["expiry"] == ["3600"], form.get("expiry")
+        assert len(form["content"][0]) == len(body), "the body did not arrive whole"
+        assert B.paste.upload("tiny", 5.0) == "", "a stub page went up for a paste"
+        N.http_fetch = lambda *a, **k: R(b"<html>error</html>")
+        assert B.paste.upload(body, 5.0) == "", "a non-url answer became a link"
+    finally:
+        N.http_fetch = saved
+    return "one-hour link, capped, no invented url"
+
+
+def t_boot_logs_the_real_engine():
+    """The version that actually runs is written to the log on every boot."""
+    src = open(os.path.join(HERE, "bot.py"), encoding="utf-8").read()
+    assert 'log.warning("engine yt-dlp %s (rc=%s)"' in src, \
+        "the boot does not log the engine it runs"
+    ver = B.ydl_version()
+    assert ver, "no engine version to log"
+    return "boot logs yt-dlp %s" % ver
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -3337,6 +3586,10 @@ def main():
     args = ap.parse_args()
     global ONLINE
     ONLINE = args.online
+    # The deep diagnosis (the api paths and the body paste) is the one part of a
+    # failing link that leaves the box, so the suite runs with it off; its own check
+    # turns it on and stubs the network.
+    B.DEEP_DIAG["on"] = False
     TMP = os.path.join(B.WORK, "tests")
     shutil.rmtree(TMP, ignore_errors=True)
     os.makedirs(TMP, exist_ok=True)
@@ -3443,6 +3696,12 @@ def main():
     check("reader: the phone page is the third try", t_the_reader_tries_the_phone_page_last)
     check("reader: an escaped page still gives its routes", t_an_escaped_page_still_gives_its_routes)
     check("reader: the probe skips without a link", t_the_probe_says_so_when_there_is_no_link)
+    check("reader: the script selector is the fourth try", t_the_script_selector_is_the_fourth_reader)
+    check("page: the direct line carries the markers", t_the_page_line_says_what_the_body_had)
+    check("api: the site's own paths are asked", t_the_api_probes_are_listed_per_site)
+    check("api: an answer that carries a stream is used", t_an_api_that_hands_back_a_stream_is_a_download)
+    check("paste: the body goes up, bounded", t_the_body_paste_is_bounded_and_gives_a_url)
+    check("engine: the boot logs what runs", t_boot_logs_the_real_engine)
     check("cascade: a yt-dlp crash falls through", t_extractor_crash_falls_through)
     check("gallery: one slot, cap during the download", t_gallery_takes_a_slot_and_stops_at_the_cap)
     check("jobs: a full disk stops a job early", t_job_refuses_when_the_disk_is_full)

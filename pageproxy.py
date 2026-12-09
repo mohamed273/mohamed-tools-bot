@@ -8,6 +8,7 @@ still fetched straight from the CDN, by the bot, with no cookies.
 
 Tested 2026-12-09 from a normal host, html mode:
   r.jina.ai                 200, 578 KB, token stream present, ~0.4 s
+  r.jina.ai + script selector 200, 181 KB, token stream present, ~0.5 s
   api.allorigins.win        522
   api.codetabs.com          521
   corsproxy.io / cors.lol   401 (key now required)
@@ -48,11 +49,16 @@ def _mobile_url(url):
 # name, url template ({url} = the page, unencoded), extra headers, url transform.
 # The second asks the same reader for a fresh render: its cache can hold an older body
 # of the page. The third asks for the phone version, which some sites serve whole.
+# The fourth takes a different path inside the reader: it returns the page's own
+# <script> contents, so a body the html mode mangles or serves stale can still arrive
+# whole. Order matters: the cheapest shape that has worked goes first.
 PROXIES = (
     ("jina", "https://r.jina.ai/{url}", {"x-respond-with": "html"}, None),
     ("jina-fresh", "https://r.jina.ai/{url}",
      {"x-respond-with": "html", "x-no-cache": "true"}, None),
     ("jina-mobile", "https://r.jina.ai/{url}", {"x-respond-with": "html"}, _mobile_url),
+    ("jina-script", "https://r.jina.ai/{url}",
+     {"x-respond-with": "html", "x-target-selector": "script"}, None),
 )
 
 MIN_BYTES = 20000
@@ -104,15 +110,18 @@ def _fetch(tpl, hdr, url, timeout):
     return got
 
 
-def read(url, take, budget=9.0, report=None):
+def read(url, take, budget=9.0, report=None, keep=None):
     """Try each reader until take(body) accepts one.
 
     take(body) is the caller's validation: it reads the html and returns whatever
     it extracted, or a falsy value to mean "this is not the page". Every attempt is
     appended to `report` (a list) so the caller can say what each reader did.
+    `keep`, when given, is filled with the largest body seen and the reader that
+    sent it: the caller may need those exact bytes when every reader loses.
     Returns (name, value), or ("", None) when no reader gave a usable page.
     """
     report = report if report is not None else []
+    best = {"proxy": "", "body": ""}
     stop = time.time() + max(1.5, float(budget))
     for name, tpl, hdr, url_fn in PROXIES:
         left = stop - time.time()
@@ -123,6 +132,8 @@ def read(url, take, budget=9.0, report=None):
             continue                    # this shape does not apply to this link
         got = _fetch(tpl, hdr, page, min(20.0, left))
         body = got.pop("body", "")
+        if len(body) > len(best["body"]):      # one body only: this host has 256 MB
+            best["proxy"], best["body"] = name, body
         attempt = {"proxy": name, "routes": 0, "validated": False}
         attempt.update(got)
         report.append(attempt)
@@ -154,4 +165,6 @@ def read(url, take, budget=9.0, report=None):
             return name, value
         log.info("reader %s gave the page for %s but no media came out of it",
                  name, urllib.parse.urlsplit(url).netloc)
+    if keep is not None and best["body"]:
+        keep.update(best)
     return "", None
