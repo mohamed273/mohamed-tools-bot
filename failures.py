@@ -16,6 +16,11 @@ AGE_GATE = "بوابة سن"
 # The page lane puts this one in its line when every exit it dialled came back with
 # nothing at all: the site was never reached, which is not the same as being refused.
 NO_EXIT = "مفيش بروكسي"
+# The page lane puts this one in its line when the page it did reach builds its video
+# inside the site's own player (jwplayer, hls.js, an /api/stream call, or a second page
+# we opened for nothing) and hands out no link. The site answered: the player is the
+# only way in, and we do not run it. Neither a refusal nor a broken site.
+PLAYER_ONLY = "مشغل جوه الصفحة"
 
 # code, kind, patterns (lower case, first match wins)
 TABLE = (
@@ -51,6 +56,9 @@ TABLE = (
     ("F-15", "age-gate", ()),
     # Also read off the lanes, never off text: nothing answered, so there is no text.
     ("F-16", "no-exit", ()),
+    # Read off the lanes too: the page arrived and its player page was opened, and
+    # neither carried a link we can follow. Honest name, honest next step.
+    ("F-17", "player-only", ()),
 )
 
 SENTENCES = {
@@ -75,6 +83,31 @@ SENTENCES = {
     "F-16": "الموقع مش راضي يفتح من السيرفر ده دلوقتي، وجرّبت عناوين تانية كلها فشلت. "
             "جرّب تاني بعد دقيقة، ولو نفس الحكاية نزّله من تليفونك وابعتهولي الملف وأنا أبعتهولك.",
     GENERIC: "حصل خطأ مش معروف عندي. دوس «📋 انسخ التفاصيل» وابعتلي النص ده وأنا أشوفه.",
+    "F-17": "الموقع بيشغّل الفيديو بمشغل جوه صفحته، ومش بيدّي لينك جاهز ننزّله. "
+            "نزّله من تليفونك وابعتهولي الملف وأنا أبعتهولك.",
+}
+
+# What he actually sees in the chat: one short line, what happened plus the single next
+# step. The longer wording above is kept for the block he forwards, so nothing is lost.
+SHORT = {
+    "F-01": "الفيديو مش موجود خلاص. لو معاك نسخة على تليفونك ابعتهالي.",
+    "F-02": "الموقع شايله بسبب حقوق نشر. جرّب مصدر تاني.",
+    "F-03": "ممنوع في بلد السيرفر. نزّله من تليفونك وابعتهولي الملف.",
+    "F-04": "محتاج تأكيد سن. نزّله من تليفونك وابعتهولي الملف.",
+    "F-05": "للمشتركين بس. نزّله من تليفونك وابعتهولي الملف.",
+    "F-06": "محمي بحقوق رقمية ومش بينزل. لو معاك نسخة ابعتهالي.",
+    "F-07": "الموقع رافض الطلبات الكتير. استنى شوية وجرّب تاني.",
+    "F-08": "بيطلب تسجيل دخول. نزّله من تليفونك وابعتهولي الملف.",
+    "F-09": "الموقع بيحجب السيرفر. جرّب لينك تاني أو نزّله من تليفونك.",
+    "F-10": "مالقيتش لينك تحميل مباشر. نزّله من تليفونك وابعتهولي الملف.",
+    "F-11": "النت قطع في النص. جرّب تاني بعد شوية.",
+    "F-12": "الملف أكبر من الحد. جرّب جودة أقل.",
+    "F-13": "أداة التنزيل مش متاحة دلوقتي. جرّب تاني بعد شوية.",
+    "F-14": "الموقع غيّر صفحته والأداة محتاجة تحديث. جرّب تاني بعد شوية.",
+    "F-15": "الموقع بيطلب تأكيد السن والدخول. نزّله من تليفونك وابعتهولي الملف.",
+    "F-16": "الموقع مش راضي يفتح من السيرفر. جرّب تاني بعد دقيقة، أو نزّله من تليفونك.",
+    "F-17": "الفيديو جوه مشغل الموقع ومفيش لينك جاهز. نزّله من تليفونك وابعتهولي الملف.",
+    GENERIC: "حصل خطأ مش معروف. دوس «📋 انسخ التفاصيل» وابعتلي النص.",
 }
 
 KINDS = {code: kind for code, kind, _ in TABLE}
@@ -116,6 +149,8 @@ def classify(raw, state="error", lanes=None):
         seen = " ".join(str(v or "") for v in (lanes.values() if hasattr(lanes, "values") else []))
         if AGE_GATE in seen:            # the site refused: it asked for age and a login
             return "F-15"
+        if PLAYER_ONLY in seen:         # it answered; only its own player has the video
+            return "F-17"
         if NO_EXIT in seen:             # nothing answered at all: never reached
             return "F-16"
     if state == "timeout":
@@ -131,6 +166,12 @@ def classify(raw, state="error", lanes=None):
 
 
 def sentence(code):
+    """The one short line he sees in the chat."""
+    return SHORT.get(code) or SHORT[GENERIC]
+
+
+def explained(code):
+    """The longer wording, kept for the block he forwards when he wants the why."""
     return SENTENCES.get(code) or SENTENCES[GENERIC]
 
 
@@ -164,6 +205,7 @@ def detail_block(code, raw="", host="", build="", tool="", kind="", lanes=None):
         "الأداة: %s" % (tool or "yt-dlp"),
         "الإصدار: %s" % (build or "غير معروف"),
         "الخطأ: %s" % (redact(_error_line(raw)) or "مفيش نص خطأ"),
+        "الشرح: %s" % explained(code),
     ]
     if lanes:
         lines.append("المسارات:")

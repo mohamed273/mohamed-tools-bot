@@ -51,6 +51,12 @@ MEDIA_SCORE = (("mp4", 4), ("webm", 3), ("m4v", 3), ("mov", 3), ("m3u8", 2), ("m
 IFRAME_RE = re.compile(r'<iframe[^>]+src=["\']([^"\']+)["\']', re.I)
 
 
+# A page that carries one of these builds its video inside the site's own player and
+# hands out no file link: the player is the only way in, and we do not run it.
+PLAYER_LIBS = ("jwplayer", "hls.js", "video.js", "videojs", "shaka-player", "plyr",
+               "flowplayer", "clappr", "/api/stream", "mediaelement")
+
+
 PLAYER_HINT = ("youtube.com/embed/", "youtube-nocookie.com/embed/", "player.vimeo.com/",
                "dailymotion.com/embed/", "facebook.com/plugins/video", "ok.ru/videoembed",
                "player.twitch.tv", "streamable.com/e/", "drive.google.com/file", "/embed/")
@@ -233,7 +239,8 @@ def page_routes(url, deadline=None, headers=None, page=""):
         page = _get_text(url, timeout=20, headers=headers)
     if not page:
         return {"title": "", "dur": 0, "routes": [], "size": 0, "head": "",
-                "initials": False, "sources": 0, "script": 0, "gate": "", "page": ""}
+                "initials": False, "sources": 0, "script": 0, "gate": "", "player": "",
+                "page": ""}
     title = ""
     m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
     if m:
@@ -333,6 +340,21 @@ def page_routes(url, deadline=None, headers=None, page=""):
             name = obj.get("name")
             if not title and isinstance(name, str) and name.strip():
                 title = name.strip()[:120]
+    # The site answered and its video lives inside its own player: a library it loads,
+    # an /api/stream call it makes, or a second page we opened and got nothing out of.
+    # That is a different story from a site that broke or never answered.
+    player = ""
+    if not routes:
+        low = page.lower()
+        for lib in PLAYER_LIBS:
+            if lib in low:
+                player = lib
+                break
+        if not player and frames:
+            try:
+                player = "iframe " + urllib.parse.urlsplit(frames[0]).netloc
+            except Exception:  # noqa: BLE001
+                player = "iframe"
     return {"title": title, "dur": dur, "routes": routes, "size": len(page),
             "head": page[:300],
             # what the body itself looks like: a page can arrive with its player
@@ -346,4 +368,5 @@ def page_routes(url, deadline=None, headers=None, page=""):
             "gate": "age" if ("avPlaceholderComponent" in page
                                or '"xplayerSettings":null' in page
                                or '"xplayerSettings": null' in page) else "",
+            "player": player,
             "page": page}

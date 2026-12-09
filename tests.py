@@ -4261,6 +4261,94 @@ def t_no_exit_at_all_is_its_own_code():
     return "no exit -> F-16, gate still outranks it"
 
 
+def t_a_player_only_page_is_its_own_code():
+    """vidara.to answers, and its video lives inside the site's own player: jwplayer and
+    an /api/stream call, or a second page we open and get nothing out of. That is not
+    "the site never answered" (F-16) and not a broken site, so it has its own code."""
+    player = ('<html><title>vidara</title><script '
+              'src="https://ssl.p.jwpcdn.com/player/v/8.36.2/jwplayer.js"></script>'
+              '<script>jwplayer("v").setup({file: "/api/stream"});</script></html>')
+    got = P.page_routes("https://vidara.to/e/ZD8Q6C28OpPsY", time.time() + 5, None, player)
+    assert not got["routes"], got["routes"]
+    assert got.get("player") == "jwplayer", got.get("player")
+    # a page that carries the stream itself is a route, never this marker
+    good = P.page_routes("https://x.example/v/1", time.time() + 5, None,
+                         '<html><script src="/jwplayer.js"></script>'
+                         '<meta property="og:video" content="https://cdn.x/v.mp4"></html>')
+    assert good["routes"] and good.get("player") == "", (good["routes"], good.get("player"))
+    # a player page we opened and got nothing out of counts the same
+    saved = P._get_text
+    P._get_text = lambda u, **k: '<html><script src="/player.js"></script></html>'
+    try:
+        frame = P.page_routes("https://vidara.to/e/x", time.time() + 5, None,
+                              '<html><iframe src="https://vabiou.com/e/ZD8Q6C28OpPsY">'
+                              '</iframe></html>')
+    finally:
+        P._get_text = saved
+    assert not frame["routes"], frame["routes"]
+    assert frame.get("player") == "iframe vabiou.com", frame.get("player")
+    quiet = P.page_routes("https://plain.example/v/1", time.time() + 5, None,
+                          '<html><body>nothing here</body></html>')
+    assert quiet.get("player") == "", quiet.get("player")
+
+    lanes = {"اللاعب": "%s (jwplayer) ومفيش لينك جاهز" % F.PLAYER_ONLY,
+             "proxy:sum": "%s: جرّبت ٤٩ عنوان" % F.NO_EXIT}
+    assert F.classify("", "error", lanes) == "F-17", F.classify("", "error", lanes)
+    code, text = F.explain("", "error", lanes)
+    assert code == "F-17" and "تليفونك" in text and "\n" not in text, (code, text)
+    block = F.detail_block("F-17", "", "vidara.to", "b", "yt-dlp 2026.12.6", lanes=lanes)
+    assert "player-only" in block and "no-exit" not in block, block
+    # a real dead end is still F-16 when no player was found
+    assert F.classify("", "error", {"proxy:sum": lanes["proxy:sum"]}) == "F-16"
+    return "F-17 player-only, F-16 no longer claims it"
+
+
+def t_every_failure_is_one_short_line():
+    """He asked not to see failures: the chat line is short, and the longer wording and
+    the lane-by-lane breakdown survive in the block behind the details button."""
+    for code in list(F.KINDS) + [F.GENERIC]:
+        text = F.sentence(code)
+        assert "\n" not in text, "code %s is more than one line" % code
+        assert len(text) <= 95, (code, len(text))
+        assert F.explained(code), code
+    assert len({F.sentence(c) for c in F.KINDS}) == len(F.KINDS), "two codes share a line"
+    block = F.detail_block("F-16", "ERROR: x", "site.example", "b", "yt-dlp",
+                           lanes={"الصفحة": "وصل ١٨ كيلو"})
+    assert F.explained("F-16") in block, "the long wording must survive in the block"
+    assert "المسارات" in block and "الصفحة" in block, block
+    assert "الشرح:" in block, block
+    return "%d codes, one short line each, detail kept in the block" % len(F.KINDS)
+
+
+def t_link_failed_sends_one_line_and_keeps_the_detail():
+    """The message on a dead link is one line plus the button; the block is stored for
+    the button and written to the log, not pushed into his chat."""
+    sent = {}
+    saved_edit = B.edit_status
+
+    async def fake_edit(msg, text, markup=None):
+        sent["text"] = text
+        sent["markup"] = markup
+
+    class _U:
+        effective_user = type("u", (), {"id": UID})()
+
+    B.edit_status = fake_edit
+    try:
+        asyncio.run(B.link_failed(_U(), object(), "https://vidara.to/e/ZD8Q6C28OpPsY", "",
+                                  lanes={"اللاعب": "%s (jwplayer)" % F.PLAYER_ONLY}))
+    finally:
+        B.edit_status = saved_edit
+    text = sent.get("text") or ""
+    assert text.startswith("❌ F-17 · "), text
+    assert "\n" not in text, repr(text)
+    assert len(text) <= 120, len(text)
+    assert sent.get("markup") is not None, "the details button must stay"
+    block = B._FAIL_BLOCKS.get(UID) or ""
+    assert "اللاعب" in block and "المسارات" in block, block
+    return "one line in the chat, the block kept for the button"
+
+
 def t_the_pool_is_parsed_clean():
     """A public list is text from the internet: only real addresses come out of it."""
     text = ("1.1.1.1:80\n\n# a comment\n1.1.1.1:80\nbad:port\n"
@@ -4966,6 +5054,10 @@ def main():
     check("card: the picked height is the file", t_the_picked_height_is_the_file)
     check("card: av1 is labelled, h264 first", t_av1_is_labelled_and_never_the_default)
     check("proxy: no exit at all is F-16", t_no_exit_at_all_is_its_own_code)
+    check("failures: a player-only page is F-17",
+          t_a_player_only_page_is_its_own_code)
+    check("failures: one short line, detail kept", t_every_failure_is_one_short_line)
+    check("failures: the chat gets one line", t_link_failed_sends_one_line_and_keeps_the_detail)
     check("proxy: the pool is parsed clean", t_the_pool_is_parsed_clean)
     check("proxy: the page lane takes the exit", t_the_page_lane_takes_the_proxy_exit)
     check("failures: the block names every lane", t_failure_block_names_every_lane)

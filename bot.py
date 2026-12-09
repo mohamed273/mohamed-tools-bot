@@ -1720,19 +1720,22 @@ async def on_fail_details(update, ctx):
 
 
 async def link_failed(update, status, url, raw, lanes=None):
-    """A failed download, in one message: the code, the reason, and a block to forward."""
+    """A failed download: one short line with one next step, and the block behind the button."""
     host = _host_of(url)
     code = failures.classify(raw if isinstance(raw, str) else "", "error", lanes)
     text = failures.sentence(code)
+    uid = update.effective_user.id
     try:
-        _FAIL_BLOCKS[update.effective_user.id] = failures.detail_block(
+        block = failures.detail_block(
             code, raw, host, build_id(), "yt-dlp " + (ydl_version() or ""), lanes=lanes)
+        if ck_site_key(url):            # a site he can log into: the hint lives in the block
+            block += "\nالجلسة: «⚙️ الإعدادات» ← «🔑 دخول المواقع» لو عنده جلسة محفوظة."
+        _FAIL_BLOCKS[uid] = block
+        # the lane-by-lane breakdown is for the log and the button, never his chat
+        log.warning("failure %s on %s\n%s", code, host, block)
     except Exception as e:  # noqa: BLE001
         log.warning("failure block failed: %s", str(e)[:120])
-    line = "❌ %s · %s" % (code, text)
-    if ck_site_key(url):
-        line += "\nولو عندك جلسة محفوظة: «⚙️ الإعدادات» ← «🔑 دخول المواقع»."
-    await edit_status(status, line, markup=kb_fail())
+    await edit_status(status, "❌ %s · %s" % (code, text), markup=kb_fail())
 
 
 def _fail_line(url):
@@ -1868,6 +1871,10 @@ async def resolve_media(url, site, status=None, diag=None):
             return None
         if not got["routes"]:
             say("مباشر", _page_line(got))   # what the site itself handed this host
+            if got.get("player"):
+                # it answered, and only its own player holds the video
+                say("اللاعب", "%s (%s) ومفيش لينك جاهز" % (failures.PLAYER_ONLY,
+                                                           got["player"]))
             head300 = (got.get("head") or "")[:300]
             try:                            # what a shell looks like: the log, never his message
                 ops_log("page:shell", False, 0.0, "%s :: %r" % (host, head300[:90]))
