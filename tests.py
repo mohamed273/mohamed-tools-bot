@@ -2306,6 +2306,182 @@ class _SliceResp:
         self.closed = True
 
 
+def t_a_killed_download_ends_in_one_line():
+    """A child killed at 83% is never probed or sent: pieces go, one line, retry offered."""
+    d = os.path.join(TMP, "killed")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    for name in ("lnk_9.mp4", "lnk_9.mp4.part", "lnk_9.mp4.ytdl"):
+        with open(os.path.join(d, name), "wb") as fh:
+            fh.write(b"truncated" * 100)
+    saved = (B.run_ydl_smart, B.probe)
+
+    async def killed_run(args, timeout, on_line=None, url="", should_stop=None):
+        return -9, ("[download]  83.6% of ~494.09MiB at 288.71KiB/s ETA 04:12 "
+                    "(frag 52/62)"), True
+
+    async def never_probe(path):
+        raise AssertionError("a killed download was probed: %s" % os.path.basename(path))
+
+    B.run_ydl_smart, B.probe = killed_run, never_probe
+    try:
+        try:
+            asyncio.run(B._grab({"url": "https://cdn.test/v", "site": "test"}, "v", d, "9",
+                                B._Quiet()))
+        except B.Cut as e:
+            assert int(e.percent or 0) == 83, "the line lost the percentage: %r" % (e.percent,)
+        else:
+            raise AssertionError("a killed download was treated as a finished file")
+    finally:
+        B.run_ydl_smart, B.probe = saved
+    left = [n for n in os.listdir(d) if n.startswith("lnk_9.")]
+    assert not left, "the killed pieces were left on disk: %r" % left
+    # 494 MB at 300 KiB/s needs about 28 minutes: the outer timeout must not be the killer
+    assert B.YDL_TIMEOUT >= 1800 and B.DL_TIMEOUT >= 1800, \
+        "the total timeout still kills a big file that is moving"
+
+    # and what he sees: one clean line with the retry button, never a traceback
+    seen = {}
+    saved2 = (B._grab, B.edit_status, B.dl_history_add, B.ram_problem,
+              B.free_space_problem)
+
+    async def cut_grab(link, want, outdir, stamp, status, stop=None):
+        raise B.Cut(83.6, "killed rc=-9")
+
+    async def record_status(status, text, markup=None):
+        seen["text"] = text
+        seen["markup"] = markup
+
+    B._grab, B.edit_status = cut_grab, record_status
+    B.dl_history_add = lambda *a, **k: None
+    B.ram_problem = lambda: ""
+    B.free_space_problem = lambda: ""
+    job = {"id": "k1", "uid": UID, "link": {"url": "https://cdn.test/v"},
+           "want": "v", "cancelled": False}
+    upd = type("U", (), {"callback_query": None,
+                         "effective_message": type("M", (), {"chat_id": UID})()})()
+    ctx = type("C", (), {"user_data": {}})()
+    try:
+        asyncio.run(B._download_and_send(upd, ctx, job, B._Quiet(), TMP, "9"))
+    finally:
+        (B._grab, B.edit_status, B.dl_history_add, B.ram_problem,
+         B.free_space_problem) = saved2
+    text = seen.get("text") or ""
+    assert text == B.cut_line(83.6), "he did not get the cut line: %r" % text
+    assert "\n" not in text and "Traceback" not in text, text
+    buttons = [b.callback_data for row in seen["markup"].inline_keyboard for b in row]
+    assert buttons == ["job:again:k1"], "the retry button is missing: %r" % buttons
+    return "kill at 83%: no probe, pieces gone, one line with retry"
+
+
+def t_an_unreadable_file_is_never_a_download():
+    """ffprobe cannot read it: no raise, no send, one line with the retry button."""
+    d = os.path.join(TMP, "broken")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "lnk_1_fallback.mp4")
+    with open(path, "wb") as fh:                      # an error page under a video name
+        fh.write(b"<html><body>404 not found</body></html>" * 200)
+
+    info = asyncio.run(B.probe(path))
+    assert isinstance(info, dict), info
+    assert not B._usable_media(info), "a text file passed as media: %r" % info
+    assert info.get("vcodec") == "" and not info.get("duration"), info
+
+    seen = {}
+    saved = (B._grab, B.edit_status, B.dl_history_add, B.ram_problem,
+             B.free_space_problem)
+
+    async def good_grab(link, want, outdir, stamp, status, stop=None):
+        return path, None
+
+    async def record_status(status, text, markup=None):
+        seen["text"] = text
+        seen["markup"] = markup
+
+    B._grab, B.edit_status = good_grab, record_status
+    B.dl_history_add = lambda *a, **k: None
+    B.ram_problem = lambda: ""
+    B.free_space_problem = lambda: ""
+    job = {"id": "b1", "uid": UID, "link": {"url": "https://cdn.test/v"},
+           "want": "v", "cancelled": False}
+    upd = type("U", (), {"callback_query": None,
+                         "effective_message": type("M", (), {"chat_id": UID})()})()
+    ctx = type("C", (), {"user_data": {}})()
+    try:
+        asyncio.run(B._download_and_send(upd, ctx, job, B._Quiet(), TMP, "1"))
+    finally:
+        (B._grab, B.edit_status, B.dl_history_add, B.ram_problem,
+         B.free_space_problem) = saved
+    assert seen.get("text") == B.cut_line(), "he did not get the cut line: %r" % seen.get("text")
+    buttons = [b.callback_data for row in seen["markup"].inline_keyboard for b in row]
+    assert buttons == ["job:again:b1"], buttons
+    assert not os.path.exists(path), "the broken file was left behind"
+    return "an unreadable file: empty probe, one line, retry, deleted"
+
+
+def t_a_silent_ytdlp_run_is_cut_but_a_merge_is_not():
+    """yt-dlp that says nothing is stalled; a merge that says nothing is healthy."""
+    d = os.path.join(TMP, "ydlstall")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    saved = (B.run_ydl_smart, B.probe, B.STALL_SECONDS, B._rss_mb)
+    B.STALL_SECONDS = 1.0
+    B._rss_mb = lambda: 10.0                       # never the memory guard
+    B.probe = lambda path: None                    # not reached
+
+    # a) silence: the child is stopped and the pieces are dropped
+    async def silent_run(args, timeout, on_line=None, url="", should_stop=None):
+        end = time.time() + 6
+        while time.time() < end:
+            if should_stop is not None and should_stop():
+                return -9, "", True
+            await asyncio.sleep(0.05)
+        return 0, "", False
+
+    for name in ("lnk_5.mp4.part",):
+        with open(os.path.join(d, name), "wb") as fh:
+            fh.write(b"half" * 100)
+    B.run_ydl_smart = silent_run
+    try:
+        try:
+            asyncio.run(B._grab({"url": "https://cdn.test/v", "site": "test"}, "v", d, "5",
+                                B._Quiet()))
+        except B.Stalled:
+            pass
+        else:
+            raise AssertionError("a silent yt-dlp run was not stopped")
+        assert not [n for n in os.listdir(d) if n.startswith("lnk_5.")], "pieces were left"
+    finally:
+        B.run_ydl_smart = saved[0]
+
+    # b) a merge that prints nothing for longer than the window is left alone
+    asked = {"stop": False}
+
+    async def merging_run(args, timeout, on_line=None, url="", should_stop=None):
+        if on_line is not None:
+            await on_line("[Merger] Merging formats into \"out.mp4\"")
+        end = time.time() + 2.5
+        while time.time() < end:                   # longer than the 1s stall window
+            if should_stop is not None and should_stop():
+                asked["stop"] = True
+                return -9, "", True
+            await asyncio.sleep(0.05)
+        with open(os.path.join(d, "lnk_6.mp4"), "wb") as fh:
+            fh.write(b"merged" * 1000)
+        return 0, "", False
+
+    B.run_ydl_smart = merging_run
+    try:
+        path, err = asyncio.run(B._grab({"url": "https://cdn.test/v", "site": "test"}, "v", d,
+                                        "6", B._Quiet()))
+    finally:
+        (B.run_ydl_smart, B.probe, B.STALL_SECONDS, B._rss_mb) = saved
+    assert not asked["stop"], "a merge was killed as if it were a stall"
+    assert path and os.path.exists(path), "the merged file was lost: %r" % (err,)
+    return "silent run cut, a long merge kept"
+
+
 def t_a_stalled_download_is_cut_and_told():
     """No bytes for a while: the transfer is stopped, the partial is gone, he is told once."""
     import dlseg as DS
@@ -3607,9 +3783,13 @@ def t_plain_fallback_when_the_tool_fails():
     async def run_ydl(args, timeout, on_line=None, url="", should_stop=None):
         return (1, "ERROR: [generic] boom", False)
 
+    real = os.path.join(out, "real.mp4")
+    asyncio.run(B.ff("-f", "lavfi", "-i", "testsrc=size=1280x720:rate=25:duration=10",
+                     "-pix_fmt", "yuv420p", real))
+    assert os.path.getsize(real) > 60000, "the fixture clip is too small to test with"
+
     async def dd(url, path, status, stop=None):
-        with open(path, "wb") as fh:
-            fh.write(b"\0" * (60 * 1024))
+        shutil.copyfile(real, path)
 
     B.run_ydl_smart = run_ydl
     B.download_direct = dd
@@ -6509,6 +6689,11 @@ def main():
     check("backup: silent unless it fails", t_backup_silent)
     check("download: parts by default when ranges are offered",
           t_download_uses_parts_when_the_site_allows_it)
+    check("download: a killed child ends in one line", t_a_killed_download_ends_in_one_line)
+    check("download: an unreadable file is never a download",
+          t_an_unreadable_file_is_never_a_download)
+    check("download: silent yt-dlp cut, long merge kept",
+          t_a_silent_ytdlp_run_is_cut_but_a_merge_is_not)
     check("download: a stall is cut, told once, retry offered",
           t_a_stalled_download_is_cut_and_told)
     check("download: a slow download is never cut", t_a_slow_download_is_never_cut)

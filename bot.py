@@ -272,12 +272,17 @@ async def ff(*args, timeout=JOB_TIMEOUT):
 
 
 async def probe(path):
-    out = await _run(
-        [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
-        timeout=90,
-    )
-    data = json.loads(out.decode("utf-8", "ignore") or "{}")
+    """What ffprobe says about a file. A file it cannot read comes back empty, never as a raise."""
     info = {"duration": 0.0, "width": 0, "height": 0, "vcodec": "", "acodec": "", "size": 0}
+    try:
+        out = await _run(
+            [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+            timeout=90,
+        )
+        data = json.loads(out.decode("utf-8", "ignore") or "{}")
+    except Exception as e:  # noqa: BLE001  a truncated file is a fact, not a crash
+        log.warning("probe could not read %s :: %s", os.path.basename(path), str(e)[:160])
+        return info
     try:
         info["duration"] = float(data.get("format", {}).get("duration") or 0)
         info["size"] = int(data.get("format", {}).get("size") or 0)
@@ -558,9 +563,12 @@ async def tts(text, voice, out, tries=3, rate_pct=0):
 # --------------------------------------------------------------------------
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 TIKTOK_RE = re.compile(r"https?://(?:www\.|m\.|vt\.|vm\.)?tiktok\.com/", re.I)
-YDL_TIMEOUT = int(os.environ.get("YDL_TIMEOUT", "300"))
+# A big file on a slow phone link needs far longer than a few minutes: 494 MB at
+# 300 KiB/s is about 28 minutes. The stall watchdog is what stops a dead transfer
+# now, so these are only the outer bound and must not cut a download that is moving.
+YDL_TIMEOUT = int(os.environ.get("YDL_TIMEOUT", "1800"))
 YDL_MAX_BYTES = int(os.environ.get("YDL_MAX_BYTES", str(300 * 1024 * 1024)))
-DL_TIMEOUT = int(os.environ.get("DL_TIMEOUT", "420"))
+DL_TIMEOUT = int(os.environ.get("DL_TIMEOUT", "1800"))
 SITE_NAMES = (
     ("tiktok", "تيك توك"),
     ("youtube", "يوتيوب"),
@@ -959,6 +967,35 @@ def stall_line(seconds=None):
             "دوس «🔁 حاول تاني»." % _ar(int(STALL_SECONDS if seconds is None else seconds)))
 
 
+class Cut(Exception):
+    """The download was stopped before it finished: a kill, a timeout or a broken file."""
+
+    def __init__(self, percent=None, why="cut"):
+        super().__init__(why)
+        self.percent = percent
+
+
+def _last_pct(raw):
+    """The last percentage yt-dlp printed, for the line he reads. None if it never said."""
+    best = None
+    for line in (raw or "").splitlines():
+        hit = _DL_LINE.search(line)
+        if hit:
+            try:
+                best = float(hit.group(1))
+            except (TypeError, ValueError):
+                continue
+    return best
+
+
+def cut_line(percent=None):
+    """One line for a download that stopped short. The partial is gone; retry is the way on."""
+    if percent:
+        return ("التنزيل وقف عند %s٪ قبل ما يخلص، والملف الناقص اتمسح. دوس «🔁 حاول تاني»."
+                % _ar(int(percent)))
+    return "التنزيل وقف قبل ما يخلص، والملف الناقص اتمسح. دوس «🔁 حاول تاني»."
+
+
 class _Live:
     """One status message, edited at most once every PROGRESS_EVERY seconds.
 
@@ -1151,6 +1188,30 @@ def dl_history_read(uid, limit=5):
     except OSError:
         return []
     return out
+
+
+def _usable_media(info):
+    """True only for a file ffprobe could actually read: any stream, or a real duration."""
+    if not isinstance(info, dict):
+        return False
+    return bool(info.get("vcodec") or info.get("acodec") or float(info.get("duration") or 0) > 0)
+
+
+def _drop_pieces(outdir, prefix):
+    """A killed child leaves parts and notes behind: delete every piece of this attempt."""
+    gone = 0
+    try:
+        names = os.listdir(outdir)
+    except OSError:
+        return 0
+    for name in names:
+        if name.startswith(prefix):
+            try:
+                os.remove(os.path.join(outdir, name))
+                gone += 1
+            except OSError:
+                pass
+    return gone
 
 
 def _drop_partial(path):
@@ -2568,15 +2629,23 @@ async def _plain_fallback(url, outdir, stamp, status, stop=None):
     path = os.path.join(outdir, "lnk_%s_fallback.mp4" % stamp)
     try:
         await download_direct(url, path, status, stop)
-    except (dlseg.Stopped, Stalled):
+    except (dlseg.Stopped, Stalled, Cut):
         raise
     except Exception as e:  # noqa: BLE001
         log.info("plain fallback failed %s :: %s", url[:80], str(e)[:120])
         return None
     try:
-        return path if os.path.getsize(path) > 50000 else None
+        if os.path.getsize(path) <= 50000:
+            _drop_partial(path)
+            return None
     except OSError:
         return None
+    if not _usable_media(await probe(path)):
+        # an error page saved under a .mp4 name is not a download
+        log.warning("plain fallback gave back something that is not media: %s", url[:90])
+        _drop_partial(path)
+        return None
+    return path
 
 
 async def _grab(link, want, outdir, stamp, status, stop=None):
@@ -2596,20 +2665,23 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
         path = os.path.join(outdir, "lnk_%s.mp4" % stamp)
         try:
             await download_direct(direct, path, status, stop)
-        except (dlseg.Stopped, Stalled):
+        except (dlseg.Stopped, Stalled, Cut):
             raise
         except Exception as e:  # noqa: BLE001
             log.warning("direct download failed %s :: %s", link.get("url"), str(e)[:300])
             return None, "التنزيل قطع. جرّب تاني."
     else:
         outtmpl = os.path.join(outdir, "lnk_%s.%%(ext)s" % stamp)
-        state = {"pct": -10.0, "at": 0.0, "ram": False, "ram_at": 0.0}
+        state = {"pct": -10.0, "at": 0.0, "ram": False, "ram_at": 0.0,
+                 "beat": time.time(), "post": False, "stalled": False}
 
-        def _out_of_memory():
-            """Stop the child before the host kills the bot for it.
+        def _stop_child():
+            """Stop the child for the reasons that are the bot's own, not the site's.
 
             Read at most once a second: this box has a quarter of a vCPU and yt-dlp
-            prints a line far more often than that.
+            prints a line far more often than that. The stall test is on yt-dlp going
+            silent, and it is switched off while a merge or a remux runs, because that
+            phase prints nothing for a long time and is perfectly healthy.
             """
             now = time.time()
             if now - state["ram_at"] < 1.0:
@@ -2618,13 +2690,20 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
             if _rss_mb() > RAM_LIMIT_MB * RAM_GUARD:
                 state["ram"] = True
                 return True
+            if stop is not None and stop():
+                return True
+            if not state["post"] and now - state["beat"] >= STALL_SECONDS:
+                state["stalled"] = True
+                return True
             return False
 
         live = _Live(status)
 
         async def on_line(line):
+            state["beat"] = time.time()
             hit = _DL_LINE.search(line)
             if hit:
+                state["post"] = False
                 pct = float(hit.group(1))
                 total = float(hit.group(2)) * _DL_UNITS.get(hit.group(3), 1)
                 speed = float(hit.group(4) or 0) * _DL_UNITS.get(hit.group(5) or "B", 1)
@@ -2633,6 +2712,7 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
                 return
             if line.strip().startswith(_PROCESS_MARKS):
                 # merging, remuxing, pulling the audio out: no total to divide by
+                state["post"] = True
                 await live.say("بجهّز الملف... ⏳", force=True)
 
         common = (_ydl_site_args(target)
@@ -2647,7 +2727,7 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
         disk = asyncio.create_task(_disk_progress(outdir, "lnk_%s." % stamp, live))
         try:
             rc, out, killed = await run_ydl_smart(args, YDL_TIMEOUT, on_line, url=target,
-                                                  should_stop=_out_of_memory)
+                                                  should_stop=_stop_child)
         finally:
             disk.cancel()
         made = []
@@ -2658,6 +2738,19 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
                     continue
                 if os.path.getsize(p) > 0:
                     made.append(p)
+        if killed:
+            # A killed child leaves a piece that looks like a video and is not one.
+            # Never probe it and never send it: the pieces go and he gets one line.
+            gone = _drop_pieces(outdir, "lnk_%s." % stamp)
+            log.warning("download killed rc=%s ram=%s stalled=%s, dropped %s pieces :: %s",
+                        rc, state["ram"], state["stalled"], gone, (out or "")[-300:])
+            if stop is not None and stop():
+                raise dlseg.Stopped("cancelled")
+            if state["ram"]:
+                return None, ram_line()
+            if state["stalled"]:
+                raise Stalled("no output for %ds" % int(STALL_SECONDS))
+            raise Cut(_last_pct(out), "killed rc=%s" % rc)
         if not made:
             log.warning("download failed rc=%s killed=%s :: %s", rc, killed, (out or "")[-500:])
             if state["ram"]:
@@ -2992,6 +3085,11 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
         dl_history_add(job.get("uid"), link, "failed", note="stalled")
         await edit_status(status, stall_line(), markup=kb_job_retry(job.get("id") or ""))
         return
+    except Cut as e:
+        dl_history_add(job.get("uid"), link, "failed", note="cut")
+        await edit_status(status, cut_line(e.percent),
+                          markup=kb_job_retry(job.get("id") or ""))
+        return
     if not path:
         dl_history_add(job.get("uid"), link, "failed", note=(err or "")[:40])
         await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
@@ -2999,6 +3097,13 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
 
     info = await probe(path)
     size = os.path.getsize(path)
+    if not _usable_media(info):
+        # ffprobe could not read it: a truncated piece or an error page is not a video
+        log.warning("the download produced nothing readable: %s (%s bytes)", path, size)
+        _drop_partial(path)
+        dl_history_add(job.get("uid"), link, "failed", note="broken")
+        await edit_status(status, cut_line(), markup=kb_job_retry(job.get("id") or ""))
+        return
     if want != "a" and not (info.get("width") or info.get("height")):
         log.info("downloaded file has no video stream, sending it as audio")
         want = "a"
@@ -3034,6 +3139,11 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
             except Stalled:
                 dl_history_add(job.get("uid"), link, "failed", note="stalled")
                 await edit_status(status, stall_line(),
+                                  markup=kb_job_retry(job.get("id") or ""))
+                return
+            except Cut as e:
+                dl_history_add(job.get("uid"), link, "failed", note="cut")
+                await edit_status(status, cut_line(e.percent),
                                   markup=kb_job_retry(job.get("id") or ""))
                 return
             if not path:
