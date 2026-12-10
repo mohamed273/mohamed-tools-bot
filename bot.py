@@ -56,7 +56,8 @@ from sheets_calc import (_col_letter, xl_apply, XL_NUM_FMT,  # noqa: E402
                          _format_sheet, _formula_for, _set, _shift_formula,
                          _summary_block, _text_cols)
 from sheets_calc import (xl_preview, xl_sheets, xl_to_csv, xl_parse_ar,  # noqa: E402
-                         sheet_stats, norm_ar, split_instruction, skipped_ops, OP_AR)
+                         sheet_stats, norm_ar, split_instruction, skipped_ops,
+                         mentioned_ops, OP_AR)
 from sheets_calc import (_REF_RE, _cell_num, _find_col, _numeric_cols,  # noqa: E402
                           _normalize_ops)
 from keyboards import (  # noqa: E402
@@ -4433,10 +4434,20 @@ XL_SYSTEM = (
 )
 
 
-def xl_model_ops(instruction, headers, sample):
+# Asked only when the first answer came back empty: a vague sentence is still his
+# instruction, so the model picks the closest op instead of handing him a rephrase.
+XL_STRICT = (
+    "The instruction is vague or the wording is unusual. Return the single closest "
+    "operation from the allowed list that a person would accept, using the exact header "
+    "names you were given. Never return an empty list, and never ask for a rewrite."
+)
+
+
+def xl_model_ops(instruction, headers, sample, strict=False):
     user = "Headers: %s\nSample rows: %s\nInstruction: %s" % (
         ", ".join(headers), json.dumps(sample, ensure_ascii=False), instruction)
-    content = brain.chat(XL_SYSTEM, user, timeout=90).strip()
+    system = XL_SYSTEM + (" " + XL_STRICT if strict else "")
+    content = brain.chat(system, user, timeout=90).strip()
     if content.startswith("```"):
         content = re.sub(r"^```[a-zA-Z]*", "", content).rstrip("`").strip()
     start, end = content.find("{"), content.rfind("}")
@@ -4451,6 +4462,36 @@ def xl_model_ops(instruction, headers, sample):
 
 def _xl_path(ctx):
     return ctx.user_data.get("xlsx")
+
+
+def xl_file_whole(path, want=0):
+    """Whether the bytes on disk are the whole file the Bot API said it was sending."""
+    try:
+        have = os.path.getsize(path)
+    except OSError:
+        return False
+    return have > 0 and (not want or have >= int(want))
+
+
+def xl_zip_whole(path):
+    """Whether an xlsx is a complete archive. A cut-short upload opens and then dies."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as z:
+            if not z.namelist():
+                return False
+            return z.testzip() is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def xl_partial_line(have=0, want=0):
+    """One line for a file that did not arrive whole: name it, and ask for a resend."""
+    if have and want and have < want:
+        return ("الملف مش وصل كامل: وصلني %s كيلو من %s كيلو. ابعته تاني وأنا هستقبله."
+                % (_ar(max(1, have // 1024)), _ar(max(1, want // 1024))))
+    return "الملف مش وصل كامل. ابعته تاني وأنا هستقبله."
 
 
 async def on_xlsx(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4471,6 +4512,14 @@ async def on_xlsx(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as e:  # noqa: BLE001
         log.warning("xlsx download failed: %s", e)
         await edit_status(status, "مش قادر أسحب الملف. جرّب تبعته تاني.")
+        return
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    if not await asyncio.to_thread(xl_file_whole, path, size) or \
+            not await asyncio.to_thread(xl_zip_whole, path):
+        # the local server can hand back a short file; opening it would raise a zip
+        # error and he would hear "not understood" for something that never arrived
+        log.warning("xlsx arrived partial: %s bytes of %s", have, size)
+        await edit_status(status, xl_partial_line(have, size))
         return
     try:
         sheets = await asyncio.to_thread(xl_sheets, path)
@@ -4519,34 +4568,26 @@ async def on_xlsx(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply_markup=kb_xlsx())
 
 
-async def do_xl_edit(update, ctx, text):
+async def xl_execute(update, ctx, ops, asked="", status=None):
+    """One pass on one workbook: apply every op, hand back one file and one summary.
+
+    No parser and no model below this line, so a button press runs exactly the op
+    its own callback names, and one bad op cannot take the others down with it.
+    """
     msg = update.callback_query.message if update.callback_query else update.effective_message
     path = _xl_path(ctx)
     if not path or not os.path.exists(path):
         await msg.reply_text("ابعتلي ملف الإكسل الأول.")
         return
-    status = await msg.reply_text("بطبّق التعديل... 📊")
-    try:
-        headers, sample = await asyncio.to_thread(_xl_headers_sample, path)
-    except Exception:  # noqa: BLE001
-        headers, sample = [], []
-    try:
-        ops = await asyncio.to_thread(
-            _xl_ops_for, text, headers, await asyncio.to_thread(sheet_names, path), sample)
-    except Exception as e:  # noqa: BLE001
-        log.warning("xl ops failed: %s", e)
-        ops = []
-    if not ops:
-        await edit_status(status, "مش فاهم التعديل ده. جرب صيغة أبسط، مثال:\n"
-                                  "«نسّق الشيت واعمل داشبورد ورسم بياني» أو "
-                                  "«ضيف عمود الإجمالي = الكمية * السعر».")
-        return
-    if len(ops) > 1:
-        await edit_status(status, "فهمت %d عمليات، بطبقهم كلهم مرة واحدة... 📊" % len(ops))
+    if status is None:
+        if len(ops) > 1:
+            status = await msg.reply_text("بنفّذ %d عمليات مرة واحدة... 📊" % len(ops))
+        else:
+            status = await msg.reply_text("بطبّق التعديل... 📊")
     d = _xl_dir(update.effective_user.id)
     out = os.path.join(d, "edited_%d.xlsx" % int(time.time()))
     try:
-        out, notes = await asyncio.to_thread(xl_apply, path, ops, out)
+        out, results = await asyncio.to_thread(xl_run_ops, path, ops, out)
     except Exception as e:  # noqa: BLE001
         log.exception("xl apply failed")
         await edit_status(status, "حصلت مشكلة وأنا بعدّل الملف. جرّب تعديل أبسط.")
@@ -4560,13 +4601,11 @@ async def do_xl_edit(update, ctx, text):
         except Exception as e:  # noqa: BLE001
             log.warning("workbook write-back failed: %s", e)
     ctx.user_data["xlsx"] = out
-    lines = ["%d. %s" % (i, n) for i, n in enumerate(notes, start=1)]
-    summary = "\n".join(lines) or "مفيش تغيير واضح"
-    left = skipped_ops(ops)
+    text = xl_summary(results)
+    left = skipped_ops(ops, asked)
     if left:
-        summary += "\n\nسيبت من غير ما أعملها: " + "، ".join(left) + " (مطلبتهمش)"
-    head = "تم ✅ (%d عملية)\n" % len(ops) if len(ops) > 1 else "تم ✅\n"
-    await edit_status(status, head + summary[:1500])
+        text += "\n\nسيبت من غير ما أعملها: " + "، ".join(left) + " (مطلبتهمش)"
+    await edit_status(status, text[:1500])
     with open(out, "rb") as fh:
         await msg.reply_document(document=fh, filename="edited.xlsx",
                                  caption="الملف بعد التعديل. لو عايز تعديل تاني ابعته بالعربي.")
@@ -4576,6 +4615,44 @@ async def do_xl_edit(update, ctx, text):
             await msg.reply_document(
                 document=fh, filename="NagyTools.bas",
                 caption="ماكرو VBA: في إكسل اضغط Alt+F11 ثم File > Import File واختار الملف ده.")
+
+
+async def do_xl_edit(update, ctx, text):
+    """His sentence -> every op it carries -> one pass, one file, one summary."""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    path = _xl_path(ctx)
+    if not path or not os.path.exists(path):
+        await msg.reply_text("ابعتلي ملف الإكسل الأول.")
+        return
+    if not await asyncio.to_thread(xl_zip_whole, path):
+        log.warning("xl edit on a workbook that is not whole: %s", path)
+        await msg.reply_text(xl_partial_line())
+        return
+    status = await msg.reply_text("بطبّق التعديل... 📊")
+    try:
+        headers, sample = await asyncio.to_thread(_xl_headers_sample, path)
+    except Exception:  # noqa: BLE001
+        headers, sample = [], []
+    try:
+        sheets = await asyncio.to_thread(sheet_names, path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("sheet names failed: %s", e)
+        sheets = []
+    try:
+        ops = await asyncio.to_thread(_xl_ops_for, text, headers, sheets, sample)
+    except Exception as e:  # noqa: BLE001
+        log.warning("xl ops failed: %s", e)
+        ops = []
+    if not ops:
+        await edit_status(status, XL_NO_OP)
+        await msg.reply_text("دوس على اللي عايزه وأنا أنفذه على طول:",
+                             reply_markup=kb_xlsx())
+        return
+    await xl_execute(update, ctx, ops, asked=text, status=status)
+
+
+XL_NO_OP = ("مش لاقي في الكلام ده عملية أعملها على الشيت. اختار من الأزرار اللي تحت، "
+            "أو اكتب مثلاً: «ضيف عمود الإجمالي = الكمية * السعر».")
 
 
 def _xl_ops_for(text, headers, sheets, sample):
@@ -4590,15 +4667,28 @@ def _xl_ops_for(text, headers, sheets, sample):
         ops = xl_parse_ar(text, headers, sheets)
     except Exception as e:  # noqa: BLE001
         log.warning("xl parse failed: %s", e)
+    named = mentioned_ops(ops, text)
     parts = split_instruction(text)
-    if ops and len(ops) >= len(parts):
+    # ask the model when the parser found nothing, when part of the sentence went
+    # unread, or when what it found is not named anywhere in what he said
+    if ops and len(named) == len(ops) and len(ops) >= len(parts):
         return ops
-    try:
-        got = xl_model_ops(text, headers, sample)
-    except Exception as e:  # noqa: BLE001
-        log.warning("xl model ops failed: %s", e)
-        return ops
-    return got if len(got or ()) > len(ops) else ops
+    got = []
+    for strict in (False, True):
+        try:
+            got = xl_model_ops(text, headers, sample, strict=strict)
+        except Exception as e:  # noqa: BLE001
+            log.warning("xl model ops failed (strict=%s): %s", strict, e)
+            continue
+        if got:
+            break
+    if not got:
+        return ops  # the brain is down: what the parser read still runs
+    kinds = {str(o.get("op") or "").lower() for o in ops}
+    gkinds = {str(o.get("op") or "").lower() for o in got}
+    if not named or len(got) > len(ops) or kinds <= gkinds:
+        return got
+    return ops
 
 
 def _xl_headers_sample(path):
@@ -4611,6 +4701,13 @@ def _xl_headers_sample(path):
     for r in ws.iter_rows(min_row=2, max_row=min(4, ws.max_row), values_only=True):
         rows.append([str(v)[:20] if v is not None else "" for v in r])
     return heads, rows
+
+
+# One button, one op. The sheet buttons name the op they run instead of handing a
+# sentence to the parser, so a press can never be read back as a different operation.
+XL_ACTS = {"fmt": ("format",), "dash": ("dashboard",), "chart": ("chart",),
+           "sum": ("summary",), "clean": ("drop_empty",), "merge": ("merge_sheets",),
+           "macro": ("macro",)}
 
 
 def _xl_picks(ctx):
@@ -4751,11 +4848,12 @@ async def do_xl_tool(update, ctx, act):
             await msg.reply_document(document=fh, filename="sheet.pdf",
                                      caption="ده الشيت كملف مستند.")
         return
-    quick = {"clean": "امسح الصفوف الفاضية", "merge": "ادمج الشيتات",
-             "dash": "اعمل داش بورد", "chart": "اعمل رسم بياني أعمدة",
-             "fmt": "نسق الشيت", "sum": "اعمل جدول ملخص", "macro": "عايز ماكرو"}
-    if act in quick:
-        await do_xl_edit(update, ctx, quick[act])
+    if act in XL_ACTS:
+        ops = [{"op": k} for k in XL_ACTS[act]]
+        if act == "chart":
+            ops[0]["type"] = "bar"
+        log.info("xl button %s -> %s", act, [o["op"] for o in ops])
+        await xl_execute(update, ctx, ops)
         return
     await msg.reply_text("الزرار ده مش متاح.")
 

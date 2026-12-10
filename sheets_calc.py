@@ -367,10 +367,81 @@ OP_BIG = ("format", "dashboard", "chart", "summary", "sort", "filter",
           "add_column", "delete_column", "conditional")
 
 
-def skipped_ops(ops):
-    """The operations this instruction did not ask for, named so the skip is visible."""
+# The words that name each operation, so a mention can be told from a stray match.
+# A string is a regex over the normalised sentence; a tuple is matched word by word,
+# with the Arabic prefixes (و، ال، ب، ل، فال...) taken off the front of the word.
+_MENTION = {
+    "format": ("نسق", "تنسيق", "بولد", "عريض", "ستايل", "هيدر"),
+    "dashboard": ("داشبورد", "لوحه", "داش"),
+    "chart": ("رسم", "شارت", "تشارت", "chart", "بياني"),
+    "summary": ("ملخص", "تقرير", "بيفوت", "pivot"),
+    "sort": ("رتب", "ترتيب", "sort"),
+    "filter": ("فلتر", "فلتره", "تصفيه"),
+    "add_column": r"(?:^|[\sو])(?:ضيف|اضف|زود|حط|اعمل)\s+(?:لي\s+)?عمود",
+    "delete_column": r"(?:^|[\sو])(?:امسح|احذف|شيل|الغي)\s+(?:لي\s+)?(?:ال)?عمود",
+    "rename_column": r"اسم\s+(?:ال)?عمود",
+    "set_cell": r"(?:^|[\s(])[a-z]{1,3}\s?\d{1,6}(?:$|[\s=،:])",
+    "sum": ("اجمع", "مجموع", "احسب"),
+    "avg": ("متوسط",),
+    "count": ("عدد",),
+    "reverse": ("اعكس", "عكس", "اقلب"),
+    "drop_empty": ("فاضي", "فاضيه", "نضف", "نظف", "تنضيف", "تنظيف"),
+    "conditional": ("تلوين", "لون", "شرطي"),
+    "merge_sheets": ("ادمج", "دمج"),
+    "rename_sheet": r"اسم\s+(?:ال)?شيت",
+    "to_csv": ("csv",),
+    "macro": ("ماكرو", "vba", "macro"),
+}
+_WORD_SPLIT = re.compile(r"[^\w\u0600-\u06ff]+", re.UNICODE)
+_AR_PREFIX = ("وال", "بال", "فال", "كال", "لل", "ال", "و", "ب", "ف", "ل")
+
+
+def _word_hit(low, words):
+    """Whether one of these words is in the sentence, allowing for its Arabic prefixes."""
+    for tok in _WORD_SPLIT.split(low):
+        if not tok:
+            continue
+        # the word itself, and the word with its Arabic prefix taken off: «لون»
+        # must match on its own, and «الفاضية» must match «فاضي»
+        cands = [tok]
+        for pre in _AR_PREFIX:
+            if tok.startswith(pre) and len(tok) > len(pre) + 1:
+                cands.append(tok[len(pre):])
+        for cand in cands:
+            for w in words:
+                if cand.startswith(w):
+                    return True
+    return False
+
+
+def op_named(kind, low):
+    """Whether the sentence itself named this operation."""
+    pats = _MENTION.get(str(kind or "").lower())
+    if pats is None:
+        return True  # no vocabulary of its own: nothing to check it against
+    if isinstance(pats, str):
+        return re.search(pats, low) is not None
+    return _word_hit(low, pats)
+
+
+def mentioned_ops(ops, text):
+    """The ops the sentence actually named. A match on a word that only looks like
+    an operation («خلي شكله أحلى» is not a column rename) is not an instruction."""
+    low = norm_ar(text)
+    return [o for o in ops or () if op_named(o.get("op"), low)]
+
+
+def skipped_ops(ops, text=""):
+    """The operations he asked for and did not get, named so a skip is never silent.
+
+    Only what the sentence mentioned is named: printing the whole vocabulary after
+    one operation is noise, not information.
+    """
     used = {str(o.get("op") or "").lower() for o in ops or () if isinstance(o, dict)}
-    return [OP_AR[k] for k in OP_BIG if k not in used]
+    if not str(text or "").strip():
+        return []
+    low = norm_ar(text)
+    return [OP_AR[k] for k in OP_BIG if k not in used and op_named(k, low)]
 
 
 def split_instruction(text):
@@ -731,12 +802,18 @@ def _apply_one(wb, op, notes):
     elif kind in ("summary", "sumif"):
         kcol = _find_col(ws, str(op.get("key") or op.get("group") or op.get("column") or ""))
         vcol = _find_col(ws, str(op.get("values") or op.get("value") or ""))
+        # the ملخص button carries no parameters, so the columns are chosen the way a
+        # person would: the first text column to group by, the first number to add up
         if not kcol:
-            notes.append("مش لاقي عمود التجميع")
-            return False
+            texts = _text_cols(ws)
+            kcol = texts[0] if texts else 1
         if not vcol:
             nums = _numeric_cols(ws)
             vcol = nums[0] if nums else kcol
+        if ws.max_row < 2 or all(ws.cell(row=r, column=kcol).value in (None, "")
+                                 for r in range(2, ws.max_row + 1)):
+            notes.append("الشيت فاضي، مفيش حاجة ألخصها")
+            return False
         sh = _summary_block(wb, ws, kcol, vcol, str(op.get("func") or "sum"))
         notes.append("عملت شيت «%s» بمعادلات SUMIF" % sh.title)
 

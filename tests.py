@@ -7389,6 +7389,254 @@ def t_picker_keeps_a_live_set():
     return "live set: tick, tick, untick"
 
 
+
+
+class _XlMsg:
+    """A message that records what the bot said, and the keyboard it said it with."""
+
+    def __init__(self):
+        self.texts = []
+        self.kb = None
+        self.docs = []
+
+    async def reply_text(self, text, **kw):
+        self.texts.append(text)
+        if kw.get("reply_markup") is not None:
+            self.kb = kw["reply_markup"]
+        return self
+
+    async def edit_text(self, text, **kw):
+        self.texts.append(text)
+        return self
+
+    async def edit_message_text(self, text, **kw):
+        self.texts.append(text)
+        return self
+
+    async def reply_document(self, document=None, filename=None, caption=None, **kw):
+        self.docs.append(filename)
+        return self
+
+    def joined(self):
+        return "\n".join(self.texts)
+
+
+class _XlQ:
+    def __init__(self, data, msg):
+        self.data = data
+        self.message = msg
+        self.from_user = type("U", (), {"id": UID})()
+
+    async def answer(self, *a, **kw):
+        return True
+
+
+class _XlCtx:
+    def __init__(self, path=None):
+        self.user_data = {"xlsx": path} if path else {}
+
+
+def _xl_update(data, path=None):
+    msg = _XlMsg()
+    upd = type("Upd", (), {})()
+    upd.callback_query = _XlQ(data, msg)
+    upd.effective_message = msg
+    upd.effective_user = type("U", (), {"id": UID})()
+    return upd, _XlCtx(path), msg
+
+
+# What each sheet button must produce, by the words in its own note. A button that
+# is wired to another op fails here instead of on his phone.
+XL_BUTTON_EXPECT = {
+    "xl:fmt": ("نسقت الشيت", ("لوحة", "SUMIF", "عملت رسم", "دمجت")),
+    "xl:dash": ("عملت لوحة", ("نسقت الشيت", "SUMIF", "عملت رسم")),
+    "xl:chart": ("عملت رسم", ("نسقت الشيت", "لوحة", "SUMIF")),
+    "xl:sum": ("SUMIF", ("نسقت الشيت", "لوحة", "عملت رسم")),
+    "xl:clean": ("شلت", ("نسقت الشيت", "لوحة", "SUMIF")),
+    "xl:merge": ("دمجت الشيتات", ("نسقت الشيت", "لوحة", "SUMIF")),
+    "xl:macro": ("ماكرو", ("نسقت الشيت", "لوحة", "SUMIF")),
+}
+XL_PICK_EXPECT = {"format": "نسقت الشيت", "dashboard": "عملت لوحة", "chart": "عملت رسم",
+                  "summary": "SUMIF", "drop_empty": "شلت", "reverse": "عكست ترتيب"}
+
+
+def t_every_sheet_button_runs_its_own_op():
+    """Every xl: button on every sheet keyboard runs its own op, through the real router."""
+    seen = set()
+    for build in (KB.kb_xlsx, KB.kb_menu_makhzan, KB.kb_menu_makhzan2, KB.kb_sheets):
+        for row in build().inline_keyboard:
+            for b in row:
+                if not (b.callback_data or "").startswith("xl:"):
+                    continue
+                if b.callback_data.split(":")[1] in ("pick", "go", "menu", "ask", "view",
+                                                     "csv", "pdf"):
+                    seen.add(b.callback_data.split(":")[1])
+                    continue
+                seen.add(b.callback_data)
+                want, never = XL_BUTTON_EXPECT[b.callback_data]
+                src = _pick_book("btn_%s.xlsx" % b.callback_data.replace(":", "_"))
+                upd, ctx, msg = _xl_update(b.callback_data, src)
+                asyncio.run(B.on_callback(upd, ctx))
+                text = msg.joined()
+                assert "الزرار ده مش متاح" not in text, (b.callback_data, text)
+                assert want in text, (b.callback_data, "ran something else", text)
+                for other in never:
+                    assert other not in text, (b.callback_data, "also ran " + other, text)
+                assert "سيبت من غير" not in text, (b.callback_data, "noise on a button", text)
+                assert text.count("1. ") == 1 and "2. " not in text, (b.callback_data, text)
+    missing = set(XL_BUTTON_EXPECT) - seen
+    assert not missing, "a sheet button has no expectation: %s" % missing
+    for act in ("ask", "view", "csv", "pdf", "pick"):
+        assert act in seen, "the %s button vanished from the sheet keyboards" % act
+    return "%d sheet buttons, each on its own op" % len(XL_BUTTON_EXPECT)
+
+
+def t_every_tick_runs_its_own_op():
+    """Each ticked op runs exactly itself when تم is pressed."""
+    for kind, want in XL_PICK_EXPECT.items():
+        src = _pick_book("pick_%s.xlsx" % kind)
+        upd, ctx, msg = _xl_update("xl:pick:" + kind, src)
+        asyncio.run(B.on_callback(upd, ctx))
+        assert B._xl_picks(ctx) == [kind], (kind, B._xl_picks(ctx))
+        upd2, _ctx2, msg2 = _xl_update("xl:go", src)
+        _ctx2.user_data["xl_pick"] = [kind]
+        asyncio.run(B.on_callback(upd2, _ctx2))
+        text = msg2.joined()
+        assert want in text, (kind, text)
+        assert "(1 من 1)" in text, (kind, "more than one op ran", text)
+        assert "سيبت من غير" not in text, (kind, "the picker invented a skip", text)
+    return "%d ticked ops, each one alone" % len(XL_PICK_EXPECT)
+
+
+def t_a_partial_upload_asks_for_a_resend():
+    """A file that did not arrive whole is named as such, not opened and blamed."""
+    whole = _pick_book("whole.xlsx")
+    data = open(whole, "rb").read()
+    cut = data[:max(64, len(data) // 2)]
+    real_save, real_sheets = B.save_api_file, B.xl_sheets
+
+    async def short_save(tg_file, dest):
+        with open(dest, "wb") as fh:
+            fh.write(cut)
+        return dest
+
+    def never(path):
+        raise AssertionError("openpyxl was handed a partial file")
+
+    B.save_api_file = short_save
+    B.xl_sheets = never
+    try:
+        upd = type("Upd", (), {})()
+        msg = _XlMsg()
+        upd.message = msg
+        upd.effective_message = msg
+        upd.effective_user = type("U", (), {"id": UID})()
+        doc = type("Doc", (), {})()
+        doc.file_name = "whole.xlsx"
+        doc.file_size = len(data)
+
+        async def get_file():
+            return object()
+
+        doc.get_file = get_file
+        msg.document = doc
+        asyncio.run(B.on_xlsx(upd, _XlCtx()))
+        text = msg.joined()
+        assert "مش وصل كامل" in text, text
+        assert "ابعته تاني" in text, text
+        assert "مش فاهم" not in text and "مش قادر" not in text, text
+    finally:
+        B.save_api_file, B.xl_sheets = real_save, real_sheets
+    return "partial upload named, openpyxl never opened it"
+
+
+def t_a_partial_workbook_asks_for_a_resend():
+    """A workbook already on disk that is cut short asks for a resend, not a rephrase."""
+    whole = _pick_book("whole2.xlsx")
+    data = open(whole, "rb").read()
+    cut = os.path.join(TMP, "cut2.xlsx")
+    with open(cut, "wb") as fh:
+        fh.write(data[:max(64, len(data) // 2)])
+    upd, ctx, msg = _xl_update("", cut)
+    asyncio.run(B.do_xl_edit(upd, ctx, "نسّق الشيت"))
+    text = msg.joined()
+    assert "مش وصل كامل" in text, text
+    assert "مش فاهم" not in text, text
+    return "partial workbook asks for a resend"
+
+
+def t_a_stray_parse_match_goes_to_the_model():
+    """«خلي شكله أحلى» is not a column rename: the model decides instead."""
+    assert [o["op"] for o in SC.xl_parse_ar("خلي الملف يبقى أحلى شكله", ["الصنف"])] == [
+        "rename_column"], "the parser changed: this check needs a stray match"
+    real = B.brain.chat
+    calls = []
+
+    def fake(system, user, timeout=90):
+        calls.append(system)
+        return '{"ops":[{"op":"format"}]}'
+
+    B.brain.chat = fake
+    try:
+        ops = B._xl_ops_for("خلي الملف يبقى أحلى شكله", ["الصنف"], ["البيانات"], [])
+    finally:
+        B.brain.chat = real
+    assert [o["op"] for o in ops] == ["format"], ops
+    assert len(calls) == 1, calls
+    return "a stray match hands the sentence to the model"
+
+
+def t_an_unread_sentence_is_asked_twice_then_answered():
+    """An empty answer from the model gets one stricter ask, not a demand to rephrase."""
+    real = B.brain.chat
+    calls = []
+
+    def fake(system, user, timeout=90):
+        calls.append(system)
+        if len(calls) == 1:
+            return '{"ops":[]}'
+        return '{"ops":[{"op":"format"}]}'
+
+    B.brain.chat = fake
+    try:
+        ops = B._xl_ops_for("الملف محتاج ترتيب في العرض", ["الصنف"], ["البيانات"], [])
+    finally:
+        B.brain.chat = real
+    assert [o["op"] for o in ops] == ["format"], ops
+    assert len(calls) == 2, calls
+    assert "Never return an empty list" in calls[1], calls[1]
+    return "empty answer -> one stricter ask -> an op"
+
+
+def t_no_op_offers_the_buttons():
+    """When nothing maps, he gets the buttons, never «جرب صيغة أبسط»."""
+    src = _pick_book("noop.xlsx")
+    real = B._xl_ops_for
+    B._xl_ops_for = lambda *a, **k: []
+    try:
+        upd, ctx, msg = _xl_update("", src)
+        asyncio.run(B.do_xl_edit(upd, ctx, "كلام ملوش لازمة"))
+    finally:
+        B._xl_ops_for = real
+    text = msg.joined()
+    assert "جرب صيغة أبسط" not in text, text
+    assert "مش لاقي" in text, text
+    assert msg.kb is not None, "no buttons: a dead end"
+    labels = [b.text for row in msg.kb.inline_keyboard for b in row]
+    assert any("نسّق" in x for x in labels), labels
+    return "no op -> the buttons, not a rephrase"
+
+
+def t_skip_line_names_only_what_he_asked():
+    """A skip line names what the sentence mentioned and nothing else."""
+    assert SC.skipped_ops([{"op": "format"}], "نسّق الشيت") == [], "noise after one op"
+    got = SC.skipped_ops([{"op": "summary"}], "نسّق الشيت واعمل رسم بياني")
+    assert got == ["تنسيق الشيت", "رسم بياني"], got
+    assert SC.skipped_ops([{"op": "summary"}]) == [], "a skip with no sentence"
+    assert SC.skipped_ops([{"op": "sort"}], "رتب حسب السعر") == [], "sort ran, nothing to skip"
+    return "skip line only names what he asked for"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -7504,6 +7752,14 @@ def main():
     check("sheets: one sentence -> several ops", t_one_sentence_carries_several_ops)
     check("sheets: each op reports, the rest run", t_apply_reports_each_op_and_keeps_the_rest)
     check("sheets: ticked ops run in one pass", t_picker_runs_every_ticked_op_in_one_pass)
+    check("sheets: every button runs its own op", t_every_sheet_button_runs_its_own_op)
+    check("sheets: every tick runs its own op", t_every_tick_runs_its_own_op)
+    check("sheets: a partial upload asks for a resend", t_a_partial_upload_asks_for_a_resend)
+    check("sheets: a partial workbook asks for a resend", t_a_partial_workbook_asks_for_a_resend)
+    check("sheets: a stray match goes to the model", t_a_stray_parse_match_goes_to_the_model)
+    check("sheets: an unread sentence is asked twice", t_an_unread_sentence_is_asked_twice_then_answered)
+    check("sheets: no op offers the buttons", t_no_op_offers_the_buttons)
+    check("sheets: the skip line names only his asks", t_skip_line_names_only_what_he_asked)
     check("sheets: picker keeps a live set", t_picker_keeps_a_live_set)
     check("links: json-ld stream found", t_jsonld_route)
     check("ocr: arabic + english", t_ocr)
