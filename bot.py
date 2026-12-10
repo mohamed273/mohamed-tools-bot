@@ -944,6 +944,20 @@ def _download_to(url, path, state, stop=None):
 
 PROGRESS_EVERY = float(os.environ.get("PROGRESS_SECONDS", "4"))
 
+# A transfer that stops producing bytes is dead, not slow: this is measured on
+# bytes received, so a download that keeps moving is never cut by it.
+STALL_SECONDS = float(os.environ.get("STALL_SECONDS", "60") or 60)
+
+
+class Stalled(Exception):
+    """No new bytes for STALL_SECONDS. The partial is dropped and he is told."""
+
+
+def stall_line(seconds=None):
+    """One line, one next step: it stalled, and the retry button is under it."""
+    return ("التنزيل وقف — مفيش بايت جديد نزل في آخر %s ثانية، فقفلته بدل ما يفضل معلّق. "
+            "دوس «🔁 حاول تاني»." % _ar(int(STALL_SECONDS if seconds is None else seconds)))
+
 
 class _Live:
     """One status message, edited at most once every PROGRESS_EVERY seconds.
@@ -1013,19 +1027,31 @@ def _prog_line(pct, got, total, speed=0.0, eta=0, label="بنزّل"):
     return ("%s... " % label) + " · ".join(bits) + " ⏳"
 
 
-async def _watch_progress(state, status, label="بنزّل"):
-    """Bytes on disk, when the downloader cannot say how far along it is."""
+async def _watch_progress(state, status, label="بنزّل", stall_after=None):
+    """Bytes on disk, when the downloader cannot say how far along it is.
+
+    With stall_after set, a transfer that stops producing bytes is marked in the
+    state so the download itself can be halted. The test is bytes received, never
+    the total time: a slow download that keeps moving is left alone.
+    """
     live = _Live(status)
     last_got, last_at = 0, time.time()
+    last_change = time.time()
     while True:
         await asyncio.sleep(max(1.0, PROGRESS_EVERY))
         got, total = int(state.get("got") or 0), int(state.get("total") or 0)
         now = time.time()
+        if got != last_got:
+            last_change = now
         speed = (got - last_got) / max(0.5, now - last_at)
         last_got, last_at = got, now
         pct = (100.0 * got / total) if total else None
         eta = int((total - got) / speed) if (total and speed > 1) else 0
         await live.say(_prog_line(pct, got, total, speed, eta, label))
+        if stall_after and not state.get("stalled") and now - last_change >= stall_after:
+            state["stalled"] = now
+            log.warning("download stalled: no new bytes for %ds at %s",
+                        int(stall_after), mb(got))
 
 
 async def _disk_progress(outdir, prefix, live):
@@ -1158,7 +1184,15 @@ async def download_direct(url, path, status, stop=None, label="بنزّل"):
         except OSError:
             pass
     state = {"got": 0, "total": 0}
-    watcher = asyncio.create_task(_watch_progress(state, status, label))
+
+    def halt():
+        """Stop for the reason the caller asked, or because nothing is arriving."""
+        if stop is not None and stop():
+            return True
+        return bool(state.get("stalled"))
+
+    watcher = asyncio.create_task(_watch_progress(state, status, label,
+                                                  stall_after=STALL_SECONDS))
     try:
         target = await asyncio.to_thread(dlseg.probe, url)
         plan = dlseg.plan(target)
@@ -1167,11 +1201,15 @@ async def download_direct(url, path, status, stop=None, label="بنزّل"):
             state["total"] = target.size
             ok = await asyncio.wait_for(
                 asyncio.to_thread(dlseg.download_parts, url, path, target, plan.conns,
-                                  state, stop=stop),
+                                  state, stop=halt),
                 timeout=DL_TIMEOUT)
             if stop is not None and stop():
                 _drop_partial(path)
                 raise dlseg.Stopped("cancelled")
+            if state.get("stalled"):
+                # never fall back on a stall: one stream would sit just as dead
+                _drop_partial(path)
+                raise Stalled("no bytes for %ds" % int(STALL_SECONDS))
             if not ok:
                 log.warning("part download failed, one stream instead: %s", url[:90])
                 try:
@@ -1184,10 +1222,12 @@ async def download_direct(url, path, status, stop=None, label="بنزّل"):
             dlseg.write_journal(path, url, target)
             try:
                 await asyncio.wait_for(
-                    asyncio.to_thread(_download_to, url, path, state, stop),
+                    asyncio.to_thread(_download_to, url, path, state, halt),
                     timeout=DL_TIMEOUT)
             except dlseg.Stopped:
                 _drop_partial(path)
+                if state.get("stalled"):
+                    raise Stalled("no bytes for %ds" % int(STALL_SECONDS))
                 raise
             dlseg.clear_journal(path)
     except asyncio.TimeoutError:
@@ -2528,7 +2568,7 @@ async def _plain_fallback(url, outdir, stamp, status, stop=None):
     path = os.path.join(outdir, "lnk_%s_fallback.mp4" % stamp)
     try:
         await download_direct(url, path, status, stop)
-    except dlseg.Stopped:
+    except (dlseg.Stopped, Stalled):
         raise
     except Exception as e:  # noqa: BLE001
         log.info("plain fallback failed %s :: %s", url[:80], str(e)[:120])
@@ -2556,7 +2596,7 @@ async def _grab(link, want, outdir, stamp, status, stop=None):
         path = os.path.join(outdir, "lnk_%s.mp4" % stamp)
         try:
             await download_direct(direct, path, status, stop)
-        except dlseg.Stopped:
+        except (dlseg.Stopped, Stalled):
             raise
         except Exception as e:  # noqa: BLE001
             log.warning("direct download failed %s :: %s", link.get("url"), str(e)[:300])
@@ -2948,6 +2988,10 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
         dl_history_add(job.get("uid"), link, "cancelled")
         await edit_status(status, "اتلغى ✖️ — مفيش حاجة اتحفظت.")
         return
+    except Stalled:
+        dl_history_add(job.get("uid"), link, "failed", note="stalled")
+        await edit_status(status, stall_line(), markup=kb_job_retry(job.get("id") or ""))
+        return
     if not path:
         dl_history_add(job.get("uid"), link, "failed", note=(err or "")[:40])
         await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))
@@ -2986,6 +3030,11 @@ async def _download_and_send(update, ctx, job, status, outdir, stamp):
             except dlseg.Stopped:
                 dl_history_add(job.get("uid"), link, "cancelled")
                 await edit_status(status, "اتلغى ✖️ — مفيش حاجة اتحفظت.")
+                return
+            except Stalled:
+                dl_history_add(job.get("uid"), link, "failed", note="stalled")
+                await edit_status(status, stall_line(),
+                                  markup=kb_job_retry(job.get("id") or ""))
                 return
             if not path:
                 await edit_status(status, "التنزيل ما نجحش.\n" + (err or ""))

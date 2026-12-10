@@ -2306,6 +2306,139 @@ class _SliceResp:
         self.closed = True
 
 
+def t_a_stalled_download_is_cut_and_told():
+    """No bytes for a while: the transfer is stopped, the partial is gone, he is told once."""
+    import dlseg as DS
+
+    d = os.path.join(TMP, "stall")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "v.mp4")
+    saved = (B.dlseg.probe, B.dlseg.download_parts, B._download_to, B.url_problem,
+             B.STALL_SECONDS, B.PROGRESS_EVERY)
+    B.STALL_SECONDS, B.PROGRESS_EVERY = 1.0, 0.2
+    B.url_problem = lambda u: ""
+
+    def dead_stream(url, p, state, stop=None):
+        with open(p, "wb") as fh:            # what it managed to write, then nothing
+            fh.write(b"x" * 4096)
+        state["got"] = 4096
+        end = time.time() + 20
+        while time.time() < end:
+            if stop is not None and stop():
+                raise B.dlseg.Stopped("stalled")
+            time.sleep(0.05)
+        return state["got"]
+
+    def dead_parts(url, p, target, conns, state=None, fetch=None, chunk=65536, stop=None):
+        with open(p, "wb") as fh:
+            fh.write(b"y" * 8192)
+        end = time.time() + 20
+        while time.time() < end:
+            if stop is not None and stop():
+                return False
+            time.sleep(0.05)
+        return False
+
+    def never_single(url, p, state, stop=None):
+        raise AssertionError("a stalled part download fell back to one stream")
+
+    try:
+        # a) one stream that stops producing bytes is aborted, not left hanging
+        B.dlseg.probe = lambda url: DS.Target(url, size=0, ranges_ok=False)
+        B._download_to = dead_stream
+        t0 = time.time()
+        try:
+            asyncio.run(B.download_direct("https://cdn.test/v.mp4", path, B._Quiet()))
+        except B.Stalled:
+            pass
+        else:
+            raise AssertionError("a download with no new bytes was not stopped")
+        assert time.time() - t0 < 8, "the stall took too long to notice"
+        assert not os.path.exists(path), "the stalled partial was left behind"
+
+        # b) the same on the parts path, and it never falls back to one stream
+        B.dlseg.probe = lambda url: DS.Target(url, size=20 << 20, ranges_ok=True)
+        B.dlseg.download_parts, B._download_to = dead_parts, never_single
+        try:
+            asyncio.run(B.download_direct("https://cdn.test/v.mp4", path, B._Quiet()))
+        except B.Stalled:
+            pass
+        else:
+            raise AssertionError("a stalled parts download was not stopped")
+        assert not os.path.exists(path), "the stalled parts file was left behind"
+    finally:
+        (B.dlseg.probe, B.dlseg.download_parts, B._download_to, B.url_problem,
+         B.STALL_SECONDS, B.PROGRESS_EVERY) = saved
+
+    # c) what he sees: one line, and the retry button on it
+    seen = {}
+    saved2 = (B._grab, B.edit_status, B.dl_history_add, B.ram_problem,
+              B.free_space_problem)
+
+    async def stalled_grab(link, want, outdir, stamp, status, stop=None):
+        raise B.Stalled("no bytes")
+
+    async def record_status(status, text, markup=None):
+        seen["text"] = text
+        seen["markup"] = markup
+
+    B._grab, B.edit_status = stalled_grab, record_status
+    B.dl_history_add = lambda *a, **k: None
+    B.ram_problem = lambda: ""
+    B.free_space_problem = lambda: ""
+    job = {"id": "abc123", "uid": UID, "link": {"url": "https://cdn.test/v.mp4"},
+           "want": "v", "cancelled": False}
+    upd = type("U", (), {"callback_query": None,
+                         "effective_message": type("M", (), {"chat_id": UID})()})()
+    ctx = type("C", (), {"user_data": {}})()
+    try:
+        asyncio.run(B._download_and_send(upd, ctx, job, B._Quiet(), TMP, "1"))
+    finally:
+        (B._grab, B.edit_status, B.dl_history_add, B.ram_problem,
+         B.free_space_problem) = saved2
+    text = seen.get("text") or ""
+    assert text == B.stall_line(), "he did not get the stall line: %r" % text
+    assert "\n" not in text, "the stall message is more than one line"
+    buttons = [b.callback_data for row in seen["markup"].inline_keyboard for b in row]
+    assert buttons == ["job:again:abc123"], "the retry button is missing: %r" % buttons
+    return "stall cut on both paths, partial gone, one line and a retry"
+
+
+def t_a_slow_download_is_never_cut():
+    """Slow is not stalled: bytes that keep arriving are left to finish."""
+    import dlseg as DS
+
+    d = os.path.join(TMP, "slow")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "v.mp4")
+    saved = (B.dlseg.probe, B._download_to, B.url_problem, B.STALL_SECONDS,
+             B.PROGRESS_EVERY)
+    B.STALL_SECONDS, B.PROGRESS_EVERY = 1.0, 0.2
+    B.url_problem = lambda u: ""
+
+    def slow_stream(url, p, state, stop=None):
+        with open(p, "wb") as fh:
+            for _ in range(8):               # a trickle, but never a second of silence
+                if stop is not None and stop():
+                    raise B.dlseg.Stopped("cancelled")
+                fh.write(b"z" * 65536)
+                state["got"] += 65536
+                time.sleep(0.25)
+        return state["got"]
+
+    B.dlseg.probe = lambda url: DS.Target(url, size=8 * 65536, ranges_ok=False)
+    B._download_to = slow_stream
+    try:
+        got = asyncio.run(B.download_direct("https://cdn.test/v.mp4", path, B._Quiet()))
+    finally:
+        (B.dlseg.probe, B._download_to, B.url_problem, B.STALL_SECONDS,
+         B.PROGRESS_EVERY) = saved
+    assert got == path and os.path.getsize(path) == 8 * 65536, "a slow download was cut"
+    return "8 slow ticks over 2s with a 1s stall window finished whole"
+
+
 def t_download_uses_parts_when_the_site_allows_it():
     """A server that takes byte ranges gets parallel parts, and nothing else moves."""
     import dlseg as DS
@@ -6270,7 +6403,7 @@ def t_progress_edits_are_throttled_and_never_break_the_job():
 
     assert asyncio.run(run())
     src = open(B.__file__, encoding="utf-8").read()
-    assert "_watch_progress(state, status, label)" in src, "the label is not passed through"
+    assert "_watch_progress(state, status, label," in src, "the label is not passed through"
     assert 'label="بنزّل %s من %s"' in src, "a gallery item does not say which one it is"
     return "one edit per window, mute instead of raise, upload shows elapsed only"
 
@@ -6376,6 +6509,9 @@ def main():
     check("backup: silent unless it fails", t_backup_silent)
     check("download: parts by default when ranges are offered",
           t_download_uses_parts_when_the_site_allows_it)
+    check("download: a stall is cut, told once, retry offered",
+          t_a_stalled_download_is_cut_and_told)
+    check("download: a slow download is never cut", t_a_slow_download_is_never_cut)
     check("download: silent fallback to one stream", t_download_falls_back_without_a_word)
     check("download: probe and plan", t_dlseg_decisions)
     check("download: parts land byte for byte", t_dlseg_parts)
