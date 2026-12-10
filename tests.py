@@ -6898,6 +6898,190 @@ def t_av1_is_labelled_and_never_the_default():
     return "av1 labelled, h264 first"
 
 
+def _fmt_book(name="fmt.xlsx"):
+    """A tiny book with real formatting: a red row, a bold row, a formula, row heights."""
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+
+    path = os.path.join(TMP, name)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "المخزن"
+    ws.append(["الصنف", "الكمية", "السعر"])
+    rows = [("أ", 1, 300), ("ب", 2, 100), ("ج", 3, 200)]
+    for i, (n, q, pr) in enumerate(rows, start=2):
+        ws.cell(row=i, column=1, value=n).font = Font(bold=(n == "ب"))
+        ws.cell(row=i, column=2, value=q).fill = PatternFill(
+            "solid", start_color="FF0000" if n == "ب" else "00FF00")
+        c = ws.cell(row=i, column=3, value=pr)
+        c.number_format = "#,##0.00"
+        ws.cell(row=i, column=4, value="=B%d*C%d" % (i, i)).number_format = "0.000"
+        ws.row_dimensions[i].height = 20 + i
+    ws.column_dimensions["B"].width = 27
+    wb.save(path)
+    return path
+
+
+def t_xl_sort_keeps_each_rows_own_formatting():
+    """Sorting moves whole rows: the red row stays red, its number format and height too."""
+    import openpyxl
+
+    src = _fmt_book("sort_fmt.xlsx")
+    out = os.path.join(TMP, "sort_fmt_out.xlsx")
+    path, notes = B.xl_apply(src, [{"op": "sort", "by": "السعر", "desc": True}], out)
+    wb = openpyxl.load_workbook(path)
+    ws = wb["المخزن"]
+    names = [ws.cell(row=r, column=1).value for r in range(2, 5)]
+    assert names == ["أ", "ج", "ب"], names          # 300, 200, 100
+    row_b = names.index("ب") + 2
+    assert ws.cell(row=row_b, column=2).fill.start_color.rgb.endswith("FF0000"), \
+        "the red fill did not travel with its row"
+    assert ws.cell(row=row_b, column=1).font.bold, "the bold font did not travel with its row"
+    assert ws.cell(row=row_b, column=3).number_format == "#,##0.00", \
+        ws.cell(row=row_b, column=3).number_format
+    assert ws.cell(row=row_b, column=4).number_format == "0.000"
+    assert ws.cell(row=row_b, column=4).value == "=B4*C4", \
+        "the formula did not follow its own row: %r" % (ws.cell(row=row_b, column=4).value,)
+    assert ws.row_dimensions[row_b].height == 20 + 3, ws.row_dimensions[row_b].height
+    assert ws.column_dimensions["B"].width == 27, "column width was lost"
+    assert "58" not in str(notes), notes
+    return "rows moved with fill, font, format, formula and height"
+
+
+def t_xl_filter_keeps_formulas_and_format():
+    """A kept row keeps its formula (pointing at itself) and its look; dropped rows go."""
+    import openpyxl
+
+    src = _fmt_book("filter_fmt.xlsx")
+    out = os.path.join(TMP, "filter_fmt_out.xlsx")
+    path, notes = B.xl_apply(src, [{"op": "filter", "column": "السعر",
+                                    "gt": "150"}], out)
+    wb = openpyxl.load_workbook(path)
+    ws = wb["المخزن"]
+    names = [ws.cell(row=r, column=1).value for r in range(2, ws.max_row + 1)
+             if ws.cell(row=r, column=1).value]
+    assert names == ["أ", "ج"], names
+    assert ws.cell(row=2, column=2).fill.start_color.rgb.endswith("00FF00")
+    assert ws.cell(row=2, column=3).number_format == "#,##0.00"
+    return "kept rows kept their format, %d dropped" % (3 - len(names))
+
+
+def t_xl_set_cell_keeps_the_cell_style():
+    """A cell edit changes the value only: font, fill, number format and width stay."""
+    import openpyxl
+
+    src = _fmt_book("cell_fmt.xlsx")
+    out = os.path.join(TMP, "cell_fmt_out.xlsx")
+    path, notes = B.xl_apply(src, [{"op": "set_cell", "cell": "c3", "value": 77}], out)
+    wb = openpyxl.load_workbook(path)
+    ws = wb["المخزن"]
+    cell = ws.cell(row=3, column=3)
+    assert cell.value == 77, cell.value
+    assert cell.number_format == "#,##0.00", cell.number_format
+    assert ws.cell(row=3, column=2).fill.start_color.rgb.endswith("FF0000")
+    assert ws.column_dimensions["B"].width == 27
+    return "value changed, style untouched"
+
+
+def t_xl_arabic_headers_and_digits():
+    """«الكميه» finds «الكمية», and ١٢٣ is a number."""
+    import openpyxl
+
+    assert SC.norm_ar("الكمية") == SC.norm_ar("الكميه")
+    assert SC.norm_ar("الكميّة") == SC.norm_ar("الكمية")
+    assert SC.num_ar("١٢٣") == 123.0, SC.num_ar("١٢٣")
+    assert SC.num_ar("1٬234") == 1234.0
+    src = _fmt_book("ar.xlsx")
+    wb = openpyxl.load_workbook(src)
+    ws = wb["المخزن"]
+    assert SC._find_col(ws, "الكميه") == 2
+    assert SC._find_col(ws, "السعر") == 3
+    return "taa/alef/tashkeel folded, arabic digits parsed"
+
+
+def t_xl_cell_edit_parsed_from_arabic():
+    """«خلي B2 = ١٢» is one cell edit, and a named sheet is honoured."""
+    ops = SC.xl_parse_ar("خلي B2 = ١٢", ["الكمية"])
+    assert ops == [{"op": "set_cell", "cell": "B2", "value": 12}], ops
+    ops = SC.xl_parse_ar("خلي C4 = الكمية", [])
+    assert ops and ops[0]["value"] == "الكمية", ops
+    ops = SC.xl_parse_ar("امسح B7", [])
+    assert ops == [{"op": "set_cell", "cell": "B7", "value": None}], ops
+    ops = SC.xl_parse_ar("خلي B2 = 5 في شيت المخزن",
+                         [], ["المخزن", "الخام"])
+    assert ops and ops[0].get("sheet") == "المخزن", ops
+    return "cell edit, delete cell, sheet name"
+
+
+def t_xl_edit_only_the_named_sheet():
+    """An op carrying a sheet name changes that sheet and leaves the other one alone."""
+    import openpyxl
+
+    src = os.path.join(TMP, "two.xlsx")
+    wb = openpyxl.Workbook()
+    a = wb.active
+    a.title = "المخزن"
+    a.append(["الصنف"])
+    a.append(["أ"])
+    b = wb.create_sheet("الخام")
+    b.append(["الصنف"])
+    b.append(["ب"])
+    wb.save(src)
+    out = os.path.join(TMP, "two_out.xlsx")
+    path, _n = B.xl_apply(src, [{"op": "set_cell", "cell": "A2",
+                                 "value": "تعديل",
+                                 "sheet": "الخام"}], out)
+    wb = openpyxl.load_workbook(path)
+    assert wb["الخام"]["A2"].value == "تعديل"
+    assert wb["المخزن"]["A2"].value == "أ"
+    return "named sheet edited, the other untouched"
+
+
+def t_sheet_stats_cover_every_sheet_and_every_row():
+    """300 rows on the third sheet: the total is right and the sheet is named."""
+    import openpyxl
+
+    path = os.path.join(TMP, "big.xlsx")
+    wb = openpyxl.Workbook()
+    for i in range(3):
+        ws = wb.active if i == 0 else wb.create_sheet()
+        ws.title = "s%d" % (i + 1)
+        ws.append(["القيمة"])
+        n = 300 if i == 2 else 5
+        for k in range(1, n + 1):
+            ws.append([k])
+    wb.save(path)
+    st = B.sheet_stats(path)
+    assert "s3" in st, st[:200]
+    assert "45,150" in st, "the 300 row total is missing: %s" % st[-300:]
+    dump = B.sheet_dump(path)
+    assert all(n in dump for n in ("s1", "s2", "s3")), dump[:200]
+    return "every sheet named, 300 row total = 45150"
+
+
+def t_sheet_dump_reads_the_sheet_he_names():
+    """A named sheet is dumped in full; without a name every sheet gets a taste."""
+    import openpyxl
+
+    path = os.path.join(TMP, "named.xlsx")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "التقارير"
+    ws.append(["البند"])
+    for k in range(1, 21):
+        ws.append(["بند %d" % k])
+    ws2 = wb.create_sheet("الخام")
+    ws2.append(["البند"])
+    ws2.append(["شيء"])
+    wb.save(path)
+    full = B.sheet_dump(path, "التقارير")
+    assert "بند 20" in full, full[-200:]
+    taste = B.sheet_dump(path)
+    assert "بند 20" not in taste, "the taste dump read everything"
+    assert "الخام" in taste and "التقارير" in taste
+    return "named sheet in full, others bounded"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -6995,6 +7179,14 @@ def main():
     check("brain: key stored 0600 and used", t_brain_key_is_stored_privately_and_used)
     check("brain: ai_ask asks the chain", t_ai_ask_goes_through_the_chain)
     check("brain: sheet ops come from the chain", t_xl_ops_come_from_the_chain_as_cell_edits)
+    check("sheets: sort keeps each row's format", t_xl_sort_keeps_each_rows_own_formatting)
+    check("sheets: filter keeps formulas + format", t_xl_filter_keeps_formulas_and_format)
+    check("sheets: cell edit keeps the style", t_xl_set_cell_keeps_the_cell_style)
+    check("sheets: arabic headers + digits", t_xl_arabic_headers_and_digits)
+    check("sheets: cell edit from arabic", t_xl_cell_edit_parsed_from_arabic)
+    check("sheets: edit only the named sheet", t_xl_edit_only_the_named_sheet)
+    check("sheets: stats cover every sheet and row", t_sheet_stats_cover_every_sheet_and_every_row)
+    check("sheets: dump reads the named sheet", t_sheet_dump_reads_the_sheet_he_names)
     check("links: json-ld stream found", t_jsonld_route)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)

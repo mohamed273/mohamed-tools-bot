@@ -18,11 +18,48 @@ log = logging.getLogger("bot")
 
 _REF_RE = re.compile(r"\$?([A-Z]{1,3})\$?(\d{1,6})")
 
+# Arabic-Indic and Persian digits, the two sets he actually types.
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_TASHKEEL = re.compile("[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
+
+
+def norm_ar(text):
+    """Arabic as the person means it: no tashkeel, alef/hamza/taa folded, ASCII digits.
+
+    So «الكمية» matches «الكميه», «إجمالي» matches «اجمالى», and «١٢» is «12».
+    """
+    s = str(text or "").translate(_AR_DIGITS)
+    s = _TASHKEEL.sub("", s)
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ٱ", "ا"), ("ة", "ه"),
+                 ("ى", "ي"), ("ؤ", "و"), ("ئ", "ي")):
+        s = s.replace(a, b)
+    return re.sub(r"\s+", " ", s).strip().casefold()
+
+
+def num_ar(value):
+    """A number as he writes it, including Arabic-Indic digits and thousands marks."""
+    if isinstance(value, str):
+        value = value.translate(_AR_DIGITS).replace("\u066b", ".").replace("\u066c", ",")
+    return _num(value)
+
+
+def _cell_ref(ref):
+    """«B2» or «b 2» -> (row, col). None when it is not a cell."""
+    m = re.fullmatch(r"\s*\$?([A-Za-z]{1,3})\$?(\d{1,6})\s*", str(ref or ""))
+    if not m:
+        return None
+    from openpyxl.utils import column_index_from_string
+
+    try:
+        return int(m.group(2)), column_index_from_string(m.group(1).upper())
+    except Exception:  # noqa: BLE001
+        return None
+
 
 def _cell_num(ws, row, col, depth=0):
     """A number, or a simple formula (=B2*C2) evaluated against the sheet."""
     v = ws.cell(row=row, column=col).value
-    n = _num(v)
+    n = num_ar(v)
     if n is not None:
         return n
     if not isinstance(v, str) or not v.startswith("=") or depth > 4:
@@ -57,15 +94,16 @@ def _find_col(ws, name):
             return column_index_from_string(name.upper())
         except Exception:  # noqa: BLE001
             return None
+    want = norm_ar(name)
     best = None
     for c in range(1, ws.max_column + 1):
         v = ws.cell(row=1, column=c).value
         if v is None:
             continue
-        vs = str(v).strip()
-        if vs == name:
+        vs = norm_ar(v)
+        if vs == want:
             return c
-        if best is None and (name in vs or vs in name):
+        if best is None and want and (want in vs or vs in want):
             best = c
     return best
 
@@ -74,7 +112,7 @@ def _numeric_cols(ws, limit=6):
     cols = []
     for c in range(1, ws.max_column + 1):
         vals = [ws.cell(row=r, column=c).value for r in range(2, min(ws.max_row, 60) + 1)]
-        nums = [v for v in vals if _num(v) is not None]
+        nums = [v for v in vals if num_ar(v) is not None]
         if nums and len(nums) >= max(2, len(vals) // 2):
             cols.append(c)
     return cols[:limit]
@@ -140,11 +178,51 @@ def xl_to_csv(path, out_path, sheet=None):
     return out_path
 
 
-def xl_parse_ar(text, headers):
+_SHEET_IN = re.compile(r"\s*(?:في|جوه|داخل)\s+"
+                       r"(?:ال)?(?:شيت|ورقة|"
+                       r"صفحة)\s+(.+)$")
+
+
+def _sheet_from(text, sheets):
+    """«في شيت المخزن» -> the real sheet name, when the workbook has it."""
+    m = _SHEET_IN.search(text or "")
+    if not m:
+        return "", text
+    want = norm_ar(m.group(1))
+    for name in sheets or ():
+        if norm_ar(name) == want or want.startswith(norm_ar(name)):
+            return name, (text[:m.start()] + text[m.end():]).strip()
+    return "", text
+
+
+def xl_parse_ar(text, headers, sheets=None):
     """Deterministic Arabic parser for the everyday edits. Returns ops or []."""
-    t = re.sub(r"\s+", " ", text).strip()
+    t = re.sub(r"\s+", " ", str(text or "").translate(_AR_DIGITS)).strip()
+    sheet, t = _sheet_from(t, sheets)
     low = t
     ops = []
+
+    def done(items):
+        if sheet:
+            for it in items:
+                it.setdefault("sheet", sheet)
+        return items
+
+    # one cell: a cell reference, then = or the word for it, then the value
+    m = re.search(r"\$?([A-Za-z]{1,3})(\d{1,6})\s*(?:=|يبقى|"
+                  r"بقيمة|بـ|ب)\s*(.+)$", t)
+    if m and not re.search("عمود|صف", t):
+        ref = (m.group(1) + m.group(2)).upper()
+        val = m.group(3).strip().strip("«»\"'")
+        num = num_ar(val)
+        if num is not None and re.fullmatch(r"[\s\d.,+\-]+", val):
+            val = int(num) if float(num).is_integer() else num
+        return done([{"op": "set_cell", "cell": ref, "value": val}])
+    m = re.search(r"(?:امسح|احذف|شيل|"
+                  r"فضّي|فضي)\s+(?:الخلية\s+)?"
+                  r"\$?([A-Za-z]{1,3})(\d{1,6})\s*$", t)
+    if m:
+        return done([{"op": "set_cell", "cell": (m.group(1) + m.group(2)).upper(), "value": None}])
 
     def hdr(word):
         word = (word or "").strip().strip("«»\"'")
@@ -165,45 +243,45 @@ def xl_parse_ar(text, headers):
 
     m = re.search(r"(?:احسب|احسبلي|خلي)\s+(.+?)\s*(?:=|يساوي)\s*(.+)$", low)
     if m:
-        return [{"op": "add_column", "name": hdr(m.group(1)), "formula": m.group(2).strip()}]
+        return done([{"op": "add_column", "name": hdr(m.group(1)), "formula": m.group(2).strip()}])
 
     m = re.search(r"(?:غير|غيّر|بدل|خلي)\s+(?:اسم\s+)?(?:العمود\s+)?(.+?)\s+(?:لـ|ل|الى|إلى|يبقى)\s+(.+)$", low)
     if m:
-        return [{"op": "rename_column", "old": hdr(m.group(1)), "new": hdr(m.group(2))}]
+        return done([{"op": "rename_column", "old": hdr(m.group(1)), "new": hdr(m.group(2))}])
 
     m = re.search(r"(?:امسح|احذف|شيل|الغي|ألغي)\s+(?:عمود\s+)?(.+)$", low)
     if m and "فاضي" not in low and "صف" not in low:
-        return [{"op": "delete_column", "column": hdr(m.group(1))}]
+        return done([{"op": "delete_column", "column": hdr(m.group(1))}])
 
     if re.search(r"(?:امسح|شيل|احذف).*(?:فاضي|فاضية|الفاضية)", low):
-        return [{"op": "drop_empty"}]
+        return done([{"op": "drop_empty"}])
 
     m = re.search(r"(?:رتب|رتّب|اعمل\s+ترتيب)\s+(?:حسب|على|بـ)?\s*(.+?)(?:\s+(تنازلي|بالعكس|من\s+الأكبر|من\s+الاكبر|تصاعدي|من\s+الأصغر))?$", low)
     if m:
         col = hdr(m.group(1))
         desc = bool(m.group(2) and any(w in m.group(2) for w in ("تنازلي", "بالعكس", "الأكبر", "الاكبر")))
-        return [{"op": "sort", "by": col, "desc": desc}]
+        return done([{"op": "sort", "by": col, "desc": desc}])
 
     m = re.search(r"(?:اجمع|طلع)\s+(?:مجموع|إجمالي|اجمالي|total)?\s*(?:عمود\s*)?(.+)$", low)
     if m:
-        return [{"op": "sum", "column": hdr(m.group(1))}]
+        return done([{"op": "sum", "column": hdr(m.group(1))}])
     m = re.search(r"(?:متوسط|average|avg)\s*(?:عمود\s*)?(.+)$", low)
     if m:
-        return [{"op": "avg", "column": hdr(m.group(1))}]
+        return done([{"op": "avg", "column": hdr(m.group(1))}])
     m = re.search(r"(?:عدد|count)\s*(?:صفوف|قيم)?\s*(?:عمود\s*)?(.+)$", low)
     if m:
-        return [{"op": "count", "column": hdr(m.group(1))}]
+        return done([{"op": "count", "column": hdr(m.group(1))}])
 
     m = re.search(r"(?:فلتر|افلتر|فلترة|سيب|اعرض|شيل|امسح|احذف)\s+(?:بس\s+)?(?:اللي\s+)?(.+?)\s*(?:=|فيه|بيحتوي|فيها)\s*(.+)$", low)
     if m:
         invert = bool(re.match(r"(?:شيل|امسح|احذف)", low))
-        return [{"op": "filter", "column": hdr(m.group(1)), "eq": m.group(2).strip(), "invert": invert}]
+        return done([{"op": "filter", "column": hdr(m.group(1)), "eq": m.group(2).strip(), "invert": invert}])
 
     if re.search(r"(?:ماكرو|macro|vba|\.bas)", low):
-        return [{"op": "macro"}]
+        return done([{"op": "macro"}])
 
     if re.search(r"(?:داش\s*بورد|داشبورد|لوحة|لوحه)", low):
-        return [{"op": "dashboard"}]
+        return done([{"op": "dashboard"}])
 
     if re.search(r"(?:رسم|شارت|شكل)", low) or "chart" in low or re.search(r"(?:أعمدة|اعمدة|دائري|خط)\s*بياني", low):
         ctype = "bar"
@@ -211,24 +289,24 @@ def xl_parse_ar(text, headers):
             ctype = "pie"
         elif re.search(r"خط|line", low):
             ctype = "line"
-        return [{"op": "chart", "type": ctype}]
+        return done([{"op": "chart", "type": ctype}])
 
     if re.search(r"(?:جدول|شيت)\s*ملخص|sumif|ملخص", low):
-        return [{"op": "summary"}]
+        return done([{"op": "summary"}])
 
     m = re.search(r"(?:لون|لوّن|ظلل|علم)\s+(?:لي\s+)?(.+?)\s+(?:اللي|لو|قيمتها)?\s*"
                   r"(أقل\s+من|اقل\s+من|أكبر\s+من|اكبر\s+من)\s+(.+)$", low)
     if m:
         col = hdr(m.group(1))
         if any(w in m.group(2) for w in ("أقل", "اقل")):
-            return [{"op": "conditional", "column": col, "below": m.group(3).strip()}]
-        return [{"op": "conditional", "column": col, "above": m.group(3).strip()}]
+            return done([{"op": "conditional", "column": col, "below": m.group(3).strip()}])
+        return done([{"op": "conditional", "column": col, "above": m.group(3).strip()}])
 
     if re.search(r"(?:نسق|نسّق|تنسيق|بولد|bold|ثبت الهيدر)", low):
-        return [{"op": "format", "table": bool(re.search(r"جدول|table", low))}]
+        return done([{"op": "format", "table": bool(re.search(r"جدول|table", low))}])
 
     if re.search(r"(?:اعكس|اقلب|عكس)\s+(?:ترتيب|الترتيب)", low):
-        return [{"op": "reverse"}]
+        return done([{"op": "reverse"}])
 
     m = re.search(r"(?:شيل|امسح|احذف|فلتر|سيب)\s+(?:كل\s+)?(?:الصفوف\s+)?(?:اللي\s+)?"
                   r"(.+?)\s+(أقل\s+من|اقل\s+من|أكبر\s+من|اكبر\s+من|أعلى\s+من|اكتر\s+من)\s+(.+)$", low)
@@ -237,91 +315,93 @@ def xl_parse_ar(text, headers):
         val = m.group(3).strip()
         invert = bool(re.match(r"(?:شيل|امسح|احذف)", low))
         if any(w in m.group(2) for w in ("أقل", "اقل")):
-            return [{"op": "filter", "column": col, "lt": val, "invert": invert}]
-        return [{"op": "filter", "column": col, "gt": val, "invert": invert}]
+            return done([{"op": "filter", "column": col, "lt": val, "invert": invert}])
+        return done([{"op": "filter", "column": col, "gt": val, "invert": invert}])
 
     if re.search(r"csv", low):
-        return [{"op": "to_csv"}]
+        return done([{"op": "to_csv"}])
     if re.search(r"(?:ادمج|دمج|جمع)\s+(?:ال)?شيتات", low):
-        return [{"op": "merge_sheets"}]
+        return done([{"op": "merge_sheets"}])
     m = re.search(r"(?:غير|غيّر)\s+اسم\s+الشيت\s+(?:لـ|ل|الى|إلى)\s+(.+)$", low)
     if m:
-        return [{"op": "rename_sheet", "new": m.group(1).strip()}]
+        return done([{"op": "rename_sheet", "new": m.group(1).strip()}])
     return ops
 
 
-def sheet_stats(path, max_rows=250, max_cols=12):
-    """Deterministic numbers: the model must not do arithmetic in its head."""
+def sheet_stats(path, max_cols=30, sheet=None, budget=7000):
+    """The numbers, over every row of every sheet: the model must not do arithmetic.
+
+    It used to read the first two sheets and the first 250 rows, which is why a
+    question about a 3,000 row catalogue got a confident wrong total. Every sheet
+    is read now and the aggregates cover the whole column; the row cap is gone.
+    """
     import openpyxl
 
     wb = openpyxl.load_workbook(path, data_only=True)
-    lines = []
-    for ws in wb.worksheets[:2]:
-        rows = list(ws.iter_rows(min_row=1, max_row=min(max_rows, ws.max_row),
-                                 max_col=min(max_cols, ws.max_column), values_only=True))
-        if not rows:
-            continue
-        headers = [str(c or "").strip() or ("عمود %d" % (i + 1)) for i, c in enumerate(rows[0])]
-        data = rows[1:]
-        nums = {}
-        for ci in range(len(headers)):
-            vals = []
-            for r in data:
-                v = r[ci] if ci < len(r) else None
-                if isinstance(v, bool):
+    names = list(wb.sheetnames)
+    sheets = [wb[sheet]] if sheet and sheet in names else [wb[n] for n in names]
+    lines = ["الشيتات في الملف (%d): %s"
+             % (len(names), " | ".join(names[:200]))]
+    used = len(lines[0])
+    skipped = 0
+    for ws in sheets:
+        headers, nums, texts, nrows = [], {}, {}, 0
+        ncols = 0
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            if i == 0:
+                headers = [str(c or "").strip() for c in row]
+                ncols = len(headers)
+                continue
+            if all(v in (None, "") for v in row):
+                continue
+            nrows += 1
+            for ci, v in enumerate(row):
+                if ci >= max_cols:
+                    break
+                if isinstance(v, bool) or v in (None, ""):
                     continue
                 if isinstance(v, (int, float)):
-                    vals.append(float(v))
-                elif isinstance(v, str):
-                    try:
-                        vals.append(float(v.replace(",", "").strip()))
-                    except ValueError:
-                        pass
-            if vals:
-                nums[ci] = vals
-        lines.append("== شيت «%s»: %d صف بيانات، %d عمود" % (ws.title, len(data), len(headers)))
-        lines.append("الأعمدة: " + " | ".join(headers))
-        for ci, vals in nums.items():
-            lines.append("عمود «%s»: المجموع=%s، المتوسط=%s، الأقل=%s، الأكبر=%s، عدد القيم=%d"
-                         % (headers[ci], _fmt_num(sum(vals)),
-                            _fmt_num(sum(vals) / len(vals)),
-                            _fmt_num(min(vals)), _fmt_num(max(vals)), len(vals)))
-        cols = sorted(nums)
-        if len(cols) == 2:
-            c1, c2 = cols
-            pairs, tot = [], 0.0
-            for r in data:
-                a = r[c1] if c1 < len(r) else None
-                b = r[c2] if c2 < len(r) else None
-                if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-                    prod = float(a) * float(b)
-                    pairs.append((r[0] if r else "", prod))
-                    tot += prod
-            if pairs:
-                lines.append("حاصل ضرب «%s × %s» لكل صف: %s"
-                             % (headers[c1], headers[c2],
-                                "، ".join("%s=%s" % (str(p[0])[:18], _fmt_num(p[1]))
-                                          for p in pairs[:40])))
-                lines.append("مجموع حاصل الضرب لكل الصفوف = %s" % _fmt_num(tot))
-        for ci in nums:
-            text_col = next((i for i in range(len(headers)) if i not in nums), None)
-            if text_col is None:
+                    nums.setdefault(ci, []).append(float(v))
+                else:
+                    texts.setdefault(ci, set()).add(str(v).strip())
+        block = [HDR % (ws.title, nrows, max(ncols, len(headers)))]
+        block.append(COLS + " | ".join(
+            (headers[ci] if ci < len(headers) and headers[ci] else COLN % (ci + 1))
+            for ci in range(min(max_cols, max(ncols, len(headers))))))
+        for ci in sorted(nums):
+            vals = nums[ci]
+            name = headers[ci] if ci < len(headers) and headers[ci] else COLN % (ci + 1)
+            block.append(NUM % (name, _fmt_num(sum(vals)), _fmt_num(sum(vals) / len(vals)),
+                                _fmt_num(min(vals)), _fmt_num(max(vals)), len(vals)))
+        for ci in sorted(texts):
+            if len(texts[ci]) < 2:
                 continue
-            groups = {}
-            for r in data:
-                key = r[text_col] if text_col < len(r) else None
-                val = r[ci] if ci < len(r) else None
-                if key is None or not isinstance(val, (int, float)):
-                    continue
-                groups.setdefault(str(key), 0.0)
-                groups[str(key)] += float(val)
-            if groups and len(groups) <= 12:
-                lines.append("تجميع عمود «%s» على «%s»: %s"
-                             % (headers[ci], headers[text_col],
-                                "، ".join("%s=%s" % (k, _fmt_num(v))
-                                          for k, v in sorted(groups.items(), key=lambda x: -x[1]))))
+            name = headers[ci] if ci < len(headers) and headers[ci] else COLN % (ci + 1)
+            sample = sorted(texts[ci])[:6]
+            block.append(TXT % (name, len(texts[ci]), SEP.join(x[:20] for x in sample)))
+        size = sum(len(x) + 1 for x in block)
+        if used + size > budget and len(lines) > 1:
+            skipped += 1
+            continue
+        lines.extend(block)
+        used += size
+    if skipped:
+        lines.append(LEFT % skipped)
     return "\n".join(lines)
 
+
+HDR = "== شيت «%s»: %d صف بيانات، %d عمود"
+COLS = "الأعمدة: "
+COLN = "عمود %d"
+NUM = ("عمود «%s»: المجموع=%s، "
+       "المتوسط=%s، الأقل=%s، "
+       "الأكبر=%s، عدد القيم=%d")
+TXT = ("عمود «%s» نصي: %d قيمة "
+       "مختلفة، منها %s")
+SEP = "، "
+LEFT = ("وفي %d شيت كمان مش "
+        "مذكورين هنا عشان "
+        "الكلام يفضل مقروء.")
 
 XL_NUM_FMT = "#,##0.##"
 
@@ -336,7 +416,7 @@ def xl_apply(path, ops, out_path):
     """Apply a list of ops to a copy of the workbook. Returns (path, notes)."""
     import openpyxl
 
-    wb = openpyxl.load_workbook(path)
+    wb = openpyxl.load_workbook(path, keep_vba=str(path).lower().endswith(".xlsm"))
     notes = []
     for op in _normalize_ops(ops):
         kind = str(op.get("op") or "").lower()
@@ -384,28 +464,28 @@ def xl_apply(path, ops, out_path):
                 notes.append("مش لاقي عمود الترتيب")
                 continue
             desc = bool(op.get("desc"))
-            body = [(r, [ws.cell(row=r, column=c2).value
-                         for c2 in range(1, ws.max_column + 1)])
-                    for r in range(2, ws.max_row + 1)]
+            ncols = ws.max_column
             filled, blanks = [], []
-            for item in body:
-                if _cell_num(ws, item[0], c) is None and item[1][c - 1] in (None, ""):
+            for r in range(2, ws.max_row + 1):
+                payload = _row_payload(ws, r, ncols)
+                num = _cell_num(ws, r, c)
+                item = (r, payload, num)
+                if num is None and payload[0][c - 1] in (None, ""):
                     blanks.append(item)
                 else:
                     filled.append(item)
 
-            def sort_key(item, c=c):
-                num = _cell_num(ws, item[0], c)
+            def sort_key(item):
+                num = item[2]
                 if num is not None:
                     return (0, 0, num, "")
-                return (1, 0, 0.0, str(item[1][c - 1] or ""))
+                return (1, 0, 0.0, norm_ar(item[1][0][c - 1] or ""))
 
             filled.sort(key=sort_key, reverse=desc)
-            ordered = filled + blanks
-            for i, (orig, row) in enumerate(ordered, start=2):
-                delta = i - orig
-                for j, v in enumerate(row, start=1):
-                    _set(ws, i, j, _shift_formula(v, delta))
+            moved = _reorder(ws, [(r, p) for r, p, _n in filled + blanks], 2)
+            if moved < 0:
+                notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، مرتبتهاش عشان ماخربهاش")
+                continue
             notes.append("رتبت حسب «%s» (%s)" % (op.get("by") or op.get("column"),
                                                  "تنازلي" if desc else "تصاعدي"))
 
@@ -417,34 +497,35 @@ def xl_apply(path, ops, out_path):
             want = op.get("eq", op.get("value"))
             contains = op.get("contains")
             gt, lt = op.get("gt"), op.get("lt")
-            keep = [list(ws.iter_rows(min_row=1, max_row=1, values_only=True))[0]]
-            dropped = 0
-            for r in ws.iter_rows(min_row=2, values_only=True):
-                cell = r[c - 1]
+            ncols = ws.max_column
+            keep, dropped = [], 0
+            for r in range(2, ws.max_row + 1):
+                cell = ws.cell(row=r, column=c).value
                 ok = True
                 if contains is not None:
-                    ok = str(contains) in str(cell or "")
+                    ok = norm_ar(contains) in norm_ar(cell)
                 elif gt is not None or lt is not None:
-                    num = _num(cell)
+                    num = num_ar(cell)
                     ok = num is not None
                     if ok and gt is not None:
-                        ok = num > _num(gt)
+                        ok = num > num_ar(gt)
                     if ok and lt is not None:
-                        ok = num < _num(lt)
+                        ok = num < num_ar(lt)
                 elif want is not None:
-                    ok = str(cell or "").strip() == str(want).strip()
+                    ok = norm_ar(cell) == norm_ar(want)
                 if op.get("invert"):
                     ok = not ok
                 if ok:
-                    keep.append(list(r))
+                    keep.append((r, _row_payload(ws, r, ncols)))
                 else:
                     dropped += 1
-            for r in range(ws.max_row, 1, -1):
-                ws.delete_rows(r)
-            for i, row in enumerate(keep, start=1):
-                for j, v in enumerate(row, start=1):
-                    _set(ws, i, j, v)
-            notes.append("فلترت «%s» — سبت %d صف وشلت %d" % (op.get("column"), len(keep) - 1, dropped))
+            old_max = ws.max_row
+            if _reorder(ws, keep, 2) < 0:
+                notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، فلترتهوش عشان ماخربهاش")
+                continue
+            if old_max > 1 + len(keep):
+                ws.delete_rows(2 + len(keep), old_max - 1 - len(keep))
+            notes.append("فلترت «%s» — سبت %d صف وشلت %d" % (op.get("column"), len(keep), dropped))
 
         elif kind in ("sum", "avg", "count", "aggregate"):
             c = _find_col(ws, str(op.get("column") or ""))
@@ -462,14 +543,12 @@ def xl_apply(path, ops, out_path):
             notes.append("%s «%s» = %s" % (label, op.get("column"), round(total, 2) if isinstance(total, float) else total))
 
         elif kind in ("reverse", "reverse_rows"):
-            body = [(r, [ws.cell(row=r, column=c2).value
-                         for c2 in range(1, ws.max_column + 1)])
-                    for r in range(2, ws.max_row + 1)]
+            ncols = ws.max_column
+            body = [(r, _row_payload(ws, r, ncols)) for r in range(2, ws.max_row + 1)]
             body.reverse()
-            for i, (orig, row) in enumerate(body, start=2):
-                delta = i - orig
-                for j, v in enumerate(row, start=1):
-                    _set(ws, i, j, _shift_formula(v, delta))
+            if _reorder(ws, body, 2) < 0:
+                notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، عكستهوش عشان ماخربهاش")
+                continue
             notes.append("عكست ترتيب الصفوف")
 
         elif kind in ("drop_empty", "clean"):
@@ -530,6 +609,30 @@ def xl_apply(path, ops, out_path):
             sh = _dashboard(wb, ws, vcol, ccol,
                             _find_col(ws, str(op.get("top") or "")) if op.get("top") else None)
             notes.append("عملت لوحة «%s» فيها أرقام ورسمين" % sh.title)
+
+        elif kind in ("set_cell", "cell", "edit_cell"):
+            ref = _cell_ref(op.get("cell") or op.get("ref") or op.get("where"))
+            if not ref:
+                notes.append("مش فاهم الخلية اللي أعدلها — اكتبها زي B2")
+                continue
+            row, col = ref
+            if op.get("sheet") and op["sheet"] in wb.sheetnames:
+                ws = wb[op["sheet"]]
+            value = op.get("value")
+            if value is None:
+                value = op.get("text")
+            if isinstance(value, str) and value.startswith("="):
+                pass
+            elif isinstance(value, str):
+                maybe = num_ar(value)
+                if maybe is not None and re.fullmatch(r"[\s\d.,+\-٠-٩۰-۹]+", value or ""):
+                    value = int(maybe) if float(maybe).is_integer() else maybe
+            cell = ws.cell(row=row, column=col)
+            before = cell.value
+            cell.value = value  # the cell keeps its font, fill, border and number format
+            notes.append("«%s» في %s: من %s لـ %s" % (
+                (op.get("cell") or op.get("ref")), ws.title,
+                "فاضي" if before in (None, "") else before, value))
 
         elif kind in ("format", "formatting"):
             _format_sheet(ws, header=op.get("header", True), freeze=op.get("freeze", True),
@@ -741,6 +844,76 @@ def _formula_for(ws, expr, row):
 
 def _set(ws, row, col, value):
     ws.cell(row=row, column=col).value = value
+
+
+def _row_payload(ws, r, ncols):
+    """One row as it really is: values, the exact style of every cell, and its height."""
+    from copy import copy
+
+    values, styles = [], []
+    for c in range(1, ncols + 1):
+        cell = ws.cell(row=r, column=c)
+        values.append(cell.value)
+        styles.append(copy(cell._style))
+    dim = ws.row_dimensions.get(r)
+    return (values, styles, getattr(dim, "height", None) if dim is not None else None)
+
+
+def _write_payload(ws, r, payload, delta=0):
+    """Put a row back with its formatting intact. delta shifts relative formulas."""
+    from copy import copy
+
+    values, styles, height = payload
+    for i, c in enumerate(range(1, len(values) + 1)):
+        cell = ws.cell(row=r, column=c)
+        try:
+            cell._style = copy(styles[i])
+        except Exception:  # noqa: BLE001
+            pass
+        v = values[i]
+        if isinstance(v, str) and v.startswith("=") and delta:
+            v = _shift_formula(v, delta)
+        cell.value = v
+    if height:
+        ws.row_dimensions[r].height = height
+
+
+def _body_merges(ws, first_row, last_row):
+    """Merged ranges inside the data body, and how many span more than one row."""
+    inside, spans = [], 0
+    for rng in list(ws.merged_cells.ranges):
+        if rng.max_row < first_row or rng.min_row > last_row:
+            continue
+        if rng.min_row != rng.max_row:
+            spans += 1
+        inside.append((rng.min_row, rng.min_col, rng.max_col))
+    return inside, spans
+
+
+def _reorder(ws, order, first_row=2):
+    """Write the body back in this order, keeping every row's own formatting.
+
+    order is a list of (original_row, payload). Returns the number of rows whose
+    position changed, or -1 when a merge spans more than one data row: moving
+    those rows one by one would tear the merge apart, so the caller says so
+    instead of quietly wrecking the sheet.
+    """
+    inside, spans = _body_merges(ws, first_row, ws.max_row)
+    if spans:
+        return -1
+    for rng in list(ws.merged_cells.ranges):
+        if rng.max_row >= first_row:
+            ws.unmerge_cells(str(rng))
+    single = {row: (c1, c2) for row, c1, c2 in inside}
+    moved = 0
+    for i, (orig, payload) in enumerate(order, start=first_row):
+        if orig != i:
+            moved += 1
+        _write_payload(ws, i, payload, delta=i - orig)
+        if orig in single:
+            c1, c2 = single[orig]
+            ws.merge_cells(start_row=i, start_column=c1, end_row=i, end_column=c2)
+    return moved
 
 
 def _shift_formula(text, delta):

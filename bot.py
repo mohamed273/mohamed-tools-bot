@@ -56,7 +56,7 @@ from sheets_calc import (_col_letter, xl_apply, XL_NUM_FMT,  # noqa: E402
                          _format_sheet, _formula_for, _set, _shift_formula,
                          _summary_block, _text_cols)
 from sheets_calc import (xl_preview, xl_sheets, xl_to_csv, xl_parse_ar,  # noqa: E402
-                         sheet_stats)
+                         sheet_stats, norm_ar)
 from sheets_calc import (_REF_RE, _cell_num, _find_col, _numeric_cols,  # noqa: E402
                           _normalize_ops)
 from keyboards import (  # noqa: E402
@@ -4528,7 +4528,7 @@ async def do_xl_edit(update, ctx, text):
         headers, sample = [], []
     ops = []
     try:
-        ops = xl_parse_ar(text, headers)
+        ops = xl_parse_ar(text, headers, await asyncio.to_thread(sheet_names, path))
     except Exception as e:  # noqa: BLE001
         log.warning("xl parse failed: %s", e)
     if not ops:
@@ -5234,16 +5234,60 @@ SHEET_SYS = (
     "لو الإجابة مش في البيانات قول «البيانات دي مفيهاش الإجابة» واشرح إيه الناقص.")
 
 
-def sheet_dump(path, max_rows=250, max_cols=12):
+def sheet_names(path):
+    """Every worksheet name, without loading the cells."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        return list(wb.sheetnames)
+    finally:
+        try:
+            wb.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def sheet_dump(path, sheet=None, max_rows=250, max_cols=30, budget=5000):
+    """Every sheet as text: the one he names in full, the rest as a header and a taste.
+
+    It used to read the first two sheets only, which is why a 102 sheet workbook
+    looked empty to the model. The budget keeps the prompt inside the free tier's
+    tokens per minute instead of cutting it off mid sentence.
+    """
     import openpyxl
 
     wb = openpyxl.load_workbook(path, data_only=True)
-    lines = []
-    for ws in wb.worksheets[:2]:
-        lines.append("== الشيت: %s (%d صف × %d عمود)" % (ws.title, ws.max_row, ws.max_column))
-        for row in ws.iter_rows(min_row=1, max_row=min(max_rows, ws.max_row),
-                                max_col=min(max_cols, ws.max_column), values_only=True):
-            lines.append(" | ".join("" if c is None else str(c)[:40] for c in row))
+    names = list(wb.sheetnames)
+    lines = ["الشيتات (%d): %s" % (len(names), " | ".join(names[:200]))]
+    used = len(lines[0])
+    left = 0
+    for name in names:
+        ws = wb[name]
+        full = bool(sheet) and name == sheet
+        cap = max_rows if full else 8
+        got, rows = 0, []
+        for row in ws.iter_rows(max_row=cap, max_col=max_cols, values_only=True):
+            cells = ["" if c is None else str(c)[:40] for c in row]
+            while cells and cells[-1] == "":  # never pad a row with empty columns
+                cells.pop()
+            rows.append(" | ".join(cells))
+            got += 1
+        total = ws.max_row if isinstance(ws.max_row, int) else None
+        head = "== الشيت: %s%s" % (
+            name, (" (%d صف × %d عمود)" % (total, ws.max_column)
+                   if total else ""))
+        block = [head] + rows
+        if not full and total and total > got:
+            block.append("... وفي %d صف كمان في الشيت ده" % (total - got))
+        size = sum(len(x) + 1 for x in block)
+        if used + size > budget and len(lines) > 1:
+            left += 1
+            continue
+        lines.extend(block)
+        used += size
+    if left:
+        lines.append("وفي %d شيت كمان مش مذكورين هنا عشان الكلام يفضل مقروء." % left)
     return "\n".join(lines)
 
 
@@ -5255,9 +5299,19 @@ async def do_sheet_question(update, ctx, question):
         return
     ctx.user_data["ai_last"] = ("sheet", question)
     status = await msg.reply_text("بقرا الشيت وبحسب... 📊")
+    want = ""
     try:
-        dump = await asyncio.to_thread(sheet_dump, path)
-        stats = await asyncio.to_thread(sheet_stats, path)
+        names = await asyncio.to_thread(sheet_names, path)
+        q = norm_ar(question)
+        for n in names:
+            if len(n) > 1 and norm_ar(n) in q:
+                want = n
+                break
+    except Exception as e:  # noqa: BLE001
+        log.warning("sheet names failed: %s", e)
+    try:
+        dump = await asyncio.to_thread(sheet_dump, path, want or None)
+        stats = await asyncio.to_thread(sheet_stats, path, sheet=want or None)
     except Exception as e:  # noqa: BLE001
         log.warning("sheet dump failed: %s", e)
         await edit_status(status, "مش قادر أقرا الشيت ده. جرّب تحفظه xlsx تاني.")
