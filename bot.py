@@ -9421,18 +9421,78 @@ def map_api_path(path):
     return p
 
 
+def _api_file_root():
+    """The scheme://host:port of the local Bot API server, or "" when it is unset."""
+    base, _file_base = local_api_urls()
+    if not base:
+        return ""
+    return base[: -len("/bot")] if base.endswith("/bot") else base
+
+
+def api_file_url(tg_file):
+    """The download URL for a file, always on the base the client itself uses.
+
+    PTB glues the server's path onto the file base with a plain "/", so a server
+    that answers with an absolute path gives "…/file/bot<token>//tmp/x", and a
+    file_path that still carries the cloud host would be fetched from the cloud
+    even though the client talks to the local server. Both are rebuilt here from
+    the local root, keeping the token segment the client already used. "" means
+    the caller should fall back to PTB's own download.
+    """
+    root = _api_file_root()
+    if not root:
+        return ""
+    raw = str(getattr(tg_file, "file_path", None) or "")
+    if not raw:
+        return ""
+    path = urllib.parse.urlsplit(raw).path if "://" in raw else raw
+    marker = "/file/bot"
+    if marker not in path:
+        return ""
+    _head, tail = path.split(marker, 1)
+    token, _sep, rest = tail.partition("/")
+    return "%s/file/bot%s/%s" % (root, token, rest.lstrip("/"))
+
+
+def url_shape(url):
+    """A file URL with the bot token taken out, so a failure can be logged safely."""
+    text = str(url or "")
+    if "/file/bot" in text:
+        head, tail = text.split("/file/bot", 1)
+        _token, _sep, rest = tail.partition("/")
+        return "%s/file/bot…/%s" % (head, rest or "?")
+    return text.split("?")[0][:120]
+
+
 async def save_api_file(tg_file, dest):
     """Save a file Telegram handed us, wherever the Bot API server keeps it.
 
-    A local server hands back its own absolute path, which inside proot is a
-    different name: when the mapping changes it, the file is copied from there
-    instead of being pulled over HTTP.
+    Three ways in, in this order: a path this filesystem can see (a local server
+    in --local mode, mapped through the proot prefix), the local server over
+    HTTP when LOCAL_BOT_API is set, and PTB's own download otherwise - which is
+    byte-for-byte what the cloud path has always done.
     """
-    raw = getattr(tg_file, "file_path", None) or ""
-    src = map_api_path(raw)
-    if src and src != raw:
+    raw = str(getattr(tg_file, "file_path", None) or "")
+    plain = urllib.parse.urlsplit(raw).path if "://" in raw else raw
+    src = map_api_path(plain)
+    if src and os.path.isfile(src):
         await asyncio.to_thread(shutil.copyfile, src, dest)
         return dest
+    url = api_file_url(tg_file)
+    if url and url != raw:
+        # point the file at the base the client itself uses and let PTB fetch it,
+        # so the timeouts and retries stay the ones PTB already applies
+        log.info("file url rebuilt for the local server: %s", url_shape(url))
+        try:
+            unfreeze = getattr(tg_file, "_unfreeze", None)
+            if callable(unfreeze):
+                unfreeze()
+                tg_file.file_path = url
+                tg_file._freeze()
+            else:
+                tg_file.file_path = url
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not point the file at the local server: %s", str(e)[:120])
     return await tg_file.download_to_drive(dest)
 
 

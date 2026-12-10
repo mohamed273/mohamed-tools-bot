@@ -2231,6 +2231,85 @@ class _Resp:
         self.closed = True
 
 
+def t_a_file_with_a_local_api_comes_from_the_local_server():
+    """With LOCAL_BOT_API set, every file is fetched from the local server, never the cloud."""
+    import functools
+    import http.server
+    import threading
+
+    serve = os.path.join(TMP, "apiserver")
+    shutil.rmtree(serve, ignore_errors=True)
+    os.makedirs(os.path.join(serve, "file", "botTOK"), exist_ok=True)
+    with open(os.path.join(serve, "file", "botTOK", "y.xlsx"), "wb") as fh:
+        fh.write(b"LOCAL-ONLY-BYTES")
+
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=serve)
+    handler.log_message = lambda *a, **k: None
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    env_key = B.LOCAL_API_ENV
+    saved_env = {k: os.environ.get(k) for k in (env_key, B.LOCAL_API_PATH_ENV)}
+
+    class FakeFile:
+        """What get_file hands back, with the path PTB built for it.
+
+        Its download really fetches whatever URL it now holds, so a wrong base
+        shows up as a failed request instead of a passed assertion.
+        """
+
+        def __init__(self, path):
+            self.file_path = path
+            self.seen = []
+
+        async def download_to_drive(self, dest):
+            import urllib.request
+
+            self.seen.append(self.file_path)
+            with urllib.request.urlopen(self.file_path, timeout=5) as resp, \
+                    open(dest, "wb") as fh:
+                fh.write(resp.read())
+            return dest
+
+    try:
+        os.environ.pop(B.LOCAL_API_PATH_ENV, None)
+        os.environ[env_key] = "http://127.0.0.1:%d/bot" % port
+        local = "http://127.0.0.1:%d/file/botTOK" % port
+        dest = os.path.join(TMP, "apifile.xlsx")
+
+        # a) the double slash a local server's absolute path produces
+        f = FakeFile("http://127.0.0.1:%d/file/botTOK//y.xlsx" % port)
+        assert B.api_file_url(f) == local + "/y.xlsx", B.api_file_url(f)
+        asyncio.run(B.save_api_file(f, dest))
+        with open(dest, "rb") as fh:
+            assert fh.read() == b"LOCAL-ONLY-BYTES", "the bytes did not come from the server"
+        assert f.seen and f.seen[-1].startswith(local), "the fetch left the local server: %r" % f.seen
+
+        # b) a path that still carries the cloud host must be rebuilt on the local one
+        g = FakeFile("https://api.telegram.org/file/botTOK/y.xlsx")
+        url = B.api_file_url(g)
+        assert url == local + "/y.xlsx", url
+        assert url.startswith(local) and "api.telegram.org" not in url, url
+        os.remove(dest)
+        asyncio.run(B.save_api_file(g, dest))
+        with open(dest, "rb") as fh:
+            assert fh.read() == b"LOCAL-ONLY-BYTES", "a cloud URL was fetched"
+
+        # c) unset: exactly the cloud path the bot has always used
+        del os.environ[env_key]
+        assert B.api_file_url(FakeFile("https://api.telegram.org/file/botTOK/y.xlsx")) == ""
+        assert "api.telegram.org/file" not in io.open(B.__file__, encoding="utf-8").read(), \
+            "a cloud file URL is hardcoded somewhere in the bot"
+    finally:
+        httpd.shutdown()
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return "local base for both shapes, cloud untouched when unset"
+
+
 def t_dlseg_decisions():
     """The probe reads the server's answer, and the plan only splits when it is safe."""
     import dlseg as DS
@@ -6698,6 +6777,8 @@ def main():
           t_a_stalled_download_is_cut_and_told)
     check("download: a slow download is never cut", t_a_slow_download_is_never_cut)
     check("download: silent fallback to one stream", t_download_falls_back_without_a_word)
+    check("files: a local Bot API server serves the file",
+          t_a_file_with_a_local_api_comes_from_the_local_server)
     check("download: probe and plan", t_dlseg_decisions)
     check("download: parts land byte for byte", t_dlseg_parts)
     check("download: resume only its own partial", t_dlseg_resume)
