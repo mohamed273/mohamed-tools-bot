@@ -6701,6 +6701,178 @@ def t_the_picked_height_is_the_file():
     return "the 720p variant is the one downloaded"
 
 
+def _fake_brain_server(replies):
+    """A local stand-in for the providers: one canned reply per request, in order."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n)
+            seen.append({"path": self.path, "body": body,
+                         "auth": self.headers.get("x-goog-api-key")
+                         or self.headers.get("Authorization") or ""})
+            code, payload = replies[min(len(seen) - 1, len(replies) - 1)]
+            raw = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):  # keep the suite output clean
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, seen
+
+
+def _oa_reply(text):
+    return (200, {"choices": [{"message": {"content": text}}]})
+
+
+def _gem_reply(text):
+    return (200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+
+def t_brain_falls_through_a_spent_quota():
+    """A 429 on the first tier answers from the second, instead of leaving him with nothing."""
+    import brain as BR
+    srv, seen = _fake_brain_server([(429, {"error": "rate limit"}), _oa_reply("من التاني")])
+    saved = (BR._FETCH, BR.LAST_USED)
+    try:
+        BR.configure(B.WORK, None)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = ({"name": "one", "kind": "openai", "url": base + "/one", "env": "", "model": "m1"},
+                 {"name": "two", "kind": "openai", "url": base + "/two", "env": "", "model": "m2"})
+        out = BR.chat("sys", "user", timeout=10, providers=provs)
+        assert out == "من التاني", out
+        assert BR.LAST_USED == "two", BR.LAST_USED
+        assert [x["path"] for x in seen] == ["/one", "/two"], seen
+    finally:
+        srv.shutdown()
+        BR.configure(B.WORK, saved[0])
+        BR.LAST_USED = saved[1]
+    return "429 on tier one, answer from tier two"
+
+
+def t_brain_all_spent_says_limit():
+    """When every tier is spent the caller gets 'limit', which the bot turns into the retry line."""
+    import brain as BR
+    srv, _seen = _fake_brain_server([(429, {"error": "quota"})])
+    saved = BR._FETCH
+    try:
+        BR.configure(B.WORK, None)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = ({"name": "one", "kind": "openai", "url": base + "/1", "env": "", "model": "m"},
+                 {"name": "two", "kind": "openai", "url": base + "/2", "env": "", "model": "m"})
+        try:
+            BR.chat("s", "u", timeout=10, providers=provs)
+        except RuntimeError as e:
+            assert str(e) == "limit", e
+        else:
+            raise AssertionError("a spent chain answered anyway")
+    finally:
+        srv.shutdown()
+        BR.configure(B.WORK, saved)
+    return "every tier spent -> limit"
+
+
+def t_brain_gemini_shape_and_key_header():
+    """Gemini answers in its own shape and takes its key in x-goog-api-key, not a bearer."""
+    import brain as BR
+    srv, seen = _fake_brain_server([_gem_reply("من جوجل")])
+    saved = BR._FETCH
+    os.environ["GEMINI_API_KEY"] = "AIzaTESTKEY"
+    try:
+        BR.configure(B.WORK, None)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = ({"name": "gemini", "kind": "gemini", "url": base + "/{model}:generateContent",
+                  "env": "GEMINI_API_KEY", "model": "gem-x"},)
+        out = BR.chat("sys", "user", timeout=10, providers=provs)
+        assert out == "من جوجل", out
+        assert seen[0]["path"] == "/gem-x:generateContent", seen[0]["path"]
+        assert seen[0]["auth"] == "AIzaTESTKEY", seen[0]["auth"]
+        sent = json.loads(seen[0]["body"])
+        assert sent["contents"][0]["parts"][0]["text"] == "user", sent
+        assert sent["systemInstruction"]["parts"][0]["text"] == "sys", sent
+    finally:
+        os.environ.pop("GEMINI_API_KEY", None)
+        srv.shutdown()
+        BR.configure(B.WORK, saved)
+    return "gemini url, header and body shape"
+
+
+def t_brain_key_is_stored_privately_and_used():
+    """A pasted key lands in the store at 0600 and is picked up without a restart."""
+    import brain as BR
+    saved = BR._KEYS_FILE
+    path = os.path.join(TMP, "brain_keys.json")
+    try:
+        BR.configure(TMP, None)
+        assert BR.save_key("groq", "gsk_TEST") is True
+        assert os.stat(path).st_mode & 0o777 == 0o600, oct(os.stat(path).st_mode)
+        prov = {"name": "groq", "kind": "openai", "url": "http://x/y", "env": "GROQ_API_KEY"}
+        os.environ.pop("GROQ_API_KEY", None)
+        assert BR._key(prov) == "gsk_TEST", BR._key(prov)
+        os.environ["GROQ_API_KEY"] = "gsk_ENV"
+        assert BR._key(prov) == "gsk_ENV", "an env key must win over the stored one"
+        os.environ.pop("GROQ_API_KEY", None)
+        assert BR.save_key("groq", "") is False
+        assert BR._key(prov) == "", "deleting the key must leave nothing behind"
+    finally:
+        os.environ.pop("GROQ_API_KEY", None)
+        for f in (path, path + ".tmp"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        BR.configure(B.WORK, BR._FETCH)
+        BR._KEYS_FILE = saved
+    return "stored 0600, env wins, delete works"
+
+
+def t_ai_ask_goes_through_the_chain():
+    """The bot's own ai_ask is the chain, not the old single keyless endpoint."""
+    import brain as BR
+    srv, seen = _fake_brain_server([_oa_reply("رد من الموديل")])
+    saved = BR._FETCH
+    try:
+        BR.configure(B.WORK, None)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = ({"name": "one", "kind": "openai", "url": base + "/chat", "env": "", "model": "m"},)
+        old = BR.PROVIDERS
+        BR.PROVIDERS = provs
+        try:
+            assert B.ai_ask("sys", "user") == "رد من الموديل"
+        finally:
+            BR.PROVIDERS = old
+        assert seen and seen[0]["path"] == "/chat", seen
+    finally:
+        srv.shutdown()
+        BR.configure(B.WORK, saved)
+    return "ai_ask asks the chain"
+
+
+def t_xl_ops_come_from_the_chain_as_cell_edits():
+    """The sheet op list is asked of the chain, and a cell-level edit survives the parse."""
+    import brain as BR
+    payload = {"ops": [{"op": "set_cell", "cell": "B4", "value": 12, "sheet": "البيانات"}]}
+    saved = BR.chat
+    try:
+        BR.chat = lambda system, user, timeout=70: json.dumps(payload, ensure_ascii=False)
+        ops = B.xl_model_ops("خلي B4 = 12", ["الكمية"], [["الكمية", 1]])
+        assert ops == payload["ops"], ops
+        assert "set_cell" in B.XL_SYSTEM and "sheet" in B.XL_SYSTEM
+    finally:
+        BR.chat = saved
+    return "model op list parsed, set_cell allowed"
+
+
 def t_av1_is_labelled_and_never_the_default():
     """An av1 master says so on every button, and h264 is the route taken first."""
     import xhdecipher as X
@@ -6817,6 +6989,12 @@ def main():
     check("storage: one home for paths and backup", t_storage_single_home)
     check("ui: one home for the keyboards", t_keyboards_single_home)
     check("sheets: one home for the reading helpers", t_sheets_calc_home)
+    check("brain: quota falls through to the next tier", t_brain_falls_through_a_spent_quota)
+    check("brain: every tier spent -> limit", t_brain_all_spent_says_limit)
+    check("brain: gemini shape + key header", t_brain_gemini_shape_and_key_header)
+    check("brain: key stored 0600 and used", t_brain_key_is_stored_privately_and_used)
+    check("brain: ai_ask asks the chain", t_ai_ask_goes_through_the_chain)
+    check("brain: sheet ops come from the chain", t_xl_ops_come_from_the_chain_as_cell_edits)
     check("links: json-ld stream found", t_jsonld_route)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)

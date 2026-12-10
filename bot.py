@@ -35,6 +35,7 @@ import site_registry as SITES      # one small file per site, in sites/
 from imgkit import _pil, img_compress, make_collage  # noqa: E402
 import failures  # noqa: E402
 import dlseg  # noqa: E402
+import brain  # noqa: E402
 import pdfkit  # noqa: E402
 from pdfkit import FONT_URL, _ensure_font, _shape_ar, xl_to_pdf  # noqa: E402
 import deals  # noqa: E402
@@ -184,6 +185,7 @@ def _pick_work_dir():
 
 WORK = _pick_work_dir()
 pdfkit.WORK = WORK
+brain.configure(WORK, http_fetch)
 MAX_IN = 20 * 1024 * 1024          # Bot API getFile limit
 
 # A local Bot API server in --local mode takes files up to 2000 MB, so the link and
@@ -1859,6 +1861,51 @@ def _seg_measure(url, conns, work):
     if not ok or got != target.size:
         return None
     return spent, target.size
+
+
+BRAIN_PREFIX = (("gsk_", "groq"), ("AIza", "gemini"), ("sk-or-", "openrouter"))
+
+
+async def cmd_brain(update, ctx):
+    """Which model answers now, or store the key he pastes: /brain gsk_..."""
+    msg = update.effective_message
+    arg = " ".join(getattr(ctx, "args", None) or []).strip()
+    if arg:
+        name = ""
+        for prefix, prov in BRAIN_PREFIX:
+            if arg.startswith(prefix):
+                name = prov
+                break
+        if not name:
+            await msg.reply_text(
+                "المفتاح ده مش معروف. مفاتيح Groq بتبدأ بـ gsk_ ومفاتيح جوجل بـ AIza "
+                "ومفاتيح OpenRouter بـ sk-or-.")
+            return
+        try:
+            brain.save_key(name, arg)
+        except Exception as e:  # noqa: BLE001
+            log.warning("brain key save failed: %s", e)
+            await msg.reply_text("مش عارف أحفظ المفتاح. جرّب تبعته تاني.")
+            return
+        try:
+            await msg.delete()  # keep the key out of the chat history
+        except Exception:  # noqa: BLE001
+            pass
+        await msg.reply_text("تمام، حفظت مفتاح %s. هجرب بيه على طول." % name)
+        return
+    lines = []
+    ready = 0
+    for row in brain.status():
+        mark = "✅" if row["ready"] else "▫️"
+        if row["ready"]:
+            ready += 1
+        lines.append("%s %s — %s\n   %s" % (mark, row["name"], row["model"], row["note"]))
+    head = "🧠 الموديلات المتاحة:" if ready > 1 else "🧠 الموديل الحالي:"
+    tail = ("\n\nعايز أسرع وأفهم؟ ابعت /brain والمفتاح وراه، مثال:\n"
+            "/brain gsk_...\n(مفتاح Groq مجاني من console.groq.com)")
+    if ready > 1:
+        tail = "\n\nأول واحد شغال هو اللي بيرد، واللي بعده بيغطي لو خلص." + tail
+    await msg.reply_text(head + "\n" + "\n".join(lines) + tail)
 
 
 async def cmd_segspeed(update, ctx):
@@ -4365,43 +4412,27 @@ XL_SYSTEM = (
     "You turn an Egyptian Arabic Excel instruction into a JSON list of operations. "
     "Reply with JSON only, no prose, no code fences: {\"ops\":[...]}. "
     "Allowed ops: "
-    "add_column {name, formula or value}, rename_column {old,new}, delete_column {column}, "
+    "set_cell {cell, value} for one cell (cell like \"B4\"; value is text, a number or a "
+    "formula starting with =), add_column {name, formula or value}, "
+    "rename_column {old,new}, delete_column {column}, "
     "sort {by, desc}, filter {column, eq|contains|gt|lt, invert} , reverse {}, sum {column}, "
     "avg {column}, count {column}, chart {type: bar|line|pie, values, category}, "
     "dashboard {}, format {table?}, conditional {column, below|above|below_avg}, "
     "summary {key, values, func: sum|count}, macro {}, "
     "drop_empty {}, merge_sheets {}, rename_sheet {new}, to_csv {}. "
     "formula uses header names, e.g. \"الكمية * السعر\". Use the exact header names given. "
+    "Any op may also carry \"sheet\": the worksheet name, when the instruction names one. "
+    "Prefer set_cell when the instruction names specific cells; keep the edit small and "
+    "exact rather than rebuilding the table. "
     "Every op is a flat object with an \"op\" key, like "
     "{\"ops\":[{\"op\":\"delete_column\",\"column\":\"المدينة\"},{\"op\":\"sort\",\"by\":\"السعر\",\"desc\":true}]}."
 )
 
 
 def xl_model_ops(instruction, headers, sample):
-    import urllib.error
-
     user = "Headers: %s\nSample rows: %s\nInstruction: %s" % (
         ", ".join(headers), json.dumps(sample, ensure_ascii=False), instruction)
-    body = json.dumps({"model": XL_MODEL, "seed": 7, "private": True, "messages": [
-        {"role": "system", "content": XL_SYSTEM},
-        {"role": "user", "content": user}]}).encode()
-    req = urllib.request.Request(XL_TEXT_URL, data=body,
-                                 headers={"Content-Type": "application/json", "User-Agent": UA})
-    try:
-        with http_fetch(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        txt = e.read().decode("utf-8", "replace")[:300]
-        log.warning("xl model http %s :: %s", e.code, txt)
-        if e.code in (402, 429) or "FREE_LIMIT" in txt:
-            raise RuntimeError("limit")
-        raise RuntimeError("http %s" % e.code)
-    content = ""
-    try:
-        content = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError("bad model reply")
-    content = content.strip()
+    content = brain.chat(XL_SYSTEM, user, timeout=90).strip()
     if content.startswith("```"):
         content = re.sub(r"^```[a-zA-Z]*", "", content).rstrip("`").strip()
     start, end = content.find("{"), content.rfind("}")
@@ -5006,35 +5037,13 @@ AI_USER_NAME = "محمد ناجي"
 
 
 def ai_ask(system, user, timeout=70):
-    """One round trip to the free text model. Raises RuntimeError('limit') on the cap."""
-    import urllib.error
-    import urllib.request
+    """One answer from the best free tier that still has quota.
 
-    body = json.dumps({"model": XL_MODEL, "seed": 11, "private": True,
-                       "messages": [{"role": "system", "content": system},
-                                    {"role": "user", "content": user}]}).encode()
-    req = urllib.request.Request(XL_TEXT_URL, data=body,
-                                 headers={"Content-Type": "application/json",
-                                          "User-Agent": UA})
-    try:
-        with http_fetch(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        txt = e.read().decode("utf-8", "replace")[:300]
-        log.warning("ai http %s :: %s", e.code, txt)
-        if e.code in (402, 429) or "FREE_LIMIT" in txt:
-            raise RuntimeError("limit")
-        raise RuntimeError("http %s" % e.code)
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError("net %s" % e)
-    try:
-        content = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError("bad reply")
-    content = (content or "").strip()
-    if not content:
-        raise RuntimeError("empty reply")
-    return content
+    The chain lives in brain.py: Groq, then Gemini, then OpenRouter, then the
+    keyless endpoint, so one spent quota is a step down, not a dead end.
+    Raises RuntimeError('limit') only when every tier is spent.
+    """
+    return brain.chat(system, user, timeout=timeout)
 
 
 def _ai_err(e):
@@ -9551,6 +9560,7 @@ def build_app(token=None):
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("voice", cmd_voice))
+    app.add_handler(CommandHandler("brain", cmd_brain))
     app.add_handler(CommandHandler("segspeed", cmd_segspeed))
     app.add_handler(CallbackQueryHandler(on_fail_details, pattern=r"^fd:"))
     app.add_handler(CallbackQueryHandler(on_callback))
