@@ -1869,7 +1869,7 @@ BRAIN_PREFIX = (("gsk_", "groq"), ("AIza", "gemini"), ("sk-or-", "openrouter"))
 async def cmd_brain(update, ctx):
     """Which model answers now, or store the key he pastes: /brain gsk_..."""
     msg = update.effective_message
-    arg = " ".join(getattr(ctx, "args", None) or []).strip()
+    arg = "".join(getattr(ctx, "args", None) or []).strip().strip("«»\"'")
     if arg:
         name = ""
         for prefix, prov in BRAIN_PREFIX:
@@ -1878,8 +1878,8 @@ async def cmd_brain(update, ctx):
                 break
         if not name:
             await msg.reply_text(
-                "المفتاح ده مش معروف. مفاتيح Groq بتبدأ بـ gsk_ ومفاتيح جوجل بـ AIza "
-                "ومفاتيح OpenRouter بـ sk-or-.")
+                "المفتاح ده مش معروف. مفاتيح جوجل بتبدأ بـ AIza، وجروق بـ gsk_، "
+                "وOpenRouter بـ sk-or-. ابعت المفتاح زي ما هو من غير أي كلام معاه.")
             return
         try:
             brain.save_key(name, arg)
@@ -1891,21 +1891,28 @@ async def cmd_brain(update, ctx):
             await msg.delete()  # keep the key out of the chat history
         except Exception:  # noqa: BLE001
             pass
-        await msg.reply_text("تمام، حفظت مفتاح %s. هجرب بيه على طول." % name)
+        await msg.reply_text(
+            "تمام، حفظت مفتاح %s ومسحت رسالتك. من دلوقتي الردود بتيجي منه، "
+            "ولو خلص مسموحه بيغطي مكانه موديل تاني.\n"
+            "جرّب تسألني أي حاجة أو ابعت شيت وأنا أعدّله." % name)
         return
     lines = []
-    ready = 0
+    ready = []
     for row in brain.status():
         mark = "✅" if row["ready"] else "▫️"
         if row["ready"]:
-            ready += 1
+            ready.append(row["name"])
         lines.append("%s %s — %s\n   %s" % (mark, row["name"], row["model"], row["note"]))
-    head = "🧠 الموديلات المتاحة:" if ready > 1 else "🧠 الموديل الحالي:"
-    tail = ("\n\nعايز أسرع وأفهم؟ ابعت /brain والمفتاح وراه، مثال:\n"
-            "/brain gsk_...\n(مفتاح Groq مجاني من console.groq.com)")
-    if ready > 1:
-        tail = "\n\nأول واحد شغال هو اللي بيرد، واللي بعده بيغطي لو خلص." + tail
-    await msg.reply_text(head + "\n" + "\n".join(lines) + tail)
+    if ready:
+        head = "🧠 اللي بيرد دلوقتي: %s" % ready[0]
+        if len(ready) > 1:
+            head += "\nوبعده لو خلص: " + "، ".join(ready[1:])
+    else:
+        head = "🧠 مفيش مفتاح لسه — برد بالموديل المجاني القديم"
+    tail = ("\n\nعايز ردود أذكى؟ اعمل مفتاح مجاني من aistudio.google.com "
+            "(من غير فيزا) وابعته لي في رسالة لوحده كده:\n"
+            "/brain AIza...\nوهمسح رسالتك على طول.")
+    await msg.reply_text(head + "\n\n" + "\n".join(lines) + tail)
 
 
 async def cmd_segspeed(update, ctx):

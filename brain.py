@@ -17,22 +17,35 @@ log = logging.getLogger("bot")
 
 # Order matters: the first one with a key answers, the next one covers its quota.
 PROVIDERS = (
-    {"name": "groq", "kind": "openai",
-     "url": "https://api.groq.com/openai/v1/chat/completions",
-     "env": "GROQ_API_KEY", "model": "openai/gpt-oss-120b",
-     "note": "مجاني، 30 طلب في الدقيقة و1000 في اليوم"},
+    # Gemini is first because his Google account already exists and needs no card:
+    # Flash-Lite is the model with room in the free tier (reported 15 requests a
+    # minute and 500 a day, against 5 a minute and 20 a day on plain Flash).
     {"name": "gemini", "kind": "gemini",
      "url": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-     "env": "GEMINI_API_KEY", "model": "gemini-3.5-flash-lite",
-     "note": "مجاني، 15 طلب في الدقيقة و500 في اليوم"},
+     "env": "GEMINI_API_KEY", "model_env": "GEMINI_MODEL",
+     "model": "gemini-3.5-flash-lite",
+     "note": "\u0645\u062c\u0627\u0646\u064a\u060c 15 \u0637\u0644\u0628 \u0641\u064a "
+             "\u0627\u0644\u062f\u0642\u064a\u0642\u0629 \u0648 500 \u0641\u064a "
+             "\u0627\u0644\u064a\u0648\u0645"},
+    {"name": "groq", "kind": "openai",
+     "url": "https://api.groq.com/openai/v1/chat/completions",
+     "env": "GROQ_API_KEY", "model_env": "GROQ_MODEL", "model": "openai/gpt-oss-120b",
+     "note": "\u0645\u062c\u0627\u0646\u064a\u060c 30 \u0637\u0644\u0628 \u0641\u064a "
+             "\u0627\u0644\u062f\u0642\u064a\u0642\u0629 \u0648 1000 \u0641\u064a "
+             "\u0627\u0644\u064a\u0648\u0645"},
     {"name": "openrouter", "kind": "openai",
      "url": "https://openrouter.ai/api/v1/chat/completions",
-     "env": "OPENROUTER_API_KEY", "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
-     "note": "مجاني، 20 طلب في الدقيقة و50 في اليوم"},
+     "env": "OPENROUTER_API_KEY", "model_env": "OPENROUTER_MODEL",
+     "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+     "note": "\u0645\u062c\u0627\u0646\u064a\u060c 20 \u0637\u0644\u0628 \u0641\u064a "
+             "\u0627\u0644\u062f\u0642\u064a\u0642\u0629 \u0648 50 \u0641\u064a "
+             "\u0627\u0644\u064a\u0648\u0645"},
     {"name": "pollinations", "kind": "openai",
      "url": "https://text.pollinations.ai/openai",
-     "env": "", "model": "openai",
-     "note": "من غير مفتاح، طلب واحد كل 45 ثانية"},
+     "env": "", "model_env": "", "model": "openai",
+     "note": "\u0645\u0646 \u063a\u064a\u0631 \u0645\u0641\u062a\u0627\u062d\u060c "
+             "\u0637\u0644\u0628 \u0648\u0627\u062d\u062f \u0643\u0644 45 "
+             "\u062b\u0627\u0646\u064a\u0629"},
 )
 
 MAX_TOKENS = 2000
@@ -93,6 +106,16 @@ def save_key(name, value):
     return bool(value)
 
 
+def model_of(provider):
+    """The model id to ask for: the environment can override the built-in default."""
+    env = provider.get("model_env") or ""
+    if env:
+        chosen = (os.environ.get(env) or "").strip()
+        if chosen:
+            return chosen
+    return provider["model"]
+
+
 def _key(provider):
     env = provider.get("env") or ""
     if not env:
@@ -107,7 +130,7 @@ def status():
     """What the /brain screen shows: every provider, and whether it can answer."""
     out = []
     for p in PROVIDERS:
-        out.append({"name": p["name"], "model": p["model"],
+        out.append({"name": p["name"], "model": model_of(p),
                     "ready": bool(_key(p)) or not p.get("env"),
                     "note": p["note"]})
     return out
@@ -129,7 +152,7 @@ def _body(p, key, system, user):
             "generationConfig": {"maxOutputTokens": MAX_TOKENS, "temperature": 0.2},
         }).encode()
     return json.dumps({
-        "model": p["model"], "temperature": 0.2, "max_tokens": MAX_TOKENS,
+        "model": model_of(p), "temperature": 0.2, "max_tokens": MAX_TOKENS,
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
     }).encode()
@@ -161,7 +184,7 @@ def _call(p, key, system, user, timeout):
     import urllib.error
     import urllib.request
 
-    url = p["url"].format(model=p["model"])
+    url = p["url"].format(model=model_of(p))
     req = urllib.request.Request(url, data=_body(p, key, system, user),
                                  headers=_headers(p, key))
     try:

@@ -7082,6 +7082,141 @@ def t_sheet_dump_reads_the_sheet_he_names():
     return "named sheet in full, others bounded"
 
 
+class _FakeMsg:
+    """The two things cmd_brain touches: reply_text and delete."""
+
+    def __init__(self):
+        self.texts = []
+        self.deleted = False
+
+    async def reply_text(self, text, **kw):
+        self.texts.append(text)
+        return self
+
+    async def delete(self):
+        self.deleted = True
+
+
+class _FakeCtx:
+    def __init__(self, args):
+        self.args = args
+
+
+def _run_brain(args):
+    m = _FakeMsg()
+    upd = type("U", (), {"effective_message": m})()
+    asyncio.run(B.cmd_brain(upd, _FakeCtx(args)))
+    return m
+
+
+def _brain_sandbox():
+    import brain as BR
+
+    saved = (BR._FETCH, BR.PROVIDERS, BR._KEYS_FILE)
+    BR.configure(TMP, None)
+    return saved
+
+
+def _brain_restore(saved):
+    import brain as BR
+
+    BR.configure(B.WORK, saved[0])
+    BR.PROVIDERS = saved[1]
+    BR._KEYS_FILE = saved[2]
+    for f in (os.path.join(TMP, "brain_keys.json"), os.path.join(TMP, "brain_keys.json.tmp")):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def t_brain_key_paste_detects_the_provider():
+    """One pasted key, whichever it is: the shape picks the provider and the message goes."""
+    import brain as BR
+
+    saved = _brain_sandbox()
+    try:
+        for arg, want in (("AIzaTESTKEY", "gemini"), ("gsk_TESTKEY", "groq"),
+                          ("sk-or-v1-TEST", "openrouter")):
+            m = _run_brain([arg])
+            assert BR.saved_keys().get(want) == arg, (want, BR.saved_keys())
+            assert m.deleted, "the message carrying the key must be deleted"
+            assert want in m.texts[0], m.texts[0]
+        m = _run_brain(["nonsense-key"])
+        assert not m.deleted, "an unknown key must not be stored"
+        assert "AIza" in m.texts[0] and "gsk_" in m.texts[0], m.texts[0]
+    finally:
+        _brain_restore(saved)
+    return "AIza/gsk_/sk-or- each land on their own provider"
+
+
+def t_gemini_is_tier_one_and_answers_the_bot():
+    """A pasted Gemini key answers ai_ask end to end, through the flash-lite url."""
+    import brain as BR
+
+    srv, seen = _fake_brain_server([_gem_reply("\u0645\u0646 \u062c\u064a\u0645\u064a\u0646\u0627\u064a")])
+    saved = _brain_sandbox()
+    try:
+        BR.save_key("gemini", "AIzaLOCAL")
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = [dict(p) for p in BR.PROVIDERS]
+        assert provs[0]["name"] == "gemini", provs[0]["name"]
+        provs[0]["url"] = base + "/{model}:generateContent"
+        BR.PROVIDERS = tuple(provs)
+        out = B.ai_ask("sys", "user")
+        assert out == "\u0645\u0646 \u062c\u064a\u0645\u064a\u0646\u0627\u064a", out
+        assert "flash-lite" in seen[0]["path"], seen[0]["path"]
+        assert seen[0]["auth"] == "AIzaLOCAL", seen[0]["auth"]
+    finally:
+        srv.shutdown()
+        _brain_restore(saved)
+    return "gemini flash-lite answers the bot"
+
+
+def t_the_chain_starts_at_gemini_and_always_ends_somewhere():
+    """Tier one is Gemini flash-lite; the last tier needs no key, so the chain can always answer."""
+    import brain as BR
+
+    assert BR.PROVIDERS[0]["name"] == "gemini"
+    assert "flash-lite" in BR.model_of(BR.PROVIDERS[0])
+    last = BR.PROVIDERS[-1]
+    assert not last.get("env"), "the last tier must need no key"
+    saved = os.environ.get("GEMINI_MODEL")
+    try:
+        os.environ["GEMINI_MODEL"] = "gemini-test-model"
+        assert BR.model_of(BR.PROVIDERS[0]) == "gemini-test-model"
+    finally:
+        if saved is None:
+            os.environ.pop("GEMINI_MODEL", None)
+        else:
+            os.environ["GEMINI_MODEL"] = saved
+    return "gemini flash-lite first, keyless last, model overridable"
+
+
+def t_gemini_spent_falls_to_the_next_tier():
+    """A 429 from Gemini is answered by the next tier that has a key, not by an error."""
+    import brain as BR
+
+    srv, seen = _fake_brain_server([(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}),
+                                   _oa_reply("\u0645\u0646 \u0627\u0644\u062a\u0627\u0646\u064a")])
+    saved = _brain_sandbox()
+    try:
+        BR.save_key("gemini", "AIzaLOCAL")
+        BR.save_key("groq", "gsk_LOCAL")
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = [dict(p) for p in BR.PROVIDERS]
+        provs[0]["url"] = base + "/{model}:generateContent"
+        provs[1]["url"] = base + "/chat/completions"
+        BR.PROVIDERS = tuple(provs)
+        out = B.ai_ask("sys", "user")
+        assert out == "\u0645\u0646 \u0627\u0644\u062a\u0627\u0646\u064a", out
+        assert len(seen) == 2, seen
+    finally:
+        srv.shutdown()
+        _brain_restore(saved)
+    return "gemini 429 -> groq answers"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -7179,6 +7314,10 @@ def main():
     check("brain: key stored 0600 and used", t_brain_key_is_stored_privately_and_used)
     check("brain: ai_ask asks the chain", t_ai_ask_goes_through_the_chain)
     check("brain: sheet ops come from the chain", t_xl_ops_come_from_the_chain_as_cell_edits)
+    check("brain: key paste detects the provider", t_brain_key_paste_detects_the_provider)
+    check("brain: gemini answers the bot", t_gemini_is_tier_one_and_answers_the_bot)
+    check("brain: gemini first, keyless last", t_the_chain_starts_at_gemini_and_always_ends_somewhere)
+    check("brain: gemini spent -> next tier", t_gemini_spent_falls_to_the_next_tier)
     check("sheets: sort keeps each row's format", t_xl_sort_keeps_each_rows_own_formatting)
     check("sheets: filter keeps formulas + format", t_xl_filter_keeps_formulas_and_format)
     check("sheets: cell edit keeps the style", t_xl_set_cell_keeps_the_cell_style)
