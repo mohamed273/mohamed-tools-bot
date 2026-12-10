@@ -7136,15 +7136,18 @@ def t_brain_key_paste_detects_the_provider():
 
     saved = _brain_sandbox()
     try:
-        for arg, want in (("AIzaTESTKEY", "gemini"), ("gsk_TESTKEY", "groq"),
-                          ("sk-or-v1-TEST", "openrouter")):
+        for arg, want in (("AIzaTESTKEY0123456789", "gemini"),
+                          ("gsk_TESTKEY0123456789", "groq"),
+                          ("sk-or-v1-TESTKEY0123456789", "openrouter"),
+                          ("AQ.Ab8RN6TESTKEY0123456789abcdefghijklmnop", "gemini")):
             m = _run_brain([arg])
             assert BR.saved_keys().get(want) == arg, (want, BR.saved_keys())
             assert m.deleted, "the message carrying the key must be deleted"
             assert want in m.texts[0], m.texts[0]
         m = _run_brain(["nonsense-key"])
         assert not m.deleted, "an unknown key must not be stored"
-        assert "AIza" in m.texts[0] and "gsk_" in m.texts[0], m.texts[0]
+        assert "\u0645\u0641\u062a\u0627\u062d" in m.texts[0], m.texts[0]
+        assert BR.saved_keys() == {} or "nonsense-key" not in str(BR.saved_keys())
     finally:
         _brain_restore(saved)
     return "AIza/gsk_/sk-or- each land on their own provider"
@@ -7215,6 +7218,74 @@ def t_gemini_spent_falls_to_the_next_tier():
         srv.shutdown()
         _brain_restore(saved)
     return "gemini 429 -> groq answers"
+
+
+AQ_KEY = "AQ.Ab8RN6LioTESTkey0123456789abcdefghijklmnopqrs"
+
+
+def t_aq_key_shape_is_a_gemini_key():
+    """Every AI Studio key shape lands on Gemini; junk is still refused."""
+    import brain as BR
+
+    assert len(AQ_KEY) >= 45
+    assert BR.provider_for_key(AQ_KEY) == "gemini", BR.provider_for_key(AQ_KEY)
+    assert BR.provider_for_key("AIzaSyTESTKEY0123456789") == "gemini"
+    assert BR.provider_for_key("gsk_TESTKEY0123456789") == "groq"
+    assert BR.provider_for_key("sk-or-v1-TESTKEY0123456789") == "openrouter"
+    assert BR.provider_for_key("hello there") == "", "prose is not a key"
+    assert BR.provider_for_key("short") == ""
+    return "AQ./AIza -> gemini, gsk_/sk-or- named, junk refused"
+
+
+def t_aq_key_pasted_answers_the_bot_end_to_end():
+    """A 54 character AQ. key pasted through /brain answers ai_ask on the native route."""
+    import brain as BR
+
+    srv, seen = _fake_brain_server([_gem_reply("\u0645\u0646 \u062c\u064a\u0645\u064a\u0646\u0627\u064a")])
+    saved = _brain_sandbox()
+    try:
+        m = _run_brain([AQ_KEY])
+        assert BR.saved_keys().get("gemini") == AQ_KEY, BR.saved_keys()
+        assert m.deleted and "gemini" in m.texts[0], m.texts
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = [dict(p) for p in BR.PROVIDERS]
+        provs[0]["url"] = base + "/{model}:generateContent"
+        BR.PROVIDERS = tuple(provs)
+        out = B.ai_ask("sys", "user")
+        assert out == "\u0645\u0646 \u062c\u064a\u0645\u064a\u0646\u0627\u064a", out
+        assert len(seen) == 1, "one request, no second auth attempt: %d" % len(seen)
+        assert seen[0]["path"].endswith(":generateContent"), seen[0]["path"]
+        assert seen[0]["auth"] == AQ_KEY, seen[0]["auth"]
+        assert "openai" not in seen[0]["path"], "the OpenAI-compatible route refuses AQ. keys"
+    finally:
+        srv.shutdown()
+        _brain_restore(saved)
+    return "AQ. key pasted, native route, one request"
+
+
+def t_a_refused_key_reports_its_status():
+    """An AQ. key that Google refuses comes back as 401 in the error, not as a guess."""
+    import brain as BR
+
+    srv, seen = _fake_brain_server([(401, {"error": {"code": 401, "status": "UNAUTHENTICATED"}})])
+    saved = _brain_sandbox()
+    try:
+        BR.save_key("gemini", AQ_KEY)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        provs = [dict(BR.PROVIDERS[0])]
+        provs[0]["url"] = base + "/{model}:generateContent"
+        BR.PROVIDERS = tuple(provs)
+        try:
+            B.ai_ask("sys", "user")
+        except RuntimeError as e:
+            assert "401" in str(e), e
+        else:
+            raise AssertionError("a refused key answered anyway")
+        assert len(seen) == 1, "a refused key must not be retried on another auth shape"
+    finally:
+        srv.shutdown()
+        _brain_restore(saved)
+    return "refused key reports 401, single attempt"
 
 
 def main():
@@ -7318,6 +7389,9 @@ def main():
     check("brain: gemini answers the bot", t_gemini_is_tier_one_and_answers_the_bot)
     check("brain: gemini first, keyless last", t_the_chain_starts_at_gemini_and_always_ends_somewhere)
     check("brain: gemini spent -> next tier", t_gemini_spent_falls_to_the_next_tier)
+    check("brain: AQ. key shape is gemini", t_aq_key_shape_is_a_gemini_key)
+    check("brain: AQ. key answers end to end", t_aq_key_pasted_answers_the_bot_end_to_end)
+    check("brain: refused key reports its status", t_a_refused_key_reports_its_status)
     check("sheets: sort keeps each row's format", t_xl_sort_keeps_each_rows_own_formatting)
     check("sheets: filter keeps formulas + format", t_xl_filter_keeps_formulas_and_format)
     check("sheets: cell edit keeps the style", t_xl_set_cell_keeps_the_cell_style)

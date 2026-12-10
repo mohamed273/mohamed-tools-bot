@@ -1863,23 +1863,16 @@ def _seg_measure(url, conns, work):
     return spent, target.size
 
 
-BRAIN_PREFIX = (("gsk_", "groq"), ("AIza", "gemini"), ("sk-or-", "openrouter"))
-
-
 async def cmd_brain(update, ctx):
     """Which model answers now, or store the key he pastes: /brain gsk_..."""
     msg = update.effective_message
     arg = "".join(getattr(ctx, "args", None) or []).strip().strip("«»\"'")
     if arg:
-        name = ""
-        for prefix, prov in BRAIN_PREFIX:
-            if arg.startswith(prefix):
-                name = prov
-                break
+        name = brain.provider_for_key(arg)
         if not name:
             await msg.reply_text(
-                "المفتاح ده مش معروف. مفاتيح جوجل بتبدأ بـ AIza، وجروق بـ gsk_، "
-                "وOpenRouter بـ sk-or-. ابعت المفتاح زي ما هو من غير أي كلام معاه.")
+                "اللي وصلني مش شكله مفتاح. ابعت المفتاح لوحده في رسالة، من غير أي "
+                "كلام معاه، ويكون كامل من غير مسافات.")
             return
         try:
             brain.save_key(name, arg)

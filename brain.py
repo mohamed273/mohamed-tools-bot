@@ -106,6 +106,25 @@ def save_key(name, value):
     return bool(value)
 
 
+# A key's shape names its provider. Every key AI Studio has issued since 28 May
+# 2026 is an auth key shaped AQ.Ab8RN..., older ones start AIza, so both are
+# Gemini, and anything that is not recognisably Groq or OpenRouter is taken as a
+# Google key rather than refused.
+KEY_PREFIXES = (("gsk_", "groq"), ("sk-or-", "openrouter"), ("AIza", "gemini"),
+                ("AQ.", "gemini"))
+
+
+def provider_for_key(key):
+    """The provider a pasted key belongs to, or "" when it cannot be a key at all."""
+    k = (key or "").strip()
+    if not k or len(k) < 20 or any(c.isspace() for c in k):
+        return ""
+    for prefix, name in KEY_PREFIXES:
+        if k.startswith(prefix):
+            return name
+    return "gemini"  # a Google AI Studio key in a shape I have not seen yet
+
+
 def model_of(provider):
     """The model id to ask for: the environment can override the built-in default."""
     env = provider.get("model_env") or ""
@@ -159,6 +178,11 @@ def _body(p, key, system, user):
 
 
 def _headers(p, key):
+    """Gemini takes its key in x-goog-api-key on the native endpoint, the rest as a bearer.
+
+    The native route is the only one that accepts an AQ. key: Google's
+    OpenAI-compatible /v1beta/openai route refuses it.
+    """
     h = {"Content-Type": "application/json", "User-Agent": "NagyTools/1.0"}
     if not p.get("env"):
         return h
@@ -191,12 +215,14 @@ def _call(p, key, system, user, timeout):
         with _open(req, timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")[:400]
-        log.warning("brain %s http %s :: %s", p["name"], e.code, body)
-        if _is_quota(e.code, body):
+        txt = e.read().decode("utf-8", "replace")[:400]
+        # an invalid AQ. key comes back 401 UNAUTHENTICATED, not 400: the status
+        # and the body both go to the log so a bad key is never a guess.
+        log.warning("brain %s http %s :: %s", p["name"], e.code, txt)
+        if _is_quota(e.code, txt):
             raise RuntimeError("limit")
         if e.code in (401, 403):
-            raise RuntimeError("auth")
+            raise RuntimeError("auth %s" % e.code)
         raise RuntimeError("http %s" % e.code)
     except Exception as e:  # noqa: BLE001
         raise RuntimeError("net %s" % e)
