@@ -7288,6 +7288,107 @@ def t_a_refused_key_reports_its_status():
     return "refused key reports 401, single attempt"
 
 
+def t_one_sentence_carries_several_ops():
+    """One Arabic sentence becomes format + dashboard + chart, in the order he said them."""
+    ops = SC.xl_parse_ar("نسّق الشيت واعمل داشبورد ورسم بياني للأعمدة",
+                         ["الصنف", "الكمية", "السعر"])
+    kinds = [o["op"] for o in ops]
+    assert kinds == ["format", "dashboard", "chart"], kinds
+    ops2 = SC.xl_parse_ar("ضيف عمود الإجمالي = الكمية * السعر ثم رتب حسب الإجمالي تنازلي",
+                          ["الصنف", "الكمية", "السعر"])
+    assert [o["op"] for o in ops2] == ["add_column", "sort"], ops2
+    assert "الوقود" in SC.split_instruction("امسح عمود الوقود")[0]
+    return "one sentence -> %d ops, order kept" % len(kinds)
+
+
+def _pick_book(name="pick.xlsx"):
+    import openpyxl
+
+    path = os.path.join(TMP, name)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "البيانات"
+    ws.append(["الصنف", "الكمية", "السعر"])
+    for i in range(1, 7):
+        ws.append(["صنف %d" % i, i, i * 10])
+    wb.save(path)
+    return path
+
+
+def t_apply_reports_each_op_and_keeps_the_rest():
+    """A bad op is marked failed and named; the ops after it still run."""
+    src = _pick_book("report.xlsx")
+    out = os.path.join(TMP, "report_out.xlsx")
+    results = []
+    path, notes = B.xl_apply(src, [{"op": "delete_column", "column": "مش موجود"},
+                                   {"op": "format"},
+                                   {"op": "set_cell", "cell": "B2", "value": 99}], out,
+                             results=results)
+    assert [r["ok"] for r in results] == [False, True, True], results
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    assert wb["البيانات"]["B2"].value == 99
+    assert wb["البيانات"]["A1"].font.bold, "format did not run after the failed op"
+    assert "مش لاقي" in results[0]["note"], results[0]
+    return "failed op named, the other two ran"
+
+
+def t_picker_runs_every_ticked_op_in_one_pass():
+    """Tick format + chart + dashboard, one pass, one file, one summary naming all three."""
+    src = _pick_book("multi.xlsx")
+    out = os.path.join(TMP, "multi_out.xlsx")
+    ops = [{"op": "format"}, {"op": "chart", "type": "bar"}, {"op": "dashboard"}]
+    path, results = B.xl_run_ops(src, ops, out)
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    assert all(r["ok"] for r in results), results
+    assert len(wb["البيانات"]._charts) == 1, "no chart on the data sheet"
+    assert any(n.startswith("لوحة") for n in wb.sheetnames), wb.sheetnames
+    assert wb["البيانات"]["A1"].font.bold
+    summary = B.xl_summary(results)
+    assert "3 من 3" in summary and summary.count("✓") == 3, summary
+    return "three ops in one pass, one file, one summary"
+
+
+def t_picker_keeps_a_live_set():
+    """Ticking adds, ticking again removes, and the screen shows what is chosen."""
+    class Ctx:
+        user_data = {}
+
+    ctx = Ctx()
+
+    class Q:
+        message = None
+
+        async def edit_message_text(self, text, **kw):
+            self.text = text
+            self.kb = kw.get("reply_markup")
+
+    class Upd:
+        callback_query = None
+
+    class Msg:
+        async def reply_text(self, text, **kw):
+            self.text = text
+            self.kb = kw.get("reply_markup")
+            return self
+
+    m = Msg()
+    upd = Upd()
+    upd.effective_message = m
+    asyncio.run(B.do_xl_pick(upd, ctx, "format"))
+    asyncio.run(B.do_xl_pick(upd, ctx, "chart"))
+    assert B._xl_picks(ctx) == ["format", "chart"], B._xl_picks(ctx)
+    asyncio.run(B.do_xl_pick(upd, ctx, "format"))
+    assert B._xl_picks(ctx) == ["chart"], B._xl_picks(ctx)
+    labels = [b.text for row in m.kb.inline_keyboard for b in row]
+    assert any(x.startswith("✅") and "رسم" in x for x in labels), labels
+    assert any(x.startswith("▫️") and "تنسيق" in x for x in labels), labels
+    return "live set: tick, tick, untick"
+
+
 def main():
     global TMP, FIX
     ap = argparse.ArgumentParser()
@@ -7400,6 +7501,10 @@ def main():
     check("sheets: edit only the named sheet", t_xl_edit_only_the_named_sheet)
     check("sheets: stats cover every sheet and row", t_sheet_stats_cover_every_sheet_and_every_row)
     check("sheets: dump reads the named sheet", t_sheet_dump_reads_the_sheet_he_names)
+    check("sheets: one sentence -> several ops", t_one_sentence_carries_several_ops)
+    check("sheets: each op reports, the rest run", t_apply_reports_each_op_and_keeps_the_rest)
+    check("sheets: ticked ops run in one pass", t_picker_runs_every_ticked_op_in_one_pass)
+    check("sheets: picker keeps a live set", t_picker_keeps_a_live_set)
     check("links: json-ld stream found", t_jsonld_route)
     check("ocr: arabic + english", t_ocr)
     check("pdf: build + merge", t_pdf_roundtrip)

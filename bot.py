@@ -56,7 +56,7 @@ from sheets_calc import (_col_letter, xl_apply, XL_NUM_FMT,  # noqa: E402
                          _format_sheet, _formula_for, _set, _shift_formula,
                          _summary_block, _text_cols)
 from sheets_calc import (xl_preview, xl_sheets, xl_to_csv, xl_parse_ar,  # noqa: E402
-                         sheet_stats, norm_ar)
+                         sheet_stats, norm_ar, split_instruction, skipped_ops, OP_AR)
 from sheets_calc import (_REF_RE, _cell_num, _find_col, _numeric_cols,  # noqa: E402
                           _normalize_ops)
 from keyboards import (  # noqa: E402
@@ -67,7 +67,8 @@ from keyboards import (  # noqa: E402
     kb_menu_docs, kb_menu_tools, kb_menu_help, kb_formats_video, kb_formats_audio,
     kb_tts_rates, kb_photo, kb_pdf, kb_gen, kb_frames, kb_slide, kb_archive, kb_xlsx,
     kb_rev, kb_vid, kb_ai_menu, kb_ai_again, kb_sheets, kb_wb_del, kb_fm_search,
-    kb_fm_item, kb_set_data, kb_set_ask, kb_ck, kb_mz, kb_digest, kb_prices)
+    kb_fm_item, kb_set_data, kb_set_ask, kb_ck, kb_mz, kb_digest, kb_prices,
+    kb_xl_pick, XL_PICKS)
 from net import (UA, URL_MAX_BYTES, URL_MAX_REDIRECTS, DL_MAX_BYTES, PRIVATE_NETS,
                 BAD_HOSTS, BLOCK_MSG, url_problem, open_url, HttpResponse, http_fetch,
                 http_json as _http_json)
@@ -4424,6 +4425,9 @@ XL_SYSTEM = (
     "Any op may also carry \"sheet\": the worksheet name, when the instruction names one. "
     "Prefer set_cell when the instruction names specific cells; keep the edit small and "
     "exact rather than rebuilding the table. "
+    "Include only the operations the instruction asks for or clearly implies: do not add "
+    "formatting, a chart, a dashboard or a summary that nobody asked for. "
+    "When the instruction asks for several things, return them all in one list, in order. "
     "Every op is a flat object with an \"op\" key, like "
     "{\"ops\":[{\"op\":\"delete_column\",\"column\":\"المدينة\"},{\"op\":\"sort\",\"by\":\"السعر\",\"desc\":true}]}."
 )
@@ -4526,23 +4530,19 @@ async def do_xl_edit(update, ctx, text):
         headers, sample = await asyncio.to_thread(_xl_headers_sample, path)
     except Exception:  # noqa: BLE001
         headers, sample = [], []
-    ops = []
     try:
-        ops = xl_parse_ar(text, headers, await asyncio.to_thread(sheet_names, path))
+        ops = await asyncio.to_thread(
+            _xl_ops_for, text, headers, await asyncio.to_thread(sheet_names, path), sample)
     except Exception as e:  # noqa: BLE001
-        log.warning("xl parse failed: %s", e)
+        log.warning("xl ops failed: %s", e)
+        ops = []
     if not ops:
-        try:
-            ops = await asyncio.to_thread(xl_model_ops, text, headers, sample)
-            await edit_status(status, "فهمت المطلوب من الكلام، بطبق... 📊")
-        except Exception as e:  # noqa: BLE001
-            if "limit" in str(e):
-                await edit_status(status, "الخدمة المجانية بتسمح بطلب واحد كل ٤٥ ثانية. استنى شوية وابعت التعديل تاني، "
-                                          "أو استخدم الأزرار الجاهزة.")
-            else:
-                await edit_status(status, "مش فاهم التعديل ده. جرب صيغة أبسط، مثال:\n"
-                                          "«ضيف عمود الإجمالي = الكمية * السعر» أو «رتب حسب الإجمالي تنازلي».")
-            return
+        await edit_status(status, "مش فاهم التعديل ده. جرب صيغة أبسط، مثال:\n"
+                                  "«نسّق الشيت واعمل داشبورد ورسم بياني» أو "
+                                  "«ضيف عمود الإجمالي = الكمية * السعر».")
+        return
+    if len(ops) > 1:
+        await edit_status(status, "فهمت %d عمليات، بطبقهم كلهم مرة واحدة... 📊" % len(ops))
     d = _xl_dir(update.effective_user.id)
     out = os.path.join(d, "edited_%d.xlsx" % int(time.time()))
     try:
@@ -4560,8 +4560,13 @@ async def do_xl_edit(update, ctx, text):
         except Exception as e:  # noqa: BLE001
             log.warning("workbook write-back failed: %s", e)
     ctx.user_data["xlsx"] = out
-    summary = "\n".join("• " + n for n in notes) or "مفيش تغيير واضح"
-    await edit_status(status, "تم ✅\n" + summary[:900])
+    lines = ["%d. %s" % (i, n) for i, n in enumerate(notes, start=1)]
+    summary = "\n".join(lines) or "مفيش تغيير واضح"
+    left = skipped_ops(ops)
+    if left:
+        summary += "\n\nسيبت من غير ما أعملها: " + "، ".join(left) + " (مطلبتهمش)"
+    head = "تم ✅ (%d عملية)\n" % len(ops) if len(ops) > 1 else "تم ✅\n"
+    await edit_status(status, head + summary[:1500])
     with open(out, "rb") as fh:
         await msg.reply_document(document=fh, filename="edited.xlsx",
                                  caption="الملف بعد التعديل. لو عايز تعديل تاني ابعته بالعربي.")
@@ -4571,6 +4576,29 @@ async def do_xl_edit(update, ctx, text):
             await msg.reply_document(
                 document=fh, filename="NagyTools.bas",
                 caption="ماكرو VBA: في إكسل اضغط Alt+F11 ثم File > Import File واختار الملف ده.")
+
+
+def _xl_ops_for(text, headers, sheets, sample):
+    """One sentence -> every op it carries. The model fills in only what the parser misses.
+
+    The Arabic parser is exact but narrow; the model is wide but can wander. So the
+    parser runs first, and the model is asked only when part of the sentence went
+    unread, and only its longer answer is taken.
+    """
+    ops = []
+    try:
+        ops = xl_parse_ar(text, headers, sheets)
+    except Exception as e:  # noqa: BLE001
+        log.warning("xl parse failed: %s", e)
+    parts = split_instruction(text)
+    if ops and len(ops) >= len(parts):
+        return ops
+    try:
+        got = xl_model_ops(text, headers, sample)
+    except Exception as e:  # noqa: BLE001
+        log.warning("xl model ops failed: %s", e)
+        return ops
+    return got if len(got or ()) > len(ops) else ops
 
 
 def _xl_headers_sample(path):
@@ -4585,6 +4613,96 @@ def _xl_headers_sample(path):
     return heads, rows
 
 
+def _xl_picks(ctx):
+    return [k for k in ctx.user_data.get("xl_pick") or ()]
+
+
+def xl_run_ops(path, ops, out_path):
+    """Run every op in one pass on one workbook, and say which ran and which did not."""
+    results = []
+    out_path, notes = xl_apply(path, ops, out_path, results=results)
+    return out_path, results
+
+
+def xl_summary(results):
+    """One block: what ran, what failed, and nothing per step."""
+    done = [r for r in results if r.get("ok")]
+    bad = [r for r in results if not r.get("ok")]
+    lines = ["%d. %s %s" % (i, "✓" if r.get("ok") else "✗", r.get("note") or r.get("op"))
+             for i, r in enumerate(results, start=1)]
+    head = "تم ✅ (%d من %d)" % (len(done), len(results)) if results else "مفيش حاجة اتعملت"
+    tail = ""
+    if bad:
+        tail = "\n\nاللي مظبطش: " + "، ".join(
+            OP_AR.get(r.get("op") or "", r.get("op") or "") for r in bad)
+    return head + "\n" + "\n".join(lines) + tail
+
+
+async def do_xl_pick(update, ctx, kind):
+    """Tick or untick one operation on the same screen; nothing runs until تم."""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    picks = _xl_picks(ctx)
+    if kind:
+        if kind in picks:
+            picks.remove(kind)
+        else:
+            picks.append(kind)
+        ctx.user_data["xl_pick"] = picks
+    chosen = "، ".join(label for k, label in XL_PICKS if k in picks) or "لسه مفيش"
+    text = ("🧰 اختار العمليات اللي عايزها، ولما تخلص دوس «تم» — كلهم هيتعملوا مرة واحدة "
+            "على نفس الملف وهيرجعلك ملف واحد.\n\nاللي مختاره: " + chosen)
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(text, reply_markup=kb_xl_pick(picks))
+            return
+        except Exception as e:  # noqa: BLE001
+            log.warning("pick screen edit failed: %s", e)
+    await msg.reply_text(text, reply_markup=kb_xl_pick(picks))
+
+
+async def do_xl_go(update, ctx):
+    """تم: run every ticked op in one pass, one file back, one summary."""
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    path = _xl_path(ctx)
+    if not path or not os.path.exists(path):
+        await msg.reply_text("ابعتلي ملف الإكسل الأول.")
+        return
+    picks = _xl_picks(ctx)
+    if not picks:
+        await msg.reply_text("اختار عملية واحدة على الأقل الأول، وبعدين دوس «تم».")
+        return
+    order = [k for k, _label in XL_PICKS if k in picks]
+    ops = [{"op": k} for k in order]
+    if "chart" in order:
+        for op in ops:
+            if op["op"] == "chart":
+                op["type"] = "bar"
+    status = await msg.reply_text("بنفّذ %d عمليات مرة واحدة... 📊" % len(ops))
+    d = _xl_dir(update.effective_user.id)
+    out = os.path.join(d, "edited_%d.xlsx" % int(time.time()))
+    try:
+        out, results = await asyncio.to_thread(xl_run_ops, path, ops, out)
+    except Exception as e:  # noqa: BLE001
+        log.exception("xl multi run failed: %s", e)
+        await edit_status(status, "حصلت مشكلة وأنا بعدّل الملف. جرّب تختار عمليات أقل.")
+        return
+    slug = ctx.user_data.get("wb")
+    if slug:
+        try:
+            kept = await asyncio.to_thread(wb_touch, update.effective_user.id, slug, out)
+            if kept:
+                out = kept
+        except Exception as e:  # noqa: BLE001
+            log.warning("workbook write-back failed: %s", e)
+    ctx.user_data["xlsx"] = out
+    ctx.user_data["xl_pick"] = []
+    await edit_status(status, xl_summary(results)[:1500])
+    with open(out, "rb") as fh:
+        await msg.reply_document(document=fh, filename="edited.xlsx",
+                                 caption="الملف بعد %d عمليات. لو عايز غيرهم دوس «اختار عمليات»."
+                                         % len(results))
+
+
 async def do_xl_tool(update, ctx, act):
     msg = update.callback_query.message if update.callback_query else update.effective_message
     path = _xl_path(ctx)
@@ -4594,6 +4712,9 @@ async def do_xl_tool(update, ctx, act):
     if act == "ask":
         ctx.user_data["await"] = "xl"
         await msg.reply_text("اكتب التعديل اللي عايزه بالعربي، وأنا أطبقه وأرجّعلك الملف.")
+        return
+    if act == "pick":
+        await do_xl_pick(update, ctx, "")
         return
     if act == "view":
         try:
@@ -8484,7 +8605,17 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("xl:"):
-        await do_xl_tool(update, ctx, data.split(":")[1])
+        parts = data.split(":")
+        if parts[1] == "pick":
+            await do_xl_pick(update, ctx, parts[2] if len(parts) > 2 else "")
+            return
+        if parts[1] == "go":
+            await do_xl_go(update, ctx)
+            return
+        if parts[1] == "menu":
+            await do_xl_tool(update, ctx, "pick")
+            return
+        await do_xl_tool(update, ctx, parts[1])
         return
 
     if data.startswith("arc:get:"):

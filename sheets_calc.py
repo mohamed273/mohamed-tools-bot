@@ -195,17 +195,13 @@ def _sheet_from(text, sheets):
     return "", text
 
 
-def xl_parse_ar(text, headers, sheets=None):
-    """Deterministic Arabic parser for the everyday edits. Returns ops or []."""
+def _parse_one(text, headers):
+    """One instruction fragment -> ops. The building block the splitter calls."""
     t = re.sub(r"\s+", " ", str(text or "").translate(_AR_DIGITS)).strip()
-    sheet, t = _sheet_from(t, sheets)
     low = t
     ops = []
 
     def done(items):
-        if sheet:
-            for it in items:
-                it.setdefault("sheet", sheet)
         return items
 
     # one cell: a cell reference, then = or the word for it, then the value
@@ -328,6 +324,95 @@ def xl_parse_ar(text, headers, sheets=None):
     return ops
 
 
+# The verbs that can start a new instruction inside one sentence. Used only to
+# decide where a "و" is a conjunction and not part of a word.
+_OP_VERBS = (
+    "نسّق", "نسق", "تنسيق", "بولد", "اعمل", "اعمللي", "ضيف", "أضف", "اضف", "زود",
+    "حط", "خلي", "غير", "غيّر", "بدل", "امسح", "احذف", "شيل", "الغي", "ألغي",
+    "رتب", "رتّب", "اعكس", "اقلب", "عكس", "فلتر", "افلتر", "فلترة", "احسب",
+    "احسبلي", "لون", "لوّن", "ظلل", "علم", "طلع", "اجمع", "اعرض", "سيب",
+    "داشبورد", "داش بورد", "لوحة", "لوحه", "رسم", "شارت", "شكل", "ملخص", "جدول",
+    "ادمج", "دمج", "جمع", "csv",
+)
+_SEP = re.compile(r"\s*(?:[\n;؛]|\s،\s|\sثم\s|\sوبعدها\s|\sوبعد\s|\sبعدها\s|"
+                  r"\sبعد\sكده\s|\sوكمان\s|\sوبرضه\s|\sوأيضا\s)\s*")
+_AND = re.compile(r"\s+و\s*(?=(?:%s))" % "|".join(re.escape(v) for v in _OP_VERBS))
+
+
+# What each op is called on screen, and the ones worth telling him were left off.
+OP_AR = {
+    "format": "\u062a\u0646\u0633\u064a\u0642 \u0627\u0644\u0634\u064a\u062a",
+    "dashboard": "\u062f\u0627\u0634\u0628\u0648\u0631\u062f",
+    "chart": "\u0631\u0633\u0645 \u0628\u064a\u0627\u0646\u064a",
+    "summary": "\u0645\u0644\u062e\u0635",
+    "sort": "\u062a\u0631\u062a\u064a\u0628",
+    "filter": "\u0641\u0644\u062a\u0631\u0629",
+    "add_column": "\u0639\u0645\u0648\u062f \u062c\u062f\u064a\u062f",
+    "delete_column": "\u062d\u0630\u0641 \u0639\u0645\u0648\u062f",
+    "rename_column": "\u062a\u063a\u064a\u064a\u0631 \u0627\u0633\u0645 \u0639\u0645\u0648\u062f",
+    "set_cell": "\u062a\u0639\u062f\u064a\u0644 \u062e\u0644\u064a\u0629",
+    "sum": "\u0645\u062c\u0645\u0648\u0639",
+    "avg": "\u0645\u062a\u0648\u0633\u0637",
+    "count": "\u0639\u062f\u062f",
+    "reverse": "\u0639\u0643\u0633 \u0627\u0644\u062a\u0631\u062a\u064a\u0628",
+    "drop_empty": "\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u0641\u0627\u0636\u064a",
+    "conditional": "\u062a\u0644\u0648\u064a\u0646 \u0634\u0631\u0637\u064a",
+    "merge_sheets": "\u062f\u0645\u062c \u0627\u0644\u0634\u064a\u062a\u0627\u062a",
+    "rename_sheet": "\u0627\u0633\u0645 \u0627\u0644\u0634\u064a\u062a",
+    "to_csv": "\u062a\u0635\u062f\u064a\u0631 CSV",
+    "macro": "\u0645\u0627\u0643\u0631\u0648",
+}
+# Only the ones a person would notice missing, so the line stays readable.
+OP_BIG = ("format", "dashboard", "chart", "summary", "sort", "filter",
+          "add_column", "delete_column", "conditional")
+
+
+def skipped_ops(ops):
+    """The operations this instruction did not ask for, named so the skip is visible."""
+    used = {str(o.get("op") or "").lower() for o in ops or () if isinstance(o, dict)}
+    return [OP_AR[k] for k in OP_BIG if k not in used]
+
+
+def split_instruction(text):
+    """«نسّق الشيت واعمل داش بورد ورسم بياني» -> three instructions, in order.
+
+    A "و" only splits when a known verb follows it, so words that merely contain
+    one (الوقود، وزن) are never cut in half.
+    """
+    out = []
+    for chunk in _SEP.split(str(text or "")):
+        chunk = (chunk or "").strip()
+        if not chunk:
+            continue
+        for piece in _AND.split(chunk):
+            piece = (piece or "").strip(" .،")
+            if piece:
+                out.append(piece)
+    return out or [str(text or "").strip()]
+
+
+def xl_parse_ar(text, headers, sheets=None):
+    """One Arabic sentence -> every op it carries, in the order he said them."""
+    t = re.sub(r"\s+", " ", str(text or "").translate(_AR_DIGITS)).strip()
+    sheet, t = _sheet_from(t, sheets)
+    ops = []
+    for part in split_instruction(t):
+        try:
+            got = _parse_one(part, headers)
+        except Exception as e:  # noqa: BLE001
+            log.warning("op fragment skipped (%s): %s", part[:40], e)
+            continue
+        for op in got or ():
+            if op not in ops:
+                ops.append(op)
+    if not ops:
+        ops = _parse_one(t, headers) or []
+    if sheet:
+        for op in ops:
+            op.setdefault("sheet", sheet)
+    return ops
+
+
 def sheet_stats(path, max_cols=30, sheet=None, budget=7000):
     """The numbers, over every row of every sheet: the model must not do arithmetic.
 
@@ -412,262 +497,282 @@ def _col_letter(i):
     return get_column_letter(i)
 
 
-def xl_apply(path, ops, out_path):
+def _apply_one(wb, op, notes):
+    """Apply one op to the workbook in memory. Notes say what happened, in Arabic."""
+    kind = str(op.get("op") or "").lower()
+    ws = _default_sheet(wb)
+    if op.get("sheet") and op["sheet"] in wb.sheetnames:
+        ws = wb[op["sheet"]]
+
+    if kind in ("add_column", "add_col", "calc"):
+        name = str(op.get("name") or op.get("column") or "عمود جديد").strip()
+        col = ws.max_column + 1
+        ws.cell(row=1, column=col, value=name)
+        expr = op.get("formula") or op.get("expr") or ""
+        fixed = op.get("value")
+        for r in range(2, ws.max_row + 1):
+            if all(ws.cell(row=r, column=c2).value in (None, "")
+                   for c2 in range(1, col)):
+                continue
+            if expr:
+                ws.cell(row=r, column=col, value=_formula_for(ws, expr, r))
+            elif fixed is not None:
+                ws.cell(row=r, column=col, value=fixed)
+        notes.append("ضفت عمود «%s» في %s" % (name, ws.title))
+
+    elif kind in ("rename_column", "rename_col"):
+        old = op.get("old") or op.get("from")
+        new = str(op.get("new") or op.get("to") or "").strip()
+        c = _find_col(ws, str(old or ""))
+        if not c or not new:
+            notes.append("مش لاقي العمود «%s»" % old)
+            return False
+        ws.cell(row=1, column=c, value=new)
+        notes.append("غيّرت اسم «%s» لـ «%s»" % (old, new))
+
+    elif kind in ("delete_column", "delete_col", "drop_col"):
+        c = _find_col(ws, str(op.get("column") or op.get("name") or ""))
+        if not c:
+            notes.append("مش لاقي العمود اللي عايز تمسحه")
+            return False
+        ws.delete_cols(c)
+        notes.append("مسحت العمود «%s»" % (op.get("column") or op.get("name")))
+
+    elif kind == "sort":
+        c = _find_col(ws, str(op.get("by") or op.get("column") or ""))
+        if not c:
+            notes.append("مش لاقي عمود الترتيب")
+            return False
+        desc = bool(op.get("desc"))
+        ncols = ws.max_column
+        filled, blanks = [], []
+        for r in range(2, ws.max_row + 1):
+            payload = _row_payload(ws, r, ncols)
+            num = _cell_num(ws, r, c)
+            item = (r, payload, num)
+            if num is None and payload[0][c - 1] in (None, ""):
+                blanks.append(item)
+            else:
+                filled.append(item)
+
+        def sort_key(item):
+            num = item[2]
+            if num is not None:
+                return (0, 0, num, "")
+            return (1, 0, 0.0, norm_ar(item[1][0][c - 1] or ""))
+
+        filled.sort(key=sort_key, reverse=desc)
+        moved = _reorder(ws, [(r, p) for r, p, _n in filled + blanks], 2)
+        if moved < 0:
+            notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، مرتبتهاش عشان ماخربهاش")
+            return False
+        notes.append("رتبت حسب «%s» (%s)" % (op.get("by") or op.get("column"),
+                                             "تنازلي" if desc else "تصاعدي"))
+
+    elif kind in ("filter", "filter_rows"):
+        c = _find_col(ws, str(op.get("column") or ""))
+        if not c:
+            notes.append("مش لاقي عمود الفلترة")
+            return False
+        want = op.get("eq", op.get("value"))
+        contains = op.get("contains")
+        gt, lt = op.get("gt"), op.get("lt")
+        ncols = ws.max_column
+        keep, dropped = [], 0
+        for r in range(2, ws.max_row + 1):
+            cell = ws.cell(row=r, column=c).value
+            ok = True
+            if contains is not None:
+                ok = norm_ar(contains) in norm_ar(cell)
+            elif gt is not None or lt is not None:
+                num = num_ar(cell)
+                ok = num is not None
+                if ok and gt is not None:
+                    ok = num > num_ar(gt)
+                if ok and lt is not None:
+                    ok = num < num_ar(lt)
+            elif want is not None:
+                ok = norm_ar(cell) == norm_ar(want)
+            if op.get("invert"):
+                ok = not ok
+            if ok:
+                keep.append((r, _row_payload(ws, r, ncols)))
+            else:
+                dropped += 1
+        old_max = ws.max_row
+        if _reorder(ws, keep, 2) < 0:
+            notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، فلترتهوش عشان ماخربهاش")
+            return False
+        if old_max > 1 + len(keep):
+            ws.delete_rows(2 + len(keep), old_max - 1 - len(keep))
+        notes.append("فلترت «%s» — سبت %d صف وشلت %d" % (op.get("column"), len(keep), dropped))
+
+    elif kind in ("sum", "avg", "count", "aggregate"):
+        c = _find_col(ws, str(op.get("column") or ""))
+        if not c:
+            notes.append("مش لاقي العمود اللي أحسبه")
+            return False
+        func = str(op.get("func") or kind).lower()
+        vals = [_cell_num(ws, r, c) for r in range(2, ws.max_row + 1)]
+        vals = [v for v in vals if v is not None]
+        total = sum(vals) if func in ("sum", "total") else (sum(vals) / len(vals) if vals and func == "avg" else len(vals))
+        r = ws.max_row + 2
+        label = {"sum": "المجموع", "total": "المجموع", "avg": "المتوسط", "count": "العدد"}.get(func, func)
+        ws.cell(row=r, column=max(1, c - 1), value="%s %s" % (label, op.get("column")))
+        ws.cell(row=r, column=c, value=round(total, 4) if isinstance(total, float) else total)
+        notes.append("%s «%s» = %s" % (label, op.get("column"), round(total, 2) if isinstance(total, float) else total))
+
+    elif kind in ("reverse", "reverse_rows"):
+        ncols = ws.max_column
+        body = [(r, _row_payload(ws, r, ncols)) for r in range(2, ws.max_row + 1)]
+        body.reverse()
+        if _reorder(ws, body, 2) < 0:
+            notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، عكستهوش عشان ماخربهاش")
+            return False
+        notes.append("عكست ترتيب الصفوف")
+
+    elif kind in ("drop_empty", "clean"):
+        removed = 0
+        for r in range(ws.max_row, 1, -1):
+            empty = True
+            for c2 in range(1, ws.max_column + 1):
+                v = ws.cell(row=r, column=c2).value
+                if v in (None, ""):
+                    continue
+                if isinstance(v, str) and v.startswith("=") and _cell_num(ws, r, c2) is None:
+                    continue
+                empty = False
+                break
+            if empty:
+                ws.delete_rows(r)
+                removed += 1
+        notes.append("شلت %d صف فاضي" % removed)
+
+    elif kind in ("merge_sheets", "merge"):
+        target = ws
+        for other in wb.worksheets:
+            if other.title == target.title:
+                continue
+            for r in other.iter_rows(min_row=2, values_only=True):
+                if all(v in (None, "") for v in r):
+                    continue
+                target.append(list(r))
+        for other in list(wb.worksheets):
+            if other.title != target.title:
+                wb.remove(other)
+        notes.append("دمجت الشيتات في «%s»" % target.title)
+
+    elif kind in ("rename_sheet", "sheet_name"):
+        new = str(op.get("new") or op.get("name") or "").strip()
+        if new:
+            ws.title = new[:31]
+            notes.append("غيّرت اسم الشيت لـ «%s»" % ws.title)
+
+    elif kind == "chart":
+        ctype = str(op.get("type") or "bar").lower()
+        ctype = {"أعمدة": "bar", "خط": "line", "دائري": "pie", "pie": "pie",
+                 "line": "line", "bar": "bar"}.get(ctype, ctype)
+        vcol = _find_col(ws, str(op.get("values") or op.get("value") or "")) or (
+            _numeric_cols(ws) or [ws.max_column])[0]
+        ccol = _find_col(ws, str(op.get("category") or op.get("by") or "")) or (
+            _text_cols(ws) or [1])[0]
+        if _add_chart(ws, ctype, ccol, vcol, op.get("title") or "رسم بياني"):
+            notes.append("عملت رسم %s لعمود «%s»" % (
+                {"bar": "أعمدة", "line": "خط", "pie": "دائري"}.get(ctype, ctype),
+                ws.cell(row=1, column=vcol).value or vcol))
+        else:
+            notes.append("الشيت فاضي، مفيش بيانات أرسمها")
+
+    elif kind == "dashboard":
+        vcol = _find_col(ws, str(op.get("values") or "")) if op.get("values") else None
+        ccol = _find_col(ws, str(op.get("category") or "")) if op.get("category") else None
+        sh = _dashboard(wb, ws, vcol, ccol,
+                        _find_col(ws, str(op.get("top") or "")) if op.get("top") else None)
+        notes.append("عملت لوحة «%s» فيها أرقام ورسمين" % sh.title)
+
+    elif kind in ("set_cell", "cell", "edit_cell"):
+        ref = _cell_ref(op.get("cell") or op.get("ref") or op.get("where"))
+        if not ref:
+            notes.append("مش فاهم الخلية اللي أعدلها — اكتبها زي B2")
+            return False
+        row, col = ref
+        if op.get("sheet") and op["sheet"] in wb.sheetnames:
+            ws = wb[op["sheet"]]
+        value = op.get("value")
+        if value is None:
+            value = op.get("text")
+        if isinstance(value, str) and value.startswith("="):
+            pass
+        elif isinstance(value, str):
+            maybe = num_ar(value)
+            if maybe is not None and re.fullmatch(r"[\s\d.,+\-٠-٩۰-۹]+", value or ""):
+                value = int(maybe) if float(maybe).is_integer() else maybe
+        cell = ws.cell(row=row, column=col)
+        before = cell.value
+        cell.value = value  # the cell keeps its font, fill, border and number format
+        notes.append("«%s» في %s: من %s لـ %s" % (
+            (op.get("cell") or op.get("ref")), ws.title,
+            "فاضي" if before in (None, "") else before, value))
+
+    elif kind in ("format", "formatting"):
+        _format_sheet(ws, header=op.get("header", True), freeze=op.get("freeze", True),
+                      widths=op.get("widths", True), numfmt=op.get("numfmt", True),
+                      table=bool(op.get("table")))
+        notes.append("نسقت الشيت (هيدر بولد، عرض أعمدة، تثبيت الهيدر)")
+
+    elif kind in ("conditional", "highlight"):
+        col = _find_col(ws, str(op.get("column") or ""))
+        if not col:
+            notes.append("مش لاقي العمود اللي ألوّنه")
+            return False
+        rng = _conditional(ws, col, op.get("below"), op.get("above"), bool(op.get("below_avg")))
+        notes.append("لوّنت الخلايا في «%s» (%s)" % (op.get("column"), rng))
+
+    elif kind in ("summary", "sumif"):
+        kcol = _find_col(ws, str(op.get("key") or op.get("group") or op.get("column") or ""))
+        vcol = _find_col(ws, str(op.get("values") or op.get("value") or ""))
+        if not kcol:
+            notes.append("مش لاقي عمود التجميع")
+            return False
+        if not vcol:
+            nums = _numeric_cols(ws)
+            vcol = nums[0] if nums else kcol
+        sh = _summary_block(wb, ws, kcol, vcol, str(op.get("func") or "sum"))
+        notes.append("عملت شيت «%s» بمعادلات SUMIF" % sh.title)
+
+    elif kind == "macro":
+        notes.append("ماكرو VBA جاهز كملف .bas")
+
+    elif kind == "to_csv":
+        pass  # handled by the caller
+
+    else:
+        notes.append("عملية مش معروفة: %s" % kind)
+
+
+    return True
+
+
+def xl_apply(path, ops, out_path, results=None):
     """Apply a list of ops to a copy of the workbook. Returns (path, notes)."""
     import openpyxl
 
     wb = openpyxl.load_workbook(path, keep_vba=str(path).lower().endswith(".xlsm"))
     notes = []
     for op in _normalize_ops(ops):
-        kind = str(op.get("op") or "").lower()
-        ws = _default_sheet(wb)
-        if op.get("sheet") and op["sheet"] in wb.sheetnames:
-            ws = wb[op["sheet"]]
-
-        if kind in ("add_column", "add_col", "calc"):
-            name = str(op.get("name") or op.get("column") or "عمود جديد").strip()
-            col = ws.max_column + 1
-            ws.cell(row=1, column=col, value=name)
-            expr = op.get("formula") or op.get("expr") or ""
-            fixed = op.get("value")
-            for r in range(2, ws.max_row + 1):
-                if all(ws.cell(row=r, column=c2).value in (None, "")
-                       for c2 in range(1, col)):
-                    continue
-                if expr:
-                    ws.cell(row=r, column=col, value=_formula_for(ws, expr, r))
-                elif fixed is not None:
-                    ws.cell(row=r, column=col, value=fixed)
-            notes.append("ضفت عمود «%s» في %s" % (name, ws.title))
-
-        elif kind in ("rename_column", "rename_col"):
-            old = op.get("old") or op.get("from")
-            new = str(op.get("new") or op.get("to") or "").strip()
-            c = _find_col(ws, str(old or ""))
-            if not c or not new:
-                notes.append("مش لاقي العمود «%s»" % old)
-                continue
-            ws.cell(row=1, column=c, value=new)
-            notes.append("غيّرت اسم «%s» لـ «%s»" % (old, new))
-
-        elif kind in ("delete_column", "delete_col", "drop_col"):
-            c = _find_col(ws, str(op.get("column") or op.get("name") or ""))
-            if not c:
-                notes.append("مش لاقي العمود اللي عايز تمسحه")
-                continue
-            ws.delete_cols(c)
-            notes.append("مسحت العمود «%s»" % (op.get("column") or op.get("name")))
-
-        elif kind == "sort":
-            c = _find_col(ws, str(op.get("by") or op.get("column") or ""))
-            if not c:
-                notes.append("مش لاقي عمود الترتيب")
-                continue
-            desc = bool(op.get("desc"))
-            ncols = ws.max_column
-            filled, blanks = [], []
-            for r in range(2, ws.max_row + 1):
-                payload = _row_payload(ws, r, ncols)
-                num = _cell_num(ws, r, c)
-                item = (r, payload, num)
-                if num is None and payload[0][c - 1] in (None, ""):
-                    blanks.append(item)
-                else:
-                    filled.append(item)
-
-            def sort_key(item):
-                num = item[2]
-                if num is not None:
-                    return (0, 0, num, "")
-                return (1, 0, 0.0, norm_ar(item[1][0][c - 1] or ""))
-
-            filled.sort(key=sort_key, reverse=desc)
-            moved = _reorder(ws, [(r, p) for r, p, _n in filled + blanks], 2)
-            if moved < 0:
-                notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، مرتبتهاش عشان ماخربهاش")
-                continue
-            notes.append("رتبت حسب «%s» (%s)" % (op.get("by") or op.get("column"),
-                                                 "تنازلي" if desc else "تصاعدي"))
-
-        elif kind in ("filter", "filter_rows"):
-            c = _find_col(ws, str(op.get("column") or ""))
-            if not c:
-                notes.append("مش لاقي عمود الفلترة")
-                continue
-            want = op.get("eq", op.get("value"))
-            contains = op.get("contains")
-            gt, lt = op.get("gt"), op.get("lt")
-            ncols = ws.max_column
-            keep, dropped = [], 0
-            for r in range(2, ws.max_row + 1):
-                cell = ws.cell(row=r, column=c).value
-                ok = True
-                if contains is not None:
-                    ok = norm_ar(contains) in norm_ar(cell)
-                elif gt is not None or lt is not None:
-                    num = num_ar(cell)
-                    ok = num is not None
-                    if ok and gt is not None:
-                        ok = num > num_ar(gt)
-                    if ok and lt is not None:
-                        ok = num < num_ar(lt)
-                elif want is not None:
-                    ok = norm_ar(cell) == norm_ar(want)
-                if op.get("invert"):
-                    ok = not ok
-                if ok:
-                    keep.append((r, _row_payload(ws, r, ncols)))
-                else:
-                    dropped += 1
-            old_max = ws.max_row
-            if _reorder(ws, keep, 2) < 0:
-                notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، فلترتهوش عشان ماخربهاش")
-                continue
-            if old_max > 1 + len(keep):
-                ws.delete_rows(2 + len(keep), old_max - 1 - len(keep))
-            notes.append("فلترت «%s» — سبت %d صف وشلت %d" % (op.get("column"), len(keep), dropped))
-
-        elif kind in ("sum", "avg", "count", "aggregate"):
-            c = _find_col(ws, str(op.get("column") or ""))
-            if not c:
-                notes.append("مش لاقي العمود اللي أحسبه")
-                continue
-            func = str(op.get("func") or kind).lower()
-            vals = [_cell_num(ws, r, c) for r in range(2, ws.max_row + 1)]
-            vals = [v for v in vals if v is not None]
-            total = sum(vals) if func in ("sum", "total") else (sum(vals) / len(vals) if vals and func == "avg" else len(vals))
-            r = ws.max_row + 2
-            label = {"sum": "المجموع", "total": "المجموع", "avg": "المتوسط", "count": "العدد"}.get(func, func)
-            ws.cell(row=r, column=max(1, c - 1), value="%s %s" % (label, op.get("column")))
-            ws.cell(row=r, column=c, value=round(total, 4) if isinstance(total, float) else total)
-            notes.append("%s «%s» = %s" % (label, op.get("column"), round(total, 2) if isinstance(total, float) else total))
-
-        elif kind in ("reverse", "reverse_rows"):
-            ncols = ws.max_column
-            body = [(r, _row_payload(ws, r, ncols)) for r in range(2, ws.max_row + 1)]
-            body.reverse()
-            if _reorder(ws, body, 2) < 0:
-                notes.append("الشيت فيه خلايا مدمجة على أكتر من صف، عكستهوش عشان ماخربهاش")
-                continue
-            notes.append("عكست ترتيب الصفوف")
-
-        elif kind in ("drop_empty", "clean"):
-            removed = 0
-            for r in range(ws.max_row, 1, -1):
-                empty = True
-                for c2 in range(1, ws.max_column + 1):
-                    v = ws.cell(row=r, column=c2).value
-                    if v in (None, ""):
-                        continue
-                    if isinstance(v, str) and v.startswith("=") and _cell_num(ws, r, c2) is None:
-                        continue
-                    empty = False
-                    break
-                if empty:
-                    ws.delete_rows(r)
-                    removed += 1
-            notes.append("شلت %d صف فاضي" % removed)
-
-        elif kind in ("merge_sheets", "merge"):
-            target = ws
-            for other in wb.worksheets:
-                if other.title == target.title:
-                    continue
-                for r in other.iter_rows(min_row=2, values_only=True):
-                    if all(v in (None, "") for v in r):
-                        continue
-                    target.append(list(r))
-            for other in list(wb.worksheets):
-                if other.title != target.title:
-                    wb.remove(other)
-            notes.append("دمجت الشيتات في «%s»" % target.title)
-
-        elif kind in ("rename_sheet", "sheet_name"):
-            new = str(op.get("new") or op.get("name") or "").strip()
-            if new:
-                ws.title = new[:31]
-                notes.append("غيّرت اسم الشيت لـ «%s»" % ws.title)
-
-        elif kind == "chart":
-            ctype = str(op.get("type") or "bar").lower()
-            ctype = {"أعمدة": "bar", "خط": "line", "دائري": "pie", "pie": "pie",
-                     "line": "line", "bar": "bar"}.get(ctype, ctype)
-            vcol = _find_col(ws, str(op.get("values") or op.get("value") or "")) or (
-                _numeric_cols(ws) or [ws.max_column])[0]
-            ccol = _find_col(ws, str(op.get("category") or op.get("by") or "")) or (
-                _text_cols(ws) or [1])[0]
-            if _add_chart(ws, ctype, ccol, vcol, op.get("title") or "رسم بياني"):
-                notes.append("عملت رسم %s لعمود «%s»" % (
-                    {"bar": "أعمدة", "line": "خط", "pie": "دائري"}.get(ctype, ctype),
-                    ws.cell(row=1, column=vcol).value or vcol))
-            else:
-                notes.append("الشيت فاضي، مفيش بيانات أرسمها")
-
-        elif kind == "dashboard":
-            vcol = _find_col(ws, str(op.get("values") or "")) if op.get("values") else None
-            ccol = _find_col(ws, str(op.get("category") or "")) if op.get("category") else None
-            sh = _dashboard(wb, ws, vcol, ccol,
-                            _find_col(ws, str(op.get("top") or "")) if op.get("top") else None)
-            notes.append("عملت لوحة «%s» فيها أرقام ورسمين" % sh.title)
-
-        elif kind in ("set_cell", "cell", "edit_cell"):
-            ref = _cell_ref(op.get("cell") or op.get("ref") or op.get("where"))
-            if not ref:
-                notes.append("مش فاهم الخلية اللي أعدلها — اكتبها زي B2")
-                continue
-            row, col = ref
-            if op.get("sheet") and op["sheet"] in wb.sheetnames:
-                ws = wb[op["sheet"]]
-            value = op.get("value")
-            if value is None:
-                value = op.get("text")
-            if isinstance(value, str) and value.startswith("="):
-                pass
-            elif isinstance(value, str):
-                maybe = num_ar(value)
-                if maybe is not None and re.fullmatch(r"[\s\d.,+\-٠-٩۰-۹]+", value or ""):
-                    value = int(maybe) if float(maybe).is_integer() else maybe
-            cell = ws.cell(row=row, column=col)
-            before = cell.value
-            cell.value = value  # the cell keeps its font, fill, border and number format
-            notes.append("«%s» في %s: من %s لـ %s" % (
-                (op.get("cell") or op.get("ref")), ws.title,
-                "فاضي" if before in (None, "") else before, value))
-
-        elif kind in ("format", "formatting"):
-            _format_sheet(ws, header=op.get("header", True), freeze=op.get("freeze", True),
-                          widths=op.get("widths", True), numfmt=op.get("numfmt", True),
-                          table=bool(op.get("table")))
-            notes.append("نسقت الشيت (هيدر بولد، عرض أعمدة، تثبيت الهيدر)")
-
-        elif kind in ("conditional", "highlight"):
-            col = _find_col(ws, str(op.get("column") or ""))
-            if not col:
-                notes.append("مش لاقي العمود اللي ألوّنه")
-                continue
-            rng = _conditional(ws, col, op.get("below"), op.get("above"), bool(op.get("below_avg")))
-            notes.append("لوّنت الخلايا في «%s» (%s)" % (op.get("column"), rng))
-
-        elif kind in ("summary", "sumif"):
-            kcol = _find_col(ws, str(op.get("key") or op.get("group") or op.get("column") or ""))
-            vcol = _find_col(ws, str(op.get("values") or op.get("value") or ""))
-            if not kcol:
-                notes.append("مش لاقي عمود التجميع")
-                continue
-            if not vcol:
-                nums = _numeric_cols(ws)
-                vcol = nums[0] if nums else kcol
-            sh = _summary_block(wb, ws, kcol, vcol, str(op.get("func") or "sum"))
-            notes.append("عملت شيت «%s» بمعادلات SUMIF" % sh.title)
-
-        elif kind == "macro":
-            notes.append("ماكرو VBA جاهز كملف .bas")
-
-        elif kind == "to_csv":
-            pass  # handled by the caller
-
-        else:
-            notes.append("عملية مش معروفة: %s" % kind)
+        n0 = len(notes)
+        ok = True
+        try:
+            ok = _apply_one(wb, op, notes)
+        except Exception as e:  # noqa: BLE001
+            # one op that cannot run must not throw away the ops that can
+            log.warning("op %r failed: %s", op.get("op"), e)
+            ok = False
+            notes.append("العملية «%s» مش اتعملت، وكمّلت الباقي" % (op.get("op") or "؟"))
+        if results is not None:
+            results.append({"op": str(op.get("op") or "").lower(),
+                            "ok": bool(ok),
+                            "note": notes[n0] if len(notes) > n0 else ""})
 
     wb.save(out_path)
     try:

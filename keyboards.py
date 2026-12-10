@@ -373,11 +373,38 @@ def kb_ai_again(kind):
     ])
 
 
+# The operations that need no parameters, so one tap can run them straight away.
+XL_PICKS = (("format", "🎨 تنسيق"),
+            ("dashboard", "📊 داشبورد"),
+            ("chart", "📈 رسم بياني"),
+            ("summary", "🧾 ملخص"),
+            ("drop_empty", "🧹 نظّف الفاضي"),
+            ("reverse", "🔄 اعكس الترتيب"))
+
+
+def kb_xl_pick(chosen):
+    """A live multi-select: tap to tick, tap again to untick, then one تم runs them all."""
+    chosen = list(chosen or ())
+    rows, row = [], []
+    for kind, label in XL_PICKS:
+        mark = "✅ " if kind in chosen else "▫️ "
+        row.append(_btn(mark + label, "xl:pick:" + kind))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_btn("✅ تم", "xl:go")])
+    rows.append([_btn("↩️ رجوع", "xl:menu")])
+    return InlineKeyboardMarkup(rows)
+
+
 def kb_sheets():
     return InlineKeyboardMarkup([
         [_btn("🛒 الناقص", "mz:buy"), _btn("✏️ حدّث كمية", "mz:set")],
         [_btn("📥 نزّل الشيت", "mz:file"), _btn("📄 حوّله نص", "xl:csv")],
         [_btn("📄 حوّله مستند", "xl:pdf")],
+        [_btn("🧰 اختار عمليات ودوس تم", "xl:pick")],
         [_btn("🆕 شيت جديد", "mz:new"), _btn("🗑️ امسح الشيت", "mz:delask")],
         [_btn("↩️ رجوع", "menu:makhzan")],
     ])
